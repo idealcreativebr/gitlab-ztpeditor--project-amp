@@ -332,13 +332,15 @@ namespace ps2_syscalls
 
     void SetAlarm(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        // Alarm callbacks run in interrupt context; sp 0 selects the scheduler's invocation stack
+        // instead of the caller's stack, whose frames are still live when the alarm fires.
         setReturnS32(ctx,
                      scheduler(rdram, ctx, runtime)
                          .setAlarm(static_cast<uint16_t>(getRegU32(ctx, 4)),
                                    getRegU32(ctx, 5),
                                    getRegU32(ctx, 6),
                                    getRegU32(ctx, 28),
-                                   getRegU32(ctx, 29)));
+                                   0u));
     }
 
     void InitAlarm(uint8_t *, R5900Context *ctx, PS2Runtime *)

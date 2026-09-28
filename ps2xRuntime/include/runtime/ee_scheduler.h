@@ -273,8 +273,33 @@ public:
     void run();
     void requestStop();
     void postEvent(EeEvent event);
-    [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
+    // Every backward edge and every guest dispatch lands here (~20M/s in gameplay). The common case -
+    // nothing pending, no deadline or timer interrupt reached, time slice not over - stays inline;
+    // it used to be three calls across translation units, with the EE timers stepped every time
+    // (session 17). Same decisions as before, in the same order: checkpointDueSlow.
+    [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept
+    {
+        const uint64_t elapsed = cycles != 0u ? cycles : 1u;
+        m_eeCycle += elapsed;
+        m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
+        if (m_pendingEeTimerInterrupts == 0u &&
+            m_eeCycle < m_sliceEndCycle &&
+            !m_checkpointPending.load(std::memory_order_acquire) &&
+            !m_stopRequested.load(std::memory_order_acquire))
+        {
+            const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
+            if (nextEventCycle == 0u || m_eeCycle < nextEventCycle)
+                return false;
+        }
+        return checkpointDueSlow();
+    }
     void accountCycles(uint32_t cycles) noexcept;
+    // A spin-wait's pass (PS2Runtime::eeSpinCheckpoint): move the EE clock to the next point anything
+    // can happen - a deadline, an EE timer interrupt, the end of the time slice - in one step.
+    void skipSpinCycles() noexcept;
+    [[nodiscard]] bool spinSkipEnabled() const noexcept { return m_spinSkip; }
+    // Emulated EE clock in cycles at 294.912 MHz; drives vblank, the EE timers and COP0 Count.
+    [[nodiscard]] uint64_t eeCycle() const noexcept { return m_eeCycle; }
     [[nodiscard]] bool isExecutingGuest() const noexcept;
 
     // Kernel object API. All calls except postEvent/requestStop execute on the
@@ -315,6 +340,7 @@ public:
     [[noreturn]] void invokeCurrentSequence(std::vector<GuestInvocation> invocations);
     [[nodiscard]] bool hasInvocation(GuestInvocationKind kind, uint64_t tag) const;
     [[nodiscard]] uint32_t invocationStackTop();
+    void pushPendingInvocations(GuestThread &owner);
 
     int addIrqHandler(bool dmac,
                       uint32_t cause,
@@ -390,6 +416,8 @@ private:
     [[nodiscard]] bool hasReadyAtOrAbovePriority(int priority) const;
     void renewTimeSlice();
     void copyMainContextToRuntime();
+    [[nodiscard]] bool checkpointDueSlow() noexcept;
+    bool m_spinSkip = false; // PS2X_SPIN_SKIP (default: on in PS2X_UNCAPPED runs only)
 
     PS2Runtime &m_runtime;
     uint8_t *m_rdram = nullptr;
@@ -413,6 +441,7 @@ private:
     int m_dmacTailOrder = 1000;
     uint32_t m_enabledIntcMask = 0xFFFFFFFFu;
     uint32_t m_enabledDmacMask = 0xFFFFFFFFu;
+    uint32_t m_pendingDmacMask = 0u; // DMAC completions raised while their cause was disabled
     int m_currentThreadId = 0;
     bool m_rescheduleRequested = false;
     bool m_timeSliceExpired = false;
@@ -442,6 +471,14 @@ private:
     uint32_t m_gsVSyncCallbackSp = 0;
     std::unordered_map<uint64_t, uint32_t> m_invocationStackTops;
     std::atomic<uint64_t> m_nextDeadlineCycle{0};
+
+    // Real-time VBlank (session 16, 4 #152): the pending VBlankStart's host deadline, and a small
+    // thread that raises m_checkpointPending if the EE has not delivered it a few ms after it -
+    // the "interrupt" that makes a busy EE notice a VBlank its cycle count has not reached.
+    std::atomic<int64_t> m_vblankHostDeadlineNs{0};
+    std::thread m_vblankPacer;
+    uint64_t m_vblankCatchUps = 0;
+    void vblankPacerLoop();
 
     mutable std::mutex m_snapshotMutex;
     EeKernelSnapshot m_snapshot;

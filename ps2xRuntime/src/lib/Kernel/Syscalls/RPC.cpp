@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "Common.h"
 #include "RPC.h"
 #include "../../ps2_iop_transport.h"
@@ -448,6 +449,33 @@ namespace ps2_syscalls
         const uint32_t receiveSize = useRegisterConvention ? receiveSizeRegisters : receiveSizeStack;
         const uint32_t endFunction = useRegisterConvention ? endFunctionRegisters : endFunctionStack;
         const uint32_t endParameter = useRegisterConvention ? endParameterRegisters : endParameterStack;
+
+        // --- PS2X RPC trace (runtime-gated by PS2X_RPC_TRACE env var) ---
+        {
+            static const bool s_rpcTrace = (std::getenv("PS2X_RPC_TRACE") != nullptr);
+            if (s_rpcTrace)
+            {
+                static std::mutex s_rpcTraceMutex;
+                std::lock_guard<std::mutex> traceLock(s_rpcTraceMutex);
+                const char fnChar = (rpcNum >= 0x20u && rpcNum < 0x7Fu) ? static_cast<char>(rpcNum) : '.';
+                std::fprintf(stderr,
+                             "[rpc] sid=0x%08X fn=%3u 0x%02X '%c' send=0x%08X ssize=%-6u recv=0x%08X rsize=%u\n",
+                             sidHint, rpcNum, rpcNum, fnChar, sendBuf, sendSize, receiveBuffer, receiveSize);
+                const uint32_t phys = sendBuf & 0x1FFFFFFFu;
+                if (sendSize > 0u && phys < PS2_RAM_SIZE &&
+                    static_cast<uint64_t>(phys) + sendSize <= PS2_RAM_SIZE)
+                {
+                    const uint32_t dump = sendSize > 512u ? 512u : sendSize;
+                    const uint8_t *tp = rdram + phys;
+                    std::fprintf(stderr, "[rpc]   data ");
+                    for (uint32_t i = 0; i < dump; ++i) std::fprintf(stderr, "%02X", tp[i]);
+                    if (dump < sendSize) std::fprintf(stderr, "...(+%u)", sendSize - dump);
+                    std::fprintf(stderr, "\n");
+                }
+                std::fflush(stderr);
+            }
+        }
+
 
         auto *client = reinterpret_cast<t_SifRpcClientData *>(getMemPtr(rdram, clientPtr));
         if (!client)

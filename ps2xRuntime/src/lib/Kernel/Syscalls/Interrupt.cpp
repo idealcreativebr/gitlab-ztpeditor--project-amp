@@ -28,6 +28,9 @@ namespace ps2_syscalls
                         PS2Runtime *runtime,
                         bool dmac)
         {
+            // Handlers run on the kernel's interrupt stack, not the registering thread's stack:
+            // that thread's frames are still live when the interrupt arrives. sp 0 selects the
+            // scheduler's invocation stack.
             const int id = scheduler(rdram, ctx, runtime)
                                .addIrqHandler(dmac,
                                               getRegU32(ctx, 4),
@@ -35,7 +38,7 @@ namespace ps2_syscalls
                                               getRegU32(ctx, 6) != 0u,
                                               getRegU32(ctx, 7),
                                               getRegU32(ctx, 28),
-                                              getRegU32(ctx, 29));
+                                              0u);
             setReturnS32(ctx, id);
         }
 

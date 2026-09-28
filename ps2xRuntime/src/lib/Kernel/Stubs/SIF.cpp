@@ -1,5 +1,6 @@
 #include "Common.h"
 #include "SIF.h"
+#include "game_overrides.h"
 #include "../Syscalls/RPC.h"
 #include "../../ps2_iop_transport.h"
 #include "runtime/ps2_address.h"
@@ -63,6 +64,9 @@ namespace ps2_stubs
         std::unordered_map<uint32_t, uint32_t> g_sifCmdHandlers;
         std::map<uint32_t, uint32_t> g_sifHeapAllocations;
         std::array<uint8_t, kIopHeapLimit - kIopHeapBase> g_sifHeapStorage{};
+        // The window the storage above is mapped at (setSifIopHeapWindow).
+        uint32_t g_sifHeapBase = kIopHeapBase;
+        uint32_t g_sifHeapLimit = kIopHeapLimit;
         uint32_t g_sifCmdBuffer = 0u;
         uint32_t g_sifSysCmdBuffer = 0u;
         bool g_sifCmdInitialized = false;
@@ -141,7 +145,7 @@ namespace ps2_stubs
             }
 
             std::lock_guard<std::mutex> lock(g_sifHeapMutex);
-            uint32_t candidate = kIopHeapBase;
+            uint32_t candidate = g_sifHeapBase;
             for (const auto &[addr, size] : g_sifHeapAllocations)
             {
                 if (candidate + alignedSize <= addr)
@@ -156,13 +160,15 @@ namespace ps2_stubs
                 }
             }
 
-            if (candidate < kIopHeapBase || candidate + alignedSize > kIopHeapLimit)
+            if (candidate < g_sifHeapBase || candidate + alignedSize > g_sifHeapLimit)
             {
+                std::fprintf(stderr, "[sif] IOP heap exhausted: %u bytes requested, window 0x%X-0x%X\n",
+                             requestSize, g_sifHeapBase, g_sifHeapLimit);
                 return 0u;
             }
 
             g_sifHeapAllocations[candidate] = alignedSize;
-            std::fill_n(g_sifHeapStorage.data() + (candidate - kIopHeapBase),
+            std::fill_n(g_sifHeapStorage.data() + (candidate - g_sifHeapBase),
                         alignedSize,
                         uint8_t{0});
             g_iopHeapNext = candidate + alignedSize;
@@ -181,7 +187,7 @@ namespace ps2_stubs
             g_sifHeapAllocations.erase(it);
             if (g_sifHeapAllocations.empty())
             {
-                g_iopHeapNext = kIopHeapBase;
+                g_iopHeapNext = g_sifHeapBase;
             }
             return true;
         }
@@ -191,12 +197,12 @@ namespace ps2_stubs
             std::lock_guard<std::mutex> lock(g_sifHeapMutex);
             g_sifHeapAllocations.clear();
             g_sifHeapStorage.fill(0u);
-            g_iopHeapNext = kIopHeapBase;
+            g_iopHeapNext = g_sifHeapBase;
         }
 
         bool isAllocatedSifHeapRangeLocked(uint32_t address, size_t size)
         {
-            if (address < kIopHeapBase || address >= kIopHeapLimit || size > static_cast<size_t>(kIopHeapLimit - address))
+            if (address < g_sifHeapBase || address >= g_sifHeapLimit || size > static_cast<size_t>(g_sifHeapLimit - address))
             {
                 return false;
             }
@@ -364,9 +370,33 @@ namespace ps2_stubs
         }
     }
 
+    void setSifIopHeapWindow(uint32_t base, uint32_t size)
+    {
+        std::lock_guard<std::mutex> lock(g_sifHeapMutex);
+        size = std::min<uint32_t>(size, static_cast<uint32_t>(g_sifHeapStorage.size()));
+        g_sifHeapBase = base;
+        g_sifHeapLimit = base + size;
+        g_iopHeapNext = base;
+        g_sifHeapAllocations.clear();
+        g_sifHeapStorage.fill(0u);
+    }
+
+    namespace
+    {
+        // Amplitude (4 #154): Sony's ezmpeg audio code computes the SPU2 read position as
+        // `(status & 0xFFFFFF) - iopBuffer`, which needs IOP heap addresses below 16 MB like real
+        // IOP RAM. The window goes on the EE range nothing touches in this game - its own .text
+        // (the ELF loads at 0x100000) - and must stay a per-game choice: other profiles use that
+        // range themselves (recvx's TSNDDRV arena is 0x120000-0x200000).
+        void amplitudeIopHeapWindow(PS2Runtime &)
+        {
+            setSifIopHeapWindow(0x00100000u, 0x00100000u);
+        }
+    }
+
     bool isSifIopHeapAddress(uint32_t address)
     {
-        return address >= kIopHeapBase && address < kIopHeapLimit;
+        return address >= g_sifHeapBase && address < g_sifHeapLimit;
     }
 
     bool isSifIopHeapRange(uint32_t address, size_t size)
@@ -389,7 +419,7 @@ namespace ps2_stubs
         if (size != 0u)
         {
             std::memcpy(destination,
-                        g_sifHeapStorage.data() + (address - kIopHeapBase),
+                        g_sifHeapStorage.data() + (address - g_sifHeapBase),
                         size);
         }
         return true;
@@ -408,7 +438,7 @@ namespace ps2_stubs
         }
         if (size != 0u)
         {
-            std::memcpy(g_sifHeapStorage.data() + (address - kIopHeapBase),
+            std::memcpy(g_sifHeapStorage.data() + (address - g_sifHeapBase),
                         source,
                         size);
         }
@@ -424,7 +454,7 @@ namespace ps2_stubs
         }
         if (size != 0u)
         {
-            std::memset(g_sifHeapStorage.data() + (address - kIopHeapBase), 0, size);
+            std::memset(g_sifHeapStorage.data() + (address - g_sifHeapBase), 0, size);
         }
         return true;
     }
@@ -991,3 +1021,6 @@ namespace ps2_stubs
         setReturnS32(ctx, 0);
     }
 }
+
+PS2_REGISTER_GAME_OVERRIDE("Amplitude: 24-bit IOP heap addresses", "SCUS_972.58", 0u, 0u,
+                           ps2_stubs::amplitudeIopHeapWindow)

@@ -1,6 +1,7 @@
 #ifndef PS2_MEMORY_H
 #define PS2_MEMORY_H
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <array>
@@ -9,6 +10,7 @@
 #include <unordered_map>
 #include <atomic>
 #include <iostream>
+#include <memory>
 #include <mutex>
 
 #include "gs/ps2_gif_arbiter.h"
@@ -26,6 +28,14 @@ class GS;
 constexpr uint32_t PS2_RAM_SIZE = 32u * 1024u * 1024u; // 32MB
 constexpr uint32_t PS2_RAM_MASK = PS2_RAM_SIZE - 1u;   // Mask for 32MB alignment
 constexpr uint32_t PS2_RAM_BASE = 0x00000000;          // Physical base of RDRAM
+
+// Guest RAM owned by the runtime lives in kernel-reserved memory below the ELF load
+// address, so it never overlaps a game's heap or the main thread stack at the top of RAM.
+constexpr uint32_t PS2_RUNTIME_CALLBACK_STACK_FLOOR = 0x00020000; // above the mirrored syscall table
+constexpr uint32_t PS2_RUNTIME_CALLBACK_STACK_TOP = 0x00080000;
+constexpr uint32_t PS2_RUNTIME_POOL_BASE = 0x00080000;            // SIF RPC, TLS and boot-mode pools
+constexpr uint32_t PS2_RUNTIME_ARENA_BASE = 0x000B1000;           // runtimeGuestMalloc: HLE packets, stub buffers, thread stacks
+constexpr uint32_t PS2_RUNTIME_ARENA_LIMIT = 0x00100000;          // standard ELF load address (lowered if the ELF loads below it)
 constexpr uint32_t PS2_SCRATCHPAD_BASE = 0x70000000;
 constexpr uint32_t PS2_SCRATCHPAD_ALIAS_BASE = 0xF0000000;
 constexpr uint32_t PS2_SCRATCHPAD_SIZE = 16u * 1024u;  // 16KB
@@ -258,11 +268,92 @@ struct JumpTable
     std::vector<uint32_t> targets; // Jump targets
 };
 
+struct Vif1AsyncWorker; // ps2_memory.cpp
+
+// The EE's I/O register file. It was a std::unordered_map<uint32_t, uint32_t>, and hashing on
+// every DMAC/IPU/timer register access was ~4% of the EE thread (session 18). Word-aligned
+// addresses in 0x10000000-0x1000FFFF (every EE hardware register) now live in a flat table; any
+// other key falls back to a map. Same interface as the map it replaced, including find()'s "never
+// written" answer (a missing D_CTRL means the DMAC is enabled). EE thread only.
+class IoRegisterFile
+{
+public:
+    struct Entry
+    {
+        uint32_t first = 0;  // the key once written; 0 (never an I/O address) until then
+        uint32_t second = 0;
+    };
+    using iterator = Entry *;
+    using const_iterator = const Entry *;
+
+    IoRegisterFile() : m_flat(new Entry[kFlatEntries]()) {}
+
+    uint32_t &operator[](uint32_t address)
+    {
+        Entry &e = inFlat(address) ? m_flat[flatIndex(address)] : m_other[address];
+        e.first = address;
+        return e.second;
+    }
+    iterator find(uint32_t address)
+    {
+        if (inFlat(address))
+        {
+            Entry &e = m_flat[flatIndex(address)];
+            return e.first == address ? &e : nullptr;
+        }
+        const auto it = m_other.find(address);
+        return it == m_other.end() ? nullptr : &it->second;
+    }
+    const_iterator find(uint32_t address) const
+    {
+        return const_cast<IoRegisterFile *>(this)->find(address);
+    }
+    size_t count(uint32_t address) const { return find(address) != nullptr ? 1u : 0u; }
+    iterator end() { return nullptr; }
+    const_iterator end() const { return nullptr; }
+    void clear()
+    {
+        std::fill(m_flat.get(), m_flat.get() + kFlatEntries, Entry{});
+        m_other.clear();
+    }
+
+private:
+    static constexpr uint32_t kFlatBase = 0x10000000u;
+    static constexpr uint32_t kFlatEntries = 0x10000u / 4u;
+    static bool inFlat(uint32_t address) { return address - kFlatBase < 0x10000u && (address & 3u) == 0u; }
+    static uint32_t flatIndex(uint32_t address) { return (address - kFlatBase) >> 2; }
+
+    std::unique_ptr<Entry[]> m_flat;
+    std::unordered_map<uint32_t, Entry> m_other;
+};
+
 class PS2Memory
 {
 public:
     PS2Memory();
     ~PS2Memory();
+
+    // VIF1 ALONGSIDE THE EE (session 16, PS2X_VIF1_ASYNC=1). A VIF1 DMA kick still completes at
+    // once from the EE's point of view - the chain walk, TADR/MADR, D_STAT and the completion
+    // interrupt all happen on the EE thread exactly as before - but the data it delivered (already
+    // a snapshot) is processed on a worker thread: UNPACK, MSCAL -> VU1 -> XGKICK -> GIF -> GS.
+    // Anything the EE does that could observe that work - VIF1/GIF registers and FIFOs, GS
+    // privileged registers, VU1 memory, GIF DMA/PATH3, the GS front end - first waits for the
+    // worker to drain (vif1Sync), so the guest sees exactly the synchronous timeline and only the
+    // wall clock changes. Only the thread that queued the work ever waits: the worker can itself
+    // wait on the main thread (GPU backend back-pressure), so the main thread must not wait on it.
+    void vif1Sync();
+    void vif1SyncIfPending()
+    {
+        if (m_vif1Pending.load(std::memory_order_acquire) != 0u)
+            vif1Sync();
+    }
+    bool onVif1Worker() const;
+    // COP2 FBRST as it stood when the job now running on the worker was queued (the MSCAL
+    // callback reads the D/T stop enables from it instead of the EE's live context).
+    uint32_t vif1JobFbrst() const { return m_vif1JobFbrst; }
+    using FbrstProvider = std::function<uint32_t()>;
+    void setFbrstProvider(FbrstProvider fn) { m_fbrstProvider = std::move(fn); }
 
     PS2Memory(const PS2Memory &) = delete;
     PS2Memory &operator=(const PS2Memory &) = delete;
@@ -309,7 +400,18 @@ public:
 
     // EE timers advance from the scheduler's emulated EE-cycle clock. The
     // returned mask uses bits 0..3 for newly raised TIM0..TIM3 interrupts.
-    uint32_t advanceEeTimers(uint64_t eeCycles) noexcept;
+    // Lazily (session 17): the scheduler calls this on every checkpoint, ~20M times a second, and
+    // stepping four timers with 64-bit divisions each time was 2.4% of the EE thread. Cycles now
+    // pile up until enough have passed for a timer interrupt to be possible, or a timer register is
+    // read or written - the only two ways anything can observe the timers - and are applied in one
+    // step, which the arithmetic makes exact (the remainder carries).
+    uint32_t advanceEeTimers(uint64_t eeCycles) noexcept
+    {
+        m_eeTimerPendingCycles += eeCycles;
+        if (m_eeTimerPendingCycles < m_eeTimerQuietCycles)
+            return 0u;
+        return advanceEeTimersSlow();
+    }
     [[nodiscard]] uint64_t cyclesUntilNextEeTimerInterrupt() const noexcept;
     void resetEeTimers() noexcept;
 
@@ -377,7 +479,7 @@ public:
     std::atomic<uint64_t> m_vu0CodeGeneration{0};
     std::atomic<uint64_t> m_vu1CodeGeneration{0};
     // I/O registers
-    std::unordered_map<uint32_t, uint32_t> m_ioRegisters;
+    IoRegisterFile m_ioRegisters;
 
     // Registers
     GSRegisters gs_regs;
@@ -417,12 +519,18 @@ public:
         uint32_t srcAddr = 0;
         uint32_t qwc = 0;
         std::vector<uint8_t> chainData;
+        bool completesChannel = true; // false for the part a memory-FIFO drain sends before it waits for more data
     };
+    // DMAC memory FIFO (D_CTRL.MFD): SPR0 writes into the D_RBOR/D_RBSR ring and the drain channel
+    // (VIF1 or GIF) walks chain tags from it, waiting whenever its TADR reaches SPR0's MADR.
+    void transferScratchpadToMemory(uint32_t chcr);
+    bool m_mfifoDrainWaiting = false;
     std::vector<PendingTransfer> m_pendingGifTransfers;
     std::vector<PendingTransfer> m_pendingVif0Transfers;
     std::vector<PendingTransfer> m_pendingVif1Transfers;
     std::mutex m_completedDmacMutex;
     std::vector<uint32_t> m_completedDmacCauses;
+    std::atomic<bool> m_completedDmacPending{false}; // m_completedDmacCauses is non-empty
 
     struct CodeRegion
     {
@@ -449,7 +557,28 @@ public:
     };
 
     std::array<EeTimer, 4> m_eeTimers{};
+    uint64_t m_eeTimerPendingCycles = 0u; // EE cycles not yet applied to m_eeTimers
+    uint64_t m_eeTimerQuietCycles = 0u;   // cycles from the last flush before an interrupt is possible
+    uint32_t m_eeTimerLateMask = 0u;      // raised by a flush for a register access, not yet reported
+    uint32_t advanceEeTimersSlow() noexcept;
+    uint32_t flushEeTimers() noexcept;
+    void flushEeTimersForAccess() noexcept;
+    uint32_t applyEeTimerCycles(uint64_t eeCycles) noexcept;
+    [[nodiscard]] uint64_t eeTimerCyclesToNextInterrupt() const noexcept;
     void queueCompletedDmacCause(uint32_t cause);
+
+    // VIF1 worker state (see vif1Sync above).
+    std::unique_ptr<Vif1AsyncWorker> m_vif1Worker;
+    std::atomic<uint32_t> m_vif1Pending{0}; // jobs queued or running
+    uint32_t m_vif1JobFbrst = 0;
+    FbrstProvider m_fbrstProvider;
+    bool vif1ObservedAddress(uint32_t address) const;
+    void vif1SyncForAddress(uint32_t address)
+    {
+        if (m_vif1Pending.load(std::memory_order_acquire) != 0u && vif1ObservedAddress(address))
+            vif1Sync();
+    }
+    void enqueueVif1Job(std::vector<uint8_t> &&data, const char *kind);
 };
 
 #endif // PS2_MEMORY_H

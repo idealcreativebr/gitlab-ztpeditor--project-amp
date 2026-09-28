@@ -3,6 +3,13 @@
 #include "ps2_runtime_macros.h"
 #include "ps2_log.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/gs/gs_gpu_backend.h"
+#include "runtime/ps2_host_settings.h"
+#include "runtime/ps2_host_gamepad.h"
+#include "runtime/ps2_audio_mixer.h"
+#include "runtime/ps2_disc.h"
+#include "runtime/ps2_host_menu.h"
+#include <cmath>
 
 #include <unordered_set>
 #include "Kernel/Syscalls/Helpers/State.h"
@@ -17,9 +24,11 @@
 #endif
 
 #include <algorithm>
+#include <cfloat>
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -2148,7 +2157,190 @@ void PS2DebugPanel::initialize()
     {
         rlImGuiSetup(true);
         m_initialized = true;
+        // The window is in physical pixels (per-monitor DPI aware, ps2_host_settings.h), so scale
+        // the UI to the monitor or it is unreadably small at 200%.
+        {
+            const float dpi = hostWindowDpiScale(GetWindowHandle());
+            if (dpi > 1.01f)
+            {
+                ImGui::GetIO().FontGlobalScale = dpi;
+                ImGui::GetStyle().ScaleAllSizes(dpi);
+            }
+        }
+        // Hidden until F1 (session 17): open, the panel was built and rendered every frame - ~12%
+        // of the main thread in gameplay - over a game nobody is debugging. PS2X_DEBUG_PANEL=1 opens
+        // it at startup.
+        const char *show = std::getenv("PS2X_DEBUG_PANEL");
+        m_visible = show != nullptr && *show != 0 && *show != '0';
+        // PS2X_SETTINGS_OPEN=1: the Settings window (F2) open at startup (session 23: the old window;
+        // the menu is F1 now).
+        const char *settings = std::getenv("PS2X_SETTINGS_OPEN");
+        m_settingsVisible = settings != nullptr && *settings != 0 && *settings != '0';
     }
+#endif
+}
+
+void PS2DebugPanel::drawSettings()
+{
+#if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+    HostSettings &hs = hostSettings();
+    bool changed = false;
+    ImGui::SetNextWindowPos(ImVec2(24.0f, 24.0f), ImGuiCond_FirstUseEver);
+    // No bigger than the game window (the default 640x448 is smaller than the settings): it scrolls.
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), ImVec2(std::max(200.0f, display.x - 48.0f),
+                                                                   std::max(120.0f, display.y - 32.0f)));
+    if (ImGui::Begin("Settings", &m_settingsVisible, ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        ImGui::SeparatorText("Window");
+        static const char *kModes[] = {"Windowed", "Fullscreen (borderless)", "Fullscreen (exclusive)"};
+        int mode = static_cast<int>(hs.windowMode);
+        if (ImGui::Combo("Mode", &mode, kModes, IM_ARRAYSIZE(kModes)))
+        {
+            hs.windowMode = static_cast<HostSettings::WindowMode>(mode);
+            changed = true;
+        }
+
+        ImGui::SeparatorText("Graphics");
+        static const char *kScales[] = {"Match window",       "1x native (640x448)", "2x (1280x896)",
+                                        "3x (1920x1344)",     "4x (2560x1792)",      "5x (3200x2240) - 4K",
+                                        "6x (3840x2688)",     "7x (4480x3136)",      "8x (5120x3584)"};
+        int scale = std::clamp(hs.internalScale, 0, 8);
+        if (ImGui::Combo("Internal resolution", &scale, kScales, IM_ARRAYSIZE(kScales)))
+        {
+            hs.internalScale = scale;
+            changed = true;
+        }
+        ImGui::TextDisabled("Rendering at %ux. Higher costs GPU time and video memory.", GSGpuBackendScale());
+
+        // One choice, so "16:9" cannot mean a stretched 4:3 picture by accident (the user's report):
+        // the wide-view entries widen the 3D camera to the displayed aspect (more at the sides).
+        static const char *kAspects[] = {"4:3 (original)", "16:9 widescreen - wider view", "16:9 stretched",
+                                         "Fill window - wider view", "Fill window - stretched"};
+        using A = HostSettings::Aspect;
+        int choice = 0;
+        if (hs.aspect == A::Widescreen)
+            choice = hs.widescreenCamera ? 1 : 2;
+        else if (hs.aspect == A::Stretch)
+            choice = hs.widescreenCamera ? 3 : 4;
+        if (ImGui::Combo("Aspect ratio", &choice, kAspects, IM_ARRAYSIZE(kAspects)))
+        {
+            static const A kAspectOf[] = {A::Standard, A::Widescreen, A::Widescreen, A::Stretch, A::Stretch};
+            hs.aspect = kAspectOf[choice];
+            hs.widescreenCamera = choice == 1 || choice == 3;
+            changed = true;
+        }
+        if (hs.widescreenCamera)
+            ImGui::TextDisabled("The 3D view shows more at the sides; menus and HUD are stretched.");
+        if (ImGui::Checkbox("Smooth scaling (bilinear)", &hs.bilinear))
+            changed = true;
+        if (ImGui::Checkbox("VSync", &hs.vsync))
+            changed = true;
+        if (hs.vsync)
+        {
+            if (hostDisplayLocked())
+                ImGui::TextDisabled("Locked to the display: %.3f Hz, every frame shown once.",
+                                    1.0e9 / static_cast<double>(std::max<int64_t>(1, hostDisplayPeriodNs())));
+            else
+                ImGui::TextDisabled("Not locked (the refresh rate is not a multiple of 60 Hz, or still measuring).");
+        }
+
+        ImGui::SeparatorText("Audio");
+        {
+            int volume = std::clamp(hs.volume, 0, 100);
+            if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%"))
+            {
+                hs.volume = volume;
+                changed = true;
+            }
+            const double gain = (volume / 100.0) * (volume / 100.0);
+            if (volume > 0)
+                ImGui::TextDisabled("%.1f dB. The PS2's own mix is untouched; this turns its output down, like a TV.",
+                                    20.0 * std::log10(gain));
+            if (ImGui::Checkbox("Mute when the game is in the background", &hs.muteUnfocused))
+                changed = true;
+            const PS2AudioMixer &mixer = ps2AudioMixer();
+            const uint32_t period = mixer.devicePeriodFrames();
+            ImGui::TextDisabled("SPU2 at %u Hz: 2 x 24 voices, effects and mixing as on the console.", mixer.sampleRate());
+            if (period != 0u && mixer.sampleRate() != 0u)
+                ImGui::TextDisabled("Output: %.1f ms per device period.", 1000.0 * period / mixer.sampleRate());
+        }
+
+        ImGui::SeparatorText("Game disc");
+        if (ImGui::Checkbox("Skip the intro (logos + movie)", &hs.skipIntroMovie))
+            changed = true;
+        if (ps2disc::Disc *disc = ps2disc::current())
+        {
+            if (disc->kind() == ps2disc::Disc::Kind::Drive)
+                ImGui::TextDisabled("Playing from the disc in drive %s", disc->description().c_str());
+            else
+                ImGui::TextDisabled("Playing from %s", disc->description().c_str());
+            if (!hs.discSource.empty())
+            {
+                if (ImGui::Button("Choose a different disc next time"))
+                {
+                    hs.discSource.clear();
+                    changed = true;
+                }
+            }
+            else
+                ImGui::TextDisabled("The disc choices appear the next time the game starts.");
+        }
+        else
+            ImGui::TextDisabled("Developer layout: the extracted disc folder.");
+
+        // Saves (session 22). Importing replaces memory card folders, so it happens before the game
+        // runs: the game restarts into the import page, then starts again from the same disc.
+        if (ps2disc::current() != nullptr)
+        {
+            ImGui::SeparatorText("Saves");
+            static bool s_confirmImport = false;
+            if (ImGui::Button("Open the saves folder"))
+                ps2disc::openInExplorer(ps2disc::memoryCardDirectory());
+            ImGui::SameLine();
+            if (!s_confirmImport)
+            {
+                if (ImGui::Button("Import saves from a PS2 or PCSX2..."))
+                    s_confirmImport = true;
+            }
+            else
+            {
+                ImGui::NewLine();
+                ImGui::TextWrapped("The game restarts to import saves; progress the game has not saved is lost.");
+                if (ImGui::Button("Restart and import"))
+                {
+                    if (ps2disc::relaunch("--import-saves"))
+                    {
+                        std::fprintf(stderr, "[saves] restarting to import saves\n");
+                        std::fflush(nullptr);
+                        std::_Exit(0);
+                    }
+                    s_confirmImport = false;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel"))
+                    s_confirmImport = false;
+            }
+        }
+
+        ImGui::SeparatorText("Controls");
+        const std::string padName = ps2HostGamepadName();
+        if (ps2HostGamepadActive())
+            ImGui::TextDisabled("Controller: %s", !padName.empty() ? padName.c_str() : "none connected");
+        if (ImGui::Checkbox("Vibration", &hs.vibration))
+            changed = true;
+        if (ImGui::Checkbox("Keyboard also works as a controller", &hs.keyboardAsController))
+            changed = true;
+        ImGui::TextDisabled(hs.keyboardAsController
+                                ? "The keyboard is a pad; it types while the game's on-screen keyboard is open (F3 switches)."
+                                : "The keyboard is the PS2's USB keyboard: it types wherever the game accepts text.");
+
+        ImGui::Separator();
+        ImGui::TextDisabled("F2 closes this window. Alt+Enter toggles fullscreen.");
+    }
+    ImGui::End();
+    if (changed)
+        hostSettingsSave();
 #endif
 }
 
@@ -2171,17 +2363,29 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
         return;
     }
 
-    if (IsKeyPressed(KEY_F1))
+    // Session 23: F1 (and F2) open the player's menu (ps2_host_menu.cpp); the debugger moved to F12.
+    if (IsKeyPressed(KEY_F12))
     {
         toggleVisible();
     }
+    const bool menu = ps2HostMenuUpdate();
 
-    if (!m_visible)
+    if (!m_visible && !menu)
     {
         return;
     }
 
     rlImGuiBegin();
+
+    if (menu)
+    {
+        ps2HostMenuDraw();
+    }
+    if (!m_visible)
+    {
+        rlImGuiEnd();
+        return;
+    }
 
     ImGui::SetNextWindowSize(ImVec2(780.0f, 620.0f), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Runtime Debugger", &m_visible, ImGuiWindowFlags_MenuBar))

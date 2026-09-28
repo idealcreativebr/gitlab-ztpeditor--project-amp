@@ -1,6 +1,7 @@
 #include "Common.h"
 #include "LibC.h"
 #include "ps2_log.h"
+#include "ps2_fpu_host.h"
 
 namespace ps2_stubs
 {
@@ -918,18 +919,21 @@ namespace ps2_stubs
 
     void sqrt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // host rounding, not the guest's (ps2_fpu_host.h)
         float arg = ctx->f[12];
         ctx->f[0] = ::sqrtf(arg);
     }
 
     void sin(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // host rounding, not the guest's (ps2_fpu_host.h)
         float arg = ctx->f[12];
         ctx->f[0] = ::sinf(arg);
     }
 
     void __kernel_sinf(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // host rounding, not the guest's (ps2_fpu_host.h)
         const float x = ctx->f[12];
         const float y = ctx->f[13];
         const int32_t iy = static_cast<int32_t>(getRegU32(ctx, 4));
@@ -938,12 +942,14 @@ namespace ps2_stubs
 
     void cos(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // host rounding, not the guest's (ps2_fpu_host.h)
         float arg = ctx->f[12];
         ctx->f[0] = ::cosf(arg);
     }
 
     void __kernel_cosf(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // host rounding, not the guest's (ps2_fpu_host.h)
         const float x = ctx->f[12];
         const float y = ctx->f[13];
         ctx->f[0] = ::cosf(x + y);
@@ -951,6 +957,7 @@ namespace ps2_stubs
 
     void __ieee754_rem_pio2f(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // host rounding, not the guest's (ps2_fpu_host.h)
         const float x = ctx->f[12];
         constexpr float kPi = 3.14159265358979323846f;
         constexpr float kHalfPi = kPi * 0.5f;
@@ -974,12 +981,14 @@ namespace ps2_stubs
 
     void tan(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // host rounding, not the guest's (ps2_fpu_host.h)
         float arg = ctx->f[12];
         ctx->f[0] = ::tanf(arg);
     }
 
     void atan2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // host rounding, not the guest's (ps2_fpu_host.h)
         float y = ctx->f[12];
         float x = ctx->f[14];
         ctx->f[0] = ::atan2f(y, x);
@@ -987,6 +996,7 @@ namespace ps2_stubs
 
     void pow(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // host rounding, not the guest's (ps2_fpu_host.h)
         float base = ctx->f[12];
         float exp = ctx->f[14];
         ctx->f[0] = ::powf(base, exp);
@@ -994,36 +1004,42 @@ namespace ps2_stubs
 
     void exp(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // host rounding, not the guest's (ps2_fpu_host.h)
         float arg = ctx->f[12];
         ctx->f[0] = ::expf(arg);
     }
 
     void log(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // host rounding, not the guest's (ps2_fpu_host.h)
         float arg = ctx->f[12];
         ctx->f[0] = ::logf(arg);
     }
 
     void log10(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // host rounding, not the guest's (ps2_fpu_host.h)
         float arg = ctx->f[12];
         ctx->f[0] = ::log10f(arg);
     }
 
     void ceil(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // host rounding, not the guest's (ps2_fpu_host.h)
         float arg = ctx->f[12];
         ctx->f[0] = ::ceilf(arg);
     }
 
     void floor(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // host rounding, not the guest's (ps2_fpu_host.h)
         float arg = ctx->f[12];
         ctx->f[0] = ::floorf(arg);
     }
 
     void fabs(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // host rounding, not the guest's (ps2_fpu_host.h)
         float arg = ctx->f[12];
         ctx->f[0] = ::fabsf(arg);
     }
@@ -1040,6 +1056,7 @@ namespace ps2_stubs
 
     void atan(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // host rounding, not the guest's (ps2_fpu_host.h)
         float in = ctx ? ctx->f[12] : 0.0f;
         if (in == 0.0f)
         {

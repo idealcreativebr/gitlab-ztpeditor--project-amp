@@ -1,5 +1,11 @@
 #include "Common.h"
 #include "Pad.h"
+#include "runtime/ee_scheduler.h"
+#include "runtime/ps2_host_gamepad.h"
+#include "runtime/ps2_latency.h"
+
+#include <cstdio>
+#include <string>
 
 namespace ps2_stubs
 {
@@ -58,6 +64,9 @@ namespace ps2_stubs
             uint8_t lastData[32]{};
             uint32_t readCount = 0u;
             uint32_t lastReadDataAddr = 0u;
+            // scePadSetActAlign: which actuator each of the six scePadSetActDirect bytes drives
+            // (0 = the small motor, 1 = the large one, 0xFF = none). Nothing moves until it is set.
+            uint8_t actAlign[6] = {0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu};
         };
 
         std::mutex g_padOverrideMutex;
@@ -80,6 +89,136 @@ namespace ps2_stubs
             {
                 state.buttons = static_cast<uint16_t>(state.buttons & ~mask);
             }
+        }
+
+        // PS2X_PAD_SCRIPT (session 16): scripted presses timed in GUEST VSYNC TICKS, added to
+        // whatever the keyboard/gamepad reports - so a run can be driven through menus without
+        // focusing or clicking the window (drive_boot.ps1 did, which collides with a user at the
+        // machine), and the same script lands on the same frames every time.
+        //   <tick>:<BTN>[+<BTN>...][/<hold>]              one press (hold in ticks, default 6)
+        //   <from>-<to>@<every>:<BTN>[+<BTN>...][/<hold>] a press every <every> ticks in [from, to]
+        // Entries are comma-separated. Buttons: START SELECT CROSS CIRCLE SQUARE TRIANGLE UP DOWN
+        // LEFT RIGHT L1 R1 L2 R2 L3 R3 (X/O are CROSS/CIRCLE). PS2X_PAD_SCRIPT_FILE reads the same
+        // syntax from a file (newlines allowed).
+        struct PadScriptEntry
+        {
+            uint64_t from = 0, to = 0, every = 0;
+            uint32_t hold = 6;
+            uint16_t mask = 0;
+        };
+
+        uint16_t padScriptButton(const std::string &name)
+        {
+            static const std::pair<const char *, uint16_t> kNames[] = {
+                {"START", kPadBtnStart}, {"SELECT", kPadBtnSelect}, {"CROSS", kPadBtnCross}, {"X", kPadBtnCross},
+                {"CIRCLE", kPadBtnCircle}, {"O", kPadBtnCircle}, {"SQUARE", kPadBtnSquare},
+                {"TRIANGLE", kPadBtnTriangle}, {"UP", kPadBtnUp}, {"DOWN", kPadBtnDown}, {"LEFT", kPadBtnLeft},
+                {"RIGHT", kPadBtnRight}, {"L1", kPadBtnL1}, {"R1", kPadBtnR1}, {"L2", kPadBtnL2},
+                {"R2", kPadBtnR2}, {"L3", kPadBtnL3}, {"R3", kPadBtnR3}};
+            for (const auto &entry : kNames)
+                if (name == entry.first)
+                    return entry.second;
+            std::fprintf(stderr, "[padscript] unknown button '%s'\n", name.c_str());
+            return 0u;
+        }
+
+        const std::vector<PadScriptEntry> &padScript()
+        {
+            static const std::vector<PadScriptEntry> s_script = []()
+            {
+                std::vector<PadScriptEntry> out;
+                std::string text;
+                if (const char *inline_ = std::getenv("PS2X_PAD_SCRIPT"))
+                    text = inline_;
+                if (const char *path = std::getenv("PS2X_PAD_SCRIPT_FILE"))
+                {
+                    if (std::FILE *f = std::fopen(path, "rb"))
+                    {
+                        char buf[4096];
+                        size_t n = 0;
+                        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
+                            text.append(buf, n);
+                        std::fclose(f);
+                    }
+                }
+                for (char &c : text)
+                    if (c == '\n' || c == '\r' || c == ';')
+                        c = ',';
+                size_t pos = 0;
+                while (pos < text.size())
+                {
+                    size_t end = text.find(',', pos);
+                    if (end == std::string::npos)
+                        end = text.size();
+                    std::string item = text.substr(pos, end - pos);
+                    pos = end + 1;
+                    item.erase(std::remove_if(item.begin(), item.end(), [](unsigned char c) { return std::isspace(c); }),
+                               item.end());
+                    const size_t colon = item.find(':');
+                    if (item.empty() || colon == std::string::npos)
+                        continue;
+                    PadScriptEntry e;
+                    std::string when = item.substr(0, colon);
+                    std::string what = item.substr(colon + 1);
+                    const size_t slash = what.find('/');
+                    if (slash != std::string::npos)
+                    {
+                        e.hold = static_cast<uint32_t>(std::strtoul(what.c_str() + slash + 1, nullptr, 10));
+                        what = what.substr(0, slash);
+                    }
+                    const size_t at = when.find('@');
+                    const size_t dash = when.find('-');
+                    if (at != std::string::npos && dash != std::string::npos && dash < at)
+                    {
+                        e.from = std::strtoull(when.c_str(), nullptr, 10);
+                        e.to = std::strtoull(when.c_str() + dash + 1, nullptr, 10);
+                        e.every = std::max<uint64_t>(1u, std::strtoull(when.c_str() + at + 1, nullptr, 10));
+                    }
+                    else
+                    {
+                        e.from = e.to = std::strtoull(when.c_str(), nullptr, 10);
+                    }
+                    size_t b = 0;
+                    while (b <= what.size())
+                    {
+                        size_t plus = what.find('+', b);
+                        if (plus == std::string::npos)
+                            plus = what.size();
+                        std::string name = what.substr(b, plus - b);
+                        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::toupper(c); });
+                        if (!name.empty())
+                            e.mask = static_cast<uint16_t>(e.mask | padScriptButton(name));
+                        b = plus + 1;
+                    }
+                    if (e.mask != 0u)
+                        out.push_back(e);
+                }
+                if (!out.empty())
+                    std::fprintf(stderr, "[padscript] %zu entries\n", out.size());
+                return out;
+            }();
+            return s_script;
+        }
+
+        // The buttons the script holds down at `tick` (0 if none).
+        uint16_t padScriptMask(uint64_t tick)
+        {
+            uint16_t mask = 0u;
+            for (const PadScriptEntry &e : padScript())
+            {
+                if (tick < e.from || tick > e.to + e.hold)
+                    continue;
+                const uint64_t since = tick - e.from;
+                const uint64_t phase = e.every ? since % e.every : since;
+                const uint64_t pressStart = tick - phase;
+                if (pressStart <= e.to && phase < e.hold)
+                    mask = static_cast<uint16_t>(mask | e.mask);
+            }
+            static uint16_t s_last = 0u;
+            if (mask != s_last && mask != 0u)
+                std::fprintf(stderr, "[padscript] tick=%llu press 0x%04X\n", (unsigned long long)tick, mask);
+            s_last = mask;
+            return mask;
         }
 
         int findFirstGamepad()
@@ -194,6 +333,7 @@ namespace ps2_stubs
 
         void resetPadStateLocked()
         {
+            ps2HostGamepadSetMotors(0u, 0u);
             for (PadPortState &portState : g_padPorts)
             {
                 portState = PadPortState{};
@@ -313,6 +453,9 @@ namespace ps2_stubs
                     applyGamepadState(state);
                     applyKeyboardState(state, portState.analogMode);
                 }
+                if (port == 0 && runtime && !padScript().empty())
+                    state.buttons = static_cast<uint16_t>(
+                        state.buttons & ~padScriptMask(runtime->eeScheduler().currentVSyncTick()));
             }
 
             fillPadStatus(outData, state, portState);
@@ -592,6 +735,8 @@ namespace ps2_stubs
         portState->pressureEnabled = false;
         portState->reqState = 0u;
         portState->transientState = 0u;
+        if (portState == &g_padPorts[0])
+            ps2HostGamepadSetMotors(0u, 0u);
         setReturnS32(ctx, 1);
     }
 
@@ -637,6 +782,7 @@ namespace ps2_stubs
         }
 
         ps2TraceGuestRangeWrite(rdram, dataAddr, 32u, "scePadRead", ctx);
+        latency::padRead();
         if (!readPadPortData(port, slot, runtime, data, dataAddr))
         {
             setReturnS32(ctx, 0);
@@ -685,17 +831,63 @@ namespace ps2_stubs
         setReturnS32(ctx, 0);
     }
 
+    // VIBRATION (session 20). A DualShock 2 has two motors: actuator 0 the small one (on/off),
+    // actuator 1 the large one (a speed 0-255). scePadSetActAlign(port, slot, align[6]) says which
+    // byte of scePadSetActDirect's data drives which; scePadSetActDirect(port, slot, data[6]) sets
+    // them. Amplitude's pad class (BreugPad, sub_28D6F8 / sub_28D4A0) aligns once the pad is in
+    // analog mode and then sends {small on/off, large speed}. Port 0 drives the host controller.
     void scePadSetActAlign(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)rdram;
         (void)runtime;
+        const uint8_t *align = getConstMemPtr(rdram, getRegU32(ctx, 6));
+        std::lock_guard<std::mutex> lock(g_padStateMutex);
+        PadPortState *portState = lookupPadPortStateLocked(static_cast<int>(getRegU32(ctx, 4)),
+                                                           static_cast<int>(getRegU32(ctx, 5)));
+        if (!portState || !portState->open || !align)
+        {
+            setReturnS32(ctx, 0);
+            return;
+        }
+        std::memcpy(portState->actAlign, align, sizeof(portState->actAlign));
+        portState->reqState = 0u;
         setReturnS32(ctx, 1);
     }
 
     void scePadSetActDirect(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)rdram;
-        (void)runtime;
+        const uint8_t *data = getConstMemPtr(rdram, getRegU32(ctx, 6));
+        std::lock_guard<std::mutex> lock(g_padStateMutex);
+        PadPortState *portState = lookupPadPortStateLocked(static_cast<int>(getRegU32(ctx, 4)),
+                                                           static_cast<int>(getRegU32(ctx, 5)));
+        if (!portState || !portState->open || !data)
+        {
+            setReturnS32(ctx, 0);
+            return;
+        }
+        uint8_t small = 0u, large = 0u;
+        for (int i = 0; i < 6; ++i)
+        {
+            if (portState->actAlign[i] == 0u)
+                small = data[i];
+            else if (portState->actAlign[i] == 1u)
+                large = data[i];
+        }
+        if (portState == &g_padPorts[0])
+        {
+            static const bool s_log = []()
+            {
+                const char *value = std::getenv("PS2X_RUMBLE_LOG");
+                return value != nullptr && *value != 0 && *value != '0';
+            }();
+            static uint16_t s_last = 0xFFFFu;
+            const uint16_t now = static_cast<uint16_t>(small | (large << 8));
+            if (s_log && now != s_last)
+                std::fprintf(stderr, "[rumble] tick=%llu small=%u large=%u\n",
+                             runtime ? (unsigned long long)runtime->eeScheduler().currentVSyncTick() : 0ull,
+                             small, large);
+            s_last = now;
+            ps2HostGamepadSetMotors(small, large);
+        }
         setReturnS32(ctx, 1);
     }
 

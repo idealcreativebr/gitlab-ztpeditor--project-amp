@@ -14,7 +14,7 @@ option(PS2X_ENABLE_RUNTIME_LOGS "Enable PS2 runtime logs" OFF)
 option(PS2X_ENABLE_AGRESSIVE_LOGS "Enable very verbose/agressive PS2 runtime logs" OFF)
 option(PS2X_ENABLE_IOP_RPC_TRACE "Log unhandled IOP/SIF RPC trace suggestions" ON)
 option(PS2X_STRICT_RETURN_DIAGNOSTICS "Route generated JR $ra returns through runtime branch diagnostics" OFF)
-option(PS2X_SHOW_WINDOWS_CONSOLE "Show a console window for ps2EntryRunner on Windows release builds" ON)
+option(PS2X_SHOW_WINDOWS_CONSOLE "Show a console window for ps2EntryRunner on Windows release builds" OFF)
 option(PS2X_ENABLE_DEBUG_UI "Build the desktop runtime debug UI" ON)
 
 if(PS2X_ENABLE_SCCACHE)
@@ -82,6 +82,28 @@ else()
         GIT_PROGRESS TRUE
     )
     FetchContent_MakeAvailable(raylib)
+
+    # SDL2's game-controller layer for the host pad and its rumble (session 20, ps2_host_gamepad.cpp):
+    # raylib/GLFW read pads but cannot drive their motors. Linked statically into the runner so no
+    # DLL has to travel with it. ps2xStudio declares the same package later and reuses this checkout
+    # (the first declaration wins); it links the shared library, so both are built.
+    if(WIN32 AND NOT PS2X_IS_ANDROID)
+        set(SDL_TEST OFF CACHE BOOL "" FORCE)
+        set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+        set(SDL_SHARED ON CACHE BOOL "" FORCE)
+        set(SDL_STATIC ON CACHE BOOL "" FORCE)
+        # SDL's Direct3D renderers export C functions named MatrixIdentity/MatrixMultiply
+        # (SDL_d3dmath.c) - raymath's names; the /FORCE link then kept SDL's for raylib. Nothing
+        # here uses SDL_Renderer.
+        set(SDL_RENDER_D3D OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(
+            SDL2
+            GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+            GIT_TAG        release-2.32.10
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_MakeAvailable(SDL2)
+    endif()
 
     if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID)
         FetchContent_Declare(
@@ -379,16 +401,37 @@ add_library(ps2_runtime STATIC
     src/lib/game_overrides.cpp
     src/lib/gs/ps2_gif_arbiter.cpp
     src/lib/ps2_audio.cpp
+    src/lib/ps2_audio_mixer.cpp
+    src/lib/ps2_spu2_reverb.cpp
     src/lib/ps2_audio_vag.cpp
+    src/lib/ps2_harmonix_synth.cpp
+    src/lib/ps2_host_settings.cpp
+    src/lib/ps2_game_hooks.cpp
+    src/lib/ps2_fpu_host.cpp
+    src/lib/ps2_thread_stats.cpp
+    src/lib/ps2_host_gamepad.cpp
+    src/lib/ps2_stream_audio.cpp
+    src/lib/ps2_disc.cpp
+    src/lib/ps2_save_import.cpp
+    src/lib/ps2_perf_report.cpp
+    src/lib/ps2_latency.cpp
+    src/lib/ps2_audio_wasapi.cpp
+    src/lib/ps2_host_menu_state.cpp
+    src/lib/ps2_cheats.cpp
+    src/lib/ps2_ipu.cpp
     src/lib/gs/ps2_gs_memory.cpp
     src/lib/gs/gs_frontend.cpp
     src/lib/gs/gs_cpu_backend.cpp
+    src/lib/gs/gs_gpu_backend.cpp
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_memory.cpp
     src/lib/ps2_pad.cpp
     src/lib/ps2_runtime.cpp
     src/lib/ps2_vif1_interpreter.cpp
     src/lib/vu/ps2_vu1_core.cpp
+    src/lib/vu/ps2_vu1_recomp.cpp
+    src/lib/vu/generated/ps2_vu1_programs.cpp
+    src/lib/vu/generated/ps2_vu1_native.cpp
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
     src/lib/games_database.cpp
@@ -406,6 +449,14 @@ if(PS2X_ENABLE_AGRESSIVE_LOGS)
         PS2_FUNCTION_LOG_TRACKER=1
     )
 endif()
+
+# --- TEMP DIAGNOSTIC (revert with CMakeLists.txt.bak) ---
+# Tick diagnostics only, PRIVATE so the 12,932 generated TUs are NOT recompiled,
+# and deliberately WITHOUT PS2_FUNCTION_LOG_TRACKER (logs every guest function entry).
+target_compile_definitions(ps2_runtime PRIVATE
+    PS2_RUNTIME_LOGS=1
+    AGRESSIVE_LOGS=1
+)
 
 if(PS2X_ENABLE_IOP_RPC_TRACE)
     target_compile_definitions(ps2_runtime PUBLIC
@@ -460,12 +511,23 @@ else()
     )
 endif()
 
+if(WIN32 AND NOT PS2X_IS_ANDROID)
+    # The app icon and version information (session 22).
+    target_sources(ps2EntryRunner PRIVATE resources/app.rc)
+endif()
+
 if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
     set_target_properties(ps2EntryRunner PROPERTIES
         UNITY_BUILD ON
         UNITY_BUILD_BATCH_SIZE "${PS2X_RUNNER_UNITY_BUILD_BATCH_SIZE}"
     )
 endif()
+
+# The generated VU1 overlays are one enormous translation unit of labels and gotos; merging them
+# into a unity batch only slows the batch down, and nothing else needs to see their file-scope names.
+set_source_files_properties(src/lib/vu/generated/ps2_vu1_programs.cpp src/lib/vu/generated/ps2_vu1_native.cpp PROPERTIES
+    SKIP_UNITY_BUILD_INCLUSION TRUE
+)
 
 if(PS2X_ENABLE_RUNNER_PCH)
     set(PS2X_RUNNER_PCH_HEADERS
@@ -505,6 +567,10 @@ target_include_directories(ps2_runtime PUBLIC
 )
 
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
+if(TARGET SDL2::SDL2-static)
+    target_link_libraries(ps2_runtime PRIVATE SDL2::SDL2-static)
+    target_compile_definitions(ps2_runtime PRIVATE PS2X_HAVE_SDL2=1)
+endif()
 target_link_libraries(ps2EntryRunner
     PRIVATE
     ps2_runtime
@@ -513,8 +579,12 @@ target_link_libraries(ps2EntryRunner
 if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
     target_sources(ps2EntryRunner PRIVATE
         src/lib/ps2_debug_panel.cpp
+        src/lib/ps2_disc_setup.cpp
+        src/lib/ps2_host_menu.cpp
     )
     target_link_libraries(ps2EntryRunner PRIVATE rlImGui imgui)
+    # Its file-local helpers share names with ps2_disc_setup.cpp's (PadNav, Fonts): not merged.
+    set_source_files_properties(src/lib/ps2_host_menu.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
     target_compile_definitions(ps2EntryRunner PRIVATE PS2X_ENABLE_DEBUG_UI=1)
 endif()
 
@@ -555,18 +625,22 @@ endif()
 if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
     EnableFastReleaseMode(ps2_runtime)
     EnableFastReleaseMode(ps2EntryRunner)
+endif()
 
-    if(WIN32 AND NOT PS2X_SHOW_WINDOWS_CONSOLE)
-        if(MSVC)
-            target_link_options(ps2EntryRunner PRIVATE
-                $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:/SUBSYSTEM:WINDOWS>
-                $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:/ENTRY:mainCRTStartup>
-            )
-        elseif(MINGW)
-            target_link_options(ps2EntryRunner PRIVATE
-                $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-mwindows>
-            )
-        endif()
+# A windowed app in Release/RelWithDebInfo - no console window for a player (session 22: this sat
+# inside the CMAKE_BUILD_TYPE test above, which a multi-config generator such as Visual Studio never
+# sets, so the exe was a console app). Its output then goes where it was redirected, or - started
+# from Explorer - to the user data folder's log (main.cpp).
+if(WIN32 AND NOT PS2X_SHOW_WINDOWS_CONSOLE)
+    if(MSVC)
+        target_link_options(ps2EntryRunner PRIVATE
+            $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:/SUBSYSTEM:WINDOWS>
+            $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:/ENTRY:mainCRTStartup>
+        )
+    elseif(MINGW)
+        target_link_options(ps2EntryRunner PRIVATE
+            $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-mwindows>
+        )
     endif()
 endif()
 

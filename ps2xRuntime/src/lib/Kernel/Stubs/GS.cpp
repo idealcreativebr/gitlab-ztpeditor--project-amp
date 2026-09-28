@@ -615,7 +615,7 @@ namespace ps2_stubs
         const uint32_t imageQwc = (totalImageBytes + 15u) / 16u;
         const uint32_t totalQwc = headerQwc + imageQwc;
 
-        uint32_t pktAddr = runtime->guestMalloc(totalQwc * 16u, 16u);
+        uint32_t pktAddr = runtime->runtimeGuestMalloc(totalQwc * 16u, 16u);
         if (pktAddr == 0)
         {
             setReturnS32(ctx, -1);
@@ -709,7 +709,7 @@ namespace ps2_stubs
                           (static_cast<uint64_t>(0u) << 48);
         uint64_t trxreg = static_cast<uint64_t>(img.height) << 32 | static_cast<uint64_t>(img.width);
 
-        uint32_t pktAddr = runtime->guestMalloc(80u, 16u);
+        uint32_t pktAddr = runtime->runtimeGuestMalloc(80u, 16u);
         if (pktAddr == 0)
         {
             setReturnS32(ctx, -1);
@@ -810,7 +810,7 @@ namespace ps2_stubs
 
             if (runtime)
             {
-                uint32_t pktAddr = runtime->guestMalloc(128u, 16u);
+                uint32_t pktAddr = runtime->runtimeGuestMalloc(128u, 16u);
                 if (pktAddr != 0u)
                 {
                     uint8_t *pkt = getMemPtr(rdram, pktAddr);
@@ -1000,22 +1000,55 @@ namespace ps2_stubs
     {
         uint32_t envAddr = getRegU32(ctx, 4);
         uint32_t psm = getRegU32(ctx, 5);
-        uint32_t w = getRegU32(ctx, 6);
-        uint32_t h = getRegU32(ctx, 7);
+        int32_t w = static_cast<int16_t>(getRegU32(ctx, 6) & 0xFFFFu);
+        int32_t h = static_cast<int16_t>(getRegU32(ctx, 7) & 0xFFFFu);
         const GsTrailingArgs2 trailing = decodeGsTrailingArgs2(rdram, ctx);
-        uint32_t dx = trailing.arg0;
-        uint32_t dy = trailing.arg1;
+        const int32_t dx = static_cast<int16_t>(trailing.arg0 & 0xFFFFu);
+        const int32_t dy = static_cast<int16_t>(trailing.arg1 & 0xFFFFu);
 
-        if (w == 0)
+        if (w <= 0)
             w = 640;
-        if (h == 0)
+        if (h <= 0)
             h = 448;
 
-        uint32_t fbw = (w + 63) / 64;
-        uint64_t dispfb = makeDispFb(0, fbw, psm, 0, 0);
-        uint64_t display = makeDisplay(dx, dy, 0, 0, w - 1, h - 1);
+        // Mirrors libgraph's sceGsSetDefDispEnv (Amplitude 0x30F438): every field is written, so
+        // sceGsPutDispEnv never picks up stale stack contents as PMODE/SMODE2/BGCOLOR.
+        GsDispEnvMem env{};
+        env.pmode = 0x66u; // EN2, CRTMD=1, MMOD, AMOD
+        env.smode2 = (g_gparam.interlace == 0u) ? 2u : (g_gparam.ffmode != 0u ? 3u : 1u);
+        env.dispfb = makeDispFb(0, static_cast<uint32_t>((w + 63) >> 6), psm & 0xFu, 0, 0);
 
-        writeGsDispEnv(rdram, envAddr, display, dispfb);
+        const int32_t magh = (w + 2559) / w;
+        const uint32_t displayWidth = static_cast<uint32_t>(magh * w - 1);
+        const uint32_t frameHeight = static_cast<uint32_t>(h - 1);
+        switch (g_gparam.omode)
+        {
+        case 2u: // NTSC
+        case 3u: // PAL
+        {
+            const bool pal = g_gparam.omode == 3u;
+            const bool interlaced = g_gparam.interlace == 1u;
+            const int32_t originX = pal ? 656 : 636;
+            const int32_t originY = interlaced ? (pal ? 72 : 50) : (pal ? 36 : 25);
+            const uint32_t displayHeight = (interlaced && g_gparam.ffmode != 0u) ? static_cast<uint32_t>(2 * h - 1) : frameHeight;
+            env.display = makeDisplay(static_cast<uint32_t>(magh * dx + originX), static_cast<uint32_t>(dy + originY),
+                                      static_cast<uint32_t>(magh - 1), 0u, displayWidth, displayHeight);
+            break;
+        }
+        case 0x50u: // DTV 480p
+            env.display = makeDisplay(static_cast<uint32_t>(2 * ((720 - w) / 2) + 2 * dx + 232), static_cast<uint32_t>(dy + 35),
+                                      1u, 0u, static_cast<uint32_t>(2 * w - 1), frameHeight);
+            break;
+        default:
+            env.display = makeDisplay(static_cast<uint32_t>(dx), static_cast<uint32_t>(dy), 0u, 0u,
+                                      static_cast<uint32_t>(w - 1), frameHeight);
+            break;
+        }
+
+        if (uint8_t *ptr = getMemPtr(rdram, envAddr))
+        {
+            std::memcpy(ptr, &env, sizeof(env));
+        }
         setReturnS32(ctx, 0);
     }
 

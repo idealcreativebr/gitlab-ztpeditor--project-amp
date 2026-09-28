@@ -1,9 +1,12 @@
 #include "ps2_iop_host.h"
+#include "runtime/ps2_stream_audio.h"
+#include "runtime/ps2_audio_mixer.h"
 
 #include "ps2_runtime.h"
 #include "ps2_stubs.h"
 #include "Kernel/Stubs/SIF.h"
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2_harmonix_synth.h"
 #include "Kernel/Stubs/MemoryCard.h"
 #include "Kernel/Syscalls/Common.h"
 
@@ -231,12 +234,167 @@ uint32_t PS2IopHostAdapter::allocateIopHandle(ps2x::iop::IopHandleKind kind)
 
 uint32_t PS2IopHostAdapter::allocateGuest(uint32_t size, uint32_t alignment)
 {
-    return m_runtime.guestMalloc(size, alignment);
+    return m_runtime.runtimeGuestMalloc(size, alignment);
 }
 
 void PS2IopHostAdapter::freeGuest(uint32_t address)
 {
     m_runtime.guestFree(address);
+}
+
+namespace
+{
+    constexpr uint32_t kSoftFxStreamData = 'i';
+    constexpr uint32_t kSoftFxBatchCommand = 'l';
+
+    // Walks the {u32 command, u32 length, payload} records softFX is sent, descending into the
+    // batch command. Bounded by `depth` because the format nests by construction and a corrupt
+    // length must not be able to recurse without end.
+    void forEachSoftFxRecord(const uint8_t *data, uint32_t size, uint32_t command, uint32_t depth = 0u)
+    {
+        if (data == nullptr || depth > 4u)
+            return;
+
+        if (command == kSoftFxStreamData)
+        {
+            static const bool s_logEos = []()
+            {
+                const char *value = std::getenv("PS2X_SOFTFX_LOG");
+                return value != nullptr && *value != 0 && *value != '0';
+            }();
+            if (s_logEos && size == 0u)
+                std::fprintf(stderr, "[softfx] i EOS\n");
+            ps2StreamAudio().push(data, size);
+            return;
+        }
+        // SOFTFX_S.IRX's control commands (session 16, 4 #151; dispatcher `sub_1F4`): 'f' starts
+        // the SPU2-driven processing (`sub_480`), 'g' stops it (`sub_54C`), 'j' selects what the
+        // processing does (`sub_580`: mode 1 is the .str stream, the others are effects that do not
+        // read it), 'o' is the volume (`sub_590` -> sceSdSetParam 0xF80/0x1080 = SD_P_BVOLL/R, the
+        // core's sound-data-input volume: linear 0..0x7FFF). The game fades clips in with it, one
+        // step (0x333) per chunk, past 0x3FFF towards 0x7FFF.
+        // Ignoring them left a preview playing out its queue after the game stopped it.
+        auto u32 = [&]() -> uint32_t
+        {
+            uint32_t v = 0u;
+            if (size >= 4u)
+                std::memcpy(&v, data, sizeof(v));
+            return v;
+        };
+        static const bool s_log = []()
+        {
+            const char *value = std::getenv("PS2X_SOFTFX_LOG");
+            return value != nullptr && *value != 0 && *value != '0';
+        }();
+        if (s_log && command != kSoftFxBatchCommand)
+        {
+            // Session 20: mixer time and the whole payload (softFX 'k' carries two sets of eight
+            // parameters that its mode-2 effect interpolates between - the Freestyle hunt).
+            const PS2AudioMixer &mixer = ps2AudioMixer();
+            const double at = mixer.sampleRate() != 0u
+                                  ? static_cast<double>(mixer.framesNow()) / mixer.sampleRate()
+                                  : 0.0;
+            std::fprintf(stderr, "[softfx] t=%.3f %c %u", at, static_cast<char>(command), u32());
+            if (size > 4u)
+            {
+                std::fprintf(stderr, " |");
+                for (uint32_t i = 0; i + 4u <= size && i < 128u; i += 4u)
+                {
+                    int32_t v = 0;
+                    std::memcpy(&v, data + i, sizeof(v));
+                    std::fprintf(stderr, " %d", v);
+                }
+            }
+            std::fprintf(stderr, "\n");
+        }
+        // Session 20: the same state drives softFX's DSP modes in the mixer (the synth Freestyle is
+        // mode 7: core 0's wet voices through a resonant filter that 'k' steers every frame).
+        static uint32_t s_fxMode = 0u;
+        static bool s_fxRunning = false;
+        auto publish = [&]() { ps2AudioMixer().setSoftFx(s_fxMode, s_fxRunning); };
+        // sub_590 (session 21): sceSdSetParam(SD_P_BVOLL/R core 0) - the level of everything on
+        // core 0's sound-data input (the .str streams, the Freestyle filter), a plain signed register.
+        auto setInputVolume = [](uint32_t value)
+        {
+            ps2AudioMixer().setCoreVolume(0u, PS2AudioMixer::CoreVolume::Input, 3u, static_cast<uint16_t>(value));
+        };
+        switch (command)
+        {
+        case 'd': // sub_5C8: mode 0, volume 0x3FFF, started and stopped
+            s_fxMode = 0u;
+            s_fxRunning = false;
+            setInputVolume(0x3FFFu);
+            publish();
+            return;
+        case 'f': ps2StreamAudio().setRunning(true); s_fxRunning = true; publish(); return;
+        case 'g': ps2StreamAudio().setRunning(false); s_fxRunning = false; publish(); return;
+        case 'j': ps2StreamAudio().setMode(u32()); s_fxMode = u32(); publish(); return;
+        case 'o':
+            setInputVolume(u32() & 0xFFFFu);
+            return;
+        case 'k':
+        {
+            // sub_11C8: two sets of eight dwords; the filter reads [2]/[3] of each (left, right).
+            if (size < 64u)
+                return;
+            int32_t v[16];
+            std::memcpy(v, data, sizeof(v));
+            ps2AudioMixer().setSoftFxParams(v[2], v[3], v[10], v[11]);
+            return;
+        }
+        case 'm':
+        {
+            // Session 20: core 0's MMIX input bits (sceSdGetParam/SetParam 0x800): 0 = the effect
+            // only (0x30), 1 = dry only (0xC0), 2 = both (0xF0), anything else = neither.
+            PS2AudioMixer &mixer = ps2AudioMixer();
+            uint16_t mmix = static_cast<uint16_t>(mixer.mixSwitches(0u) & 0xFF0Fu);
+            const uint32_t route = u32();
+            if (route == 0u)
+                mmix |= 0x30u;
+            else if (route == 1u)
+                mmix |= 0xC0u;
+            else if (route == 2u)
+                mmix |= 0xF0u;
+            mixer.setMixSwitches(0u, mmix);
+            return;
+        }
+        case 'n':
+        {
+            // ... and whether core 0's voices reach its effect (MSNDEL/MSNDER, 0x300).
+            PS2AudioMixer &mixer = ps2AudioMixer();
+            uint16_t mmix = static_cast<uint16_t>(mixer.mixSwitches(0u) & 0xFCFFu);
+            if (u32() != 0u)
+                mmix |= 0x300u;
+            mixer.setMixSwitches(0u, mmix);
+            return;
+        }
+        default: break;
+        }
+        if (command != kSoftFxBatchCommand)
+            return;
+
+        uint32_t offset = 0u;
+        while (size - offset >= 8u && offset <= size)
+        {
+            uint32_t recordCommand = 0u;
+            uint32_t length = 0u;
+            std::memcpy(&recordCommand, data + offset, sizeof(recordCommand));
+            std::memcpy(&length, data + offset + 4u, sizeof(length));
+            const uint32_t payload = offset + 8u;
+            if (length > size - payload)
+                break;
+            forEachSoftFxRecord(data + payload, length, recordCommand, depth + 1u);
+            offset = payload + length;
+        }
+    }
+}
+
+// Guest time for IOP-side models (4 #150): whole vsyncs at the scheduler's own 16,667 us period.
+// Deterministic per guest frame - which the wall clock is not, and #144's softFX ring draining by
+// the wall clock is what made attract mode stop repeating tick for tick.
+uint64_t PS2IopHostAdapter::guestTimeMicroseconds() const
+{
+    return m_runtime.eeScheduler().currentVSyncTick() * 16667ull;
 }
 
 void PS2IopHostAdapter::audioCommand(uint32_t sid,
@@ -253,6 +411,23 @@ void PS2IopHostAdapter::audioCommand(uint32_t sid,
     if (receive.address && !guestRange(receive.address, receive.size, receivePointer))
     {
         receivePointer = nullptr;
+    }
+    // The Harmonix synth RPC (sid 0x75433178) is Amplitude's whole music path; libsd and the
+    // rest still go to the one-shot backend.
+    if (sid == 0x75433178u)
+    {
+        ps2HarmonixSynth().command(function, sendPointer, send.size);
+        return;
+    }
+    if (sid == 0x75433776u)
+    {
+        // softFX owns `.str` streaming - the tutorial narration and the songs' metaclip previews
+        // (AMPLITUDE_RECOMP.md 4 #118). Its wire format is the same self-describing record list
+        // the synth uses: {u32 command, u32 length, payload}, possibly nested under a batch.
+        // Command 'i' carries 48 kHz 16-bit stereo PCM in 256-sample L/R blocks (#146 - not the
+        // "mono 22050" of #119); a zero-length 'i' is end of stream.
+        forEachSoftFxRecord(sendPointer, send.size, function);
+        return;
     }
     m_runtime.audioBackend().onSoundCommand(sid,
                                             function,

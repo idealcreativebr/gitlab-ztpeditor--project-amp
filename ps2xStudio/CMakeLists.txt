@@ -49,7 +49,8 @@ FetchContent_Declare(
 )
 
 set(SDL_SHARED ON  CACHE BOOL "" FORCE)
-set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+# ON: ps2xRuntime links the static SDL2 from the same checkout (it declares it first).
+set(SDL_STATIC ON CACHE BOOL "" FORCE)
 
 FetchContent_MakeAvailable(imgui imgui_colortextedit imgui_club SDL2)
 

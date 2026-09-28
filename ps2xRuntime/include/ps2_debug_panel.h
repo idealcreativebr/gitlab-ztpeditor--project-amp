@@ -15,8 +15,11 @@ public:
     void toggleVisible() { m_visible = !m_visible; }
 
 private:
+    void drawSettings(); // F2: the host display settings (ps2_host_settings.h)
+
     bool m_initialized = false;
     bool m_visible = true;
+    bool m_settingsVisible = false;
     bool m_showRegisters = true;
     unsigned int m_memoryAddress = 0x00100000u;
     unsigned int m_memoryBytes = 0x100u;

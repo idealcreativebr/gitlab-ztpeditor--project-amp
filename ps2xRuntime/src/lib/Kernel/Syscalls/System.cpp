@@ -250,30 +250,24 @@ namespace ps2_syscalls
         setReturnS32(ctx, 0);
     }
 
+    // char *GetRomName(char *romname) takes only the buffer. It copies the 14-byte rom0:ROMVER
+    // record (version, region, console type, build date) unterminated and returns the buffer.
     void GetRomName(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        uint32_t bufAddr = getRegU32(ctx, 4); // $a0
-        size_t bufSize = getRegU32(ctx, 5);   // $a1
-        char *hostBuf = reinterpret_cast<char *>(getMemPtr(rdram, bufAddr));
-        const char *romName = "ROMVER 0100";
+        const uint32_t bufAddr = getRegU32(ctx, 4); // $a0
+        static constexpr char kRomVer[] = "0160AC20020207"; // v1.60, America, retail console
+        constexpr uint32_t kRomVerBytes = sizeof(kRomVer) - 1u;
 
-        if (!hostBuf)
+        uint8_t *hostBuf = getMemPtr(rdram, bufAddr);
+        if (!hostBuf || !getMemPtr(rdram, bufAddr + kRomVerBytes - 1u))
         {
             std::cerr << "GetRomName error: Invalid buffer address" << std::endl;
-            setReturnS32(ctx, -1); // Error
-            return;
-        }
-        if (bufSize == 0)
-        {
-            setReturnS32(ctx, 0);
+            setReturnU32(ctx, 0u);
             return;
         }
 
-        strncpy(hostBuf, romName, bufSize - 1);
-        hostBuf[bufSize - 1] = '\0';
-
-        // returns the length of the string (excluding null?) or error
-        setReturnS32(ctx, (int32_t)strlen(hostBuf));
+        std::memcpy(hostBuf, kRomVer, kRomVerBytes);
+        setReturnU32(ctx, bufAddr);
     }
 
     void SifLoadElfPart(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -508,23 +502,15 @@ namespace ps2_syscalls
         const uint32_t stackSize = stackSizeSigned > 0
                                        ? static_cast<uint32_t>(stackSizeSigned)
                                        : 0u;
+        uint32_t automaticStackBase = PS2_RAM_SIZE;
         if (stack == 0xFFFFFFFFu)
         {
-            if (stackSizeSigned > 0)
+            // As on the retail kernel, the stack occupies the end of RAM and $sp starts at its top.
+            // Games size their heaps against that stack base (e.g. Amplitude grabs RAM up to it).
+            sp = PS2_RAM_SIZE;
+            if (stackSize != 0u && stackSize < PS2_RAM_SIZE)
             {
-                const uint32_t requestedSize = static_cast<uint32_t>(stackSizeSigned);
-                if (requestedSize < PS2_RAM_SIZE)
-                {
-                    sp = PS2_RAM_SIZE - requestedSize;
-                }
-                else
-                {
-                    sp = PS2_RAM_SIZE;
-                }
-            }
-            else
-            {
-                sp = PS2_RAM_SIZE;
+                automaticStackBase = (PS2_RAM_SIZE - stackSize) & ~0xFu;
             }
         }
         else if (stack != 0u)
@@ -542,7 +528,7 @@ namespace ps2_syscalls
         sp &= ~0xFu;
         if (stack == 0xFFFFFFFFu)
         {
-            initialStack = sp;
+            initialStack = automaticStackBase;
         }
         else if (stack != 0u)
         {
@@ -562,18 +548,28 @@ namespace ps2_syscalls
         const uint32_t heapBase = (heapBaseRaw + 0xFu) & ~0xFu;
 
         // Silent Hill and other games often pass -1 (0xFFFFFFFF) to mean "rest of RAM".
+        // The retail kernel ends such a heap at the calling thread's stack base.
         static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
-        uint32_t heapLimit = kDefaultGuestHeapEnd;
+        uint32_t restOfRamLimit = kDefaultGuestHeapEnd;
+        if (runtime)
+        {
+            const GuestThread *thread = runtime->eeScheduler().currentThread();
+            if (thread && thread->stackSize != 0u && thread->stack > heapBase && thread->stack <= PS2_RAM_SIZE)
+            {
+                restOfRamLimit = thread->stack;
+            }
+        }
+        uint32_t heapLimit = restOfRamLimit;
 
         if (heapSize != 0u && heapSize != 0xFFFFFFFFu)
         {
             const uint64_t candidate = static_cast<uint64_t>(heapBase) + static_cast<uint64_t>(heapSize);
-            heapLimit = static_cast<uint32_t>(std::min<uint64_t>(candidate, kDefaultGuestHeapEnd));
+            heapLimit = static_cast<uint32_t>(std::min<uint64_t>(candidate, PS2_RAM_SIZE));
         }
 
         if (heapLimit <= heapBase)
         {
-            heapLimit = kDefaultGuestHeapEnd;
+            heapLimit = restOfRamLimit;
         }
 
         if (runtime)
@@ -587,6 +583,7 @@ namespace ps2_syscalls
                           << " size=0x" << heapSize
                           << " runtimeBase=0x" << runtime->guestHeapBase()
                           << " runtimeEnd=0x" << runtime->guestHeapEnd()
+                          << " runtimeLimit=0x" << runtime->guestHeapLimit()
                           << std::dec << std::endl;
             });
 

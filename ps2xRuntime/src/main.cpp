@@ -1,7 +1,9 @@
 #include "ps2_runtime.h"
 #include "games_database.h"
+#include "runtime/ps2_disc.h"
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
 #include "ps2_debug_panel.h"
+#include "ps2_disc_setup.h"
 #endif
 
 #ifdef _DEBUG
@@ -14,6 +16,21 @@
 #include <exception>
 #include <algorithm>
 #include <cstdlib>
+#include <memory>
+#include <vector>
+#include "runtime/ps2_host_settings.h"
+#include "runtime/ps2_perf_report.h"
+
+#if defined(_WIN32)
+// Laptops with two GPUs (session 22): the drivers run a program on the discrete NVIDIA / AMD GPU
+// when its EXE exports these - otherwise an OpenGL program usually lands on the integrated GPU,
+// which keeps up at 2-3x internal resolution and falls apart above (the user's RTX 3070 Ti laptop).
+extern "C"
+{
+    __declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
+    __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+#endif
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -173,17 +190,98 @@ int main(int argc, char *argv[])
 
     try
     {
-        std::filesystem::path pathObj = getExecutablePath(argc, argv);
+        // Two layouts (session 22). DEVELOPER: an ELF path on the command line, the extracted disc
+        // folder beside it, PS2X_CD_IMAGE for sector reads - as ever. RELEASE: no path - the game
+        // comes from the player's own disc (an image, or the disc in a DVD drive), chosen on the
+        // first-boot screen and remembered; saves and settings live in the user data folder.
+        // "--choose-disc" shows the disc choices even when a remembered disc is fine; "--import-saves"
+        // opens the save import first (F2's "Import saves" restarts the game with it).
+        // "--diagnostics" turns on the frame/GPU statistics and the pasteable summary (ps2_perf_report.h).
+        bool forceDiscChoice = false;
+        bool importSaves = false;
+        bool diagnostics = false;
+        std::vector<char *> args(argv, argv + argc);
+        for (auto it = args.begin() + (args.empty() ? 0 : 1); it != args.end();)
+        {
+            const std::string arg = *it != nullptr ? std::string(*it) : std::string();
+            if (arg == "--choose-disc" || arg == "--import-saves" || arg == "--diagnostics")
+            {
+                (arg == "--choose-disc" ? forceDiscChoice : arg == "--import-saves" ? importSaves : diagnostics) = true;
+                it = args.erase(it);
+            }
+            else
+                ++it;
+        }
+        if (diagnostics)
+        {
+            for (const char *name : {"PS2X_DIAGNOSTICS", "PS2X_PRESENT_STATS", "PS2X_GPU_STATS", "PS2X_VBLANK_STATS"})
+            {
+#if defined(_WIN32)
+                _putenv_s(name, "1");
+#else
+                setenv(name, "1", 1);
+#endif
+            }
+        }
+        argc = static_cast<int>(args.size());
+        argv = args.data();
+        bool developerLayout = argc >= 2 && argv[1] && argv[1][0] != '\0';
+#if defined(PS2X_DEFAULT_BOOT_ELF)
+        developerLayout = true;
+#endif
 
-        std::string filePathStr = pathObj.string();
-        std::string elfName = pathObj.filename().string();
+        std::string filePathStr;
+        std::string elfName;
+        std::string userData;
+        if (developerLayout)
+        {
+            std::filesystem::path pathObj = getExecutablePath(argc, argv);
+            filePathStr = pathObj.string();
+            elfName = pathObj.filename().string();
+        }
+        else
+        {
+            elfName = ps2disc::expectedGame().bootElf;
+            filePathStr = std::string("cdrom0:\\") + elfName + ";1";
+            userData = ps2disc::userDataDirectory();
+#if defined(_WIN32)
+            // Started from Explorer, a windowed app has nowhere to print: the log goes to the user
+            // data folder (a fresh one each run). Output someone redirected stays where it is.
+            {
+                const std::filesystem::path base(std::u8string(userData.begin(), userData.end()));
+                if (_fileno(stderr) < 0)
+                    _wfreopen((base / "project-amp.log").c_str(), L"w", stderr);
+                if (_fileno(stdout) < 0)
+                    _wfreopen((base / "project-amp.out.log").c_str(), L"w", stdout);
+            }
+#endif
+            if (const char *settings = std::getenv("PS2X_SETTINGS"); settings == nullptr || *settings == 0)
+            {
+                const std::string settingsFile = userData + "\\settings.ini";
+#if defined(_WIN32)
+                _putenv_s("PS2X_SETTINGS", settingsFile.c_str());
+#else
+                setenv("PS2X_SETTINGS", settingsFile.c_str(), 1);
+#endif
+            }
+            perfreport::setOutputPath(userData + "\\project-amp-perf.txt");
+        }
+        // The machine (always logged: GPUs, power, Windows) - the first thing a bug report needs.
+        perfreport::logSystem();
+        if (perfreport::enabled())
+            std::cerr << "[diagnostics] on: frame, GPU and VBlank statistics every 2 s; summary in project-amp-perf.txt"
+                      << std::endl;
         std::string normalizedId = normalizeGameId(elfName);
 
         std::string windowTitle = "PS2-Recomp | ";
         const char *gameName = getGameName(normalizedId);
 
 #if !defined(PLATFORM_VITA)
-        if (gameName)
+        if (!developerLayout)
+        {
+            windowTitle = "Project Amp"; // the release's name (session 22)
+        }
+        else if (gameName)
         {
             windowTitle += std::string(gameName) + " | " + elfName;
         }
@@ -193,6 +291,21 @@ int main(int argc, char *argv[])
             windowTitle += elfName;
         }
 
+#if (defined(_WIN32) || defined(__linux__)) && !defined(__ANDROID__) && !defined(PLATFORM_VITA)
+        // The OpenGL rasterizer is the runner's default since session 16 (AMPLITUDE_RECOMP.md 4
+        // #137, #145). It has to be chosen before the runtime - and its GS - is constructed.
+        // PS2X_GS_BACKEND=cpu keeps the CPU reference; unit tests and tools that build a GS
+        // themselves are unaffected. Without usable GL 3.3 the GPU backend falls back to its
+        // internal CPU model by itself.
+        if (const char *backend = std::getenv("PS2X_GS_BACKEND"); backend == nullptr || *backend == 0)
+        {
+#if defined(_WIN32)
+            _putenv_s("PS2X_GS_BACKEND", "gpu");
+#else
+            setenv("PS2X_GS_BACKEND", "gpu", 0);
+#endif
+        }
+#endif
         PS2Runtime runtime;
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
         // This hook is to prevent leak rlimgui deps to recompiler etc
@@ -220,6 +333,75 @@ int main(int argc, char *argv[])
             return 1;
         }
 
+        if (!developerLayout)
+        {
+#if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+            if (!ps2DiscSetupRun(forceDiscChoice, importSaves))
+            {
+                perfreport::flush();
+                std::cout.flush();
+                std::cerr.flush();
+                std::_Exit(0); // the player closed the window
+            }
+#else
+            {
+                std::string error;
+                const char *env = std::getenv("PS2X_DISC");
+                std::unique_ptr<ps2disc::Disc> disc =
+                    ps2disc::openFromSetting(env && *env ? std::string(env) : hostSettings().discSource, error);
+                const ps2disc::Identity identity = disc ? disc->identify() : ps2disc::Identity{};
+                if (!disc || !identity.matches)
+                {
+                    std::cerr << "[disc] " << (disc ? identity.message : error) << std::endl;
+                    return 1;
+                }
+                ps2disc::setCurrent(std::move(disc));
+            }
+#endif
+            // Saves, the settings and host: paths in the user data folder; the disc serves cdrom0:.
+            PS2Runtime::IoPaths paths;
+            const std::filesystem::path base(std::u8string(userData.begin(), userData.end()));
+            paths.elfPath = base / elfName;
+            paths.elfDirectory = base;
+            paths.hostRoot = base;
+            paths.cdRoot = base;
+            paths.mcRoot = base / "mc0";
+            if (ps2disc::current()->kind() == ps2disc::Disc::Kind::Image)
+            {
+                const std::string &image = ps2disc::current()->description();
+                paths.cdImage = std::filesystem::path(std::u8string(image.begin(), image.end()));
+            }
+            PS2Runtime::setIoPaths(paths);
+            std::cerr << "[disc] playing from " << ps2disc::current()->description() << "; user data in " << userData
+                      << std::endl;
+        }
+
+#if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+        // The launcher (session 23): the game boots behind it and waits at its title screen until
+        // "Play". Every normal start of the release layout - not right after the player went through
+        // the disc choices or the save import, nor in the developer layout. PS2X_LAUNCHER=0/1 overrides.
+        {
+            bool launcher = !developerLayout && hostSettings().launcher && !ps2DiscSetupShown();
+            if (const char *env = std::getenv("PS2X_LAUNCHER"); env != nullptr && *env != 0)
+                launcher = *env != '0';
+            ps2LauncherSetActive(launcher);
+            // Session 24: with skip intro on it covers the boot; off, the intro plays in view first.
+            ps2LauncherSetBootHidden(launcher && hostSettings().skipIntroMovie);
+            // ...and runs at host speed until the title (PS2X_BOOT_TURBO=0: real time).
+            {
+                const char *turbo = std::getenv("PS2X_BOOT_TURBO");
+                if (launcher && hostSettings().skipIntroMovie && !(turbo != nullptr && *turbo == '0'))
+                    ps2EeSetTurbo(true);
+            }
+            if (launcher)
+                std::cerr << "[launcher] on: the game waits at its title screen"
+                          << (hostSettings().skipIntroMovie ? "" : " (after the intro, in view)") << std::endl;
+        }
+#endif
+        // Session 24: the first start of the release layout plays the whole intro; reaching the title
+        // turns skip intro on for every start after it (ps2_runtime.cpp).
+        ps2IntroSetFirstBoot(!developerLayout && !hostSettings().introSeen);
+
         if (!runtime.loadELF(filePathStr))
         {
             std::cerr << "Failed to load ELF file: " << filePathStr << std::endl;
@@ -227,6 +409,7 @@ int main(int argc, char *argv[])
         }
 
         runtime.run();
+        perfreport::flush();
 
 #ifdef _DEBUG
         ps2_log::print_saved_location();

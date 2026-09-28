@@ -1,0 +1,594 @@
+// Our own WASAPI output for the mixer - see runtime/ps2_audio_wasapi.h (session 23).
+// This file must not include raylib (its names collide with <windows.h>).
+
+#include "runtime/ps2_audio_wasapi.h"
+
+#if defined(_WIN32)
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <audioclient.h>
+#include <mmdeviceapi.h>
+#include <propidl.h>
+#include <propsys.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#pragma comment(lib, "ole32.lib")
+
+namespace
+{
+    // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT / _PCM without pulling in ksmedia.h.
+    const GUID kSubtypeFloat = {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+    const GUID kSubtypePcm = {0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+    // PKEY_Device_FriendlyName
+    const PROPERTYKEY kFriendlyName = {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
+
+    template <typename T>
+    void release(T *&p)
+    {
+        if (p != nullptr)
+        {
+            p->Release();
+            p = nullptr;
+        }
+    }
+
+    enum class Sample
+    {
+        Float32,
+        Int16,
+        Int32,
+        Unsupported
+    };
+
+    std::thread g_thread;
+    std::atomic<bool> g_run{false};
+    std::atomic<bool> g_running{false};
+    std::atomic<float> g_volume{1.0f};
+    ps2wasapi::RenderFn g_render = nullptr;
+    uint32_t g_rate = 48000u;
+    std::mutex g_statusMutex;
+    ps2wasapi::Status g_status;
+
+    struct Stream
+    {
+        IMMDevice *device = nullptr;
+        IAudioClient *client = nullptr;
+        IAudioRenderClient *render = nullptr;
+        HANDLE event = nullptr;
+        std::wstring id;
+        uint32_t bufferFrames = 0;
+        uint32_t period = 0;
+        uint32_t target = 0; // frames kept queued after each write
+        uint32_t channels = 2;
+        Sample sample = Sample::Float32;
+
+        void close()
+        {
+            if (client != nullptr)
+                client->Stop();
+            release(render);
+            release(client);
+            release(device);
+            if (event != nullptr)
+            {
+                CloseHandle(event);
+                event = nullptr;
+            }
+        }
+    };
+
+    std::wstring defaultDeviceId(IMMDeviceEnumerator *enumerator)
+    {
+        IMMDevice *device = nullptr;
+        std::wstring id;
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)))
+        {
+            LPWSTR text = nullptr;
+            if (SUCCEEDED(device->GetId(&text)) && text != nullptr)
+            {
+                id = text;
+                CoTaskMemFree(text);
+            }
+        }
+        release(device);
+        return id;
+    }
+
+    Sample sampleOf(const WAVEFORMATEX *wf)
+    {
+        GUID sub = {};
+        if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->cbSize >= 22)
+            sub = reinterpret_cast<const WAVEFORMATEXTENSIBLE *>(wf)->SubFormat;
+        else if (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT)
+            sub = kSubtypeFloat;
+        else if (wf->wFormatTag == WAVE_FORMAT_PCM)
+            sub = kSubtypePcm;
+        if (sub == kSubtypeFloat && wf->wBitsPerSample == 32)
+            return Sample::Float32;
+        if (sub == kSubtypePcm && wf->wBitsPerSample == 16)
+            return Sample::Int16;
+        if (sub == kSubtypePcm && wf->wBitsPerSample == 32 &&
+            (wf->wFormatTag != WAVE_FORMAT_EXTENSIBLE ||
+             reinterpret_cast<const WAVEFORMATEXTENSIBLE *>(wf)->Samples.wValidBitsPerSample >= 24))
+            return Sample::Int32;
+        return Sample::Unsupported;
+    }
+
+    bool open(IMMDeviceEnumerator *enumerator, Stream &s)
+    {
+        s.close();
+        if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &s.device)))
+            return false;
+        {
+            LPWSTR text = nullptr;
+            if (SUCCEEDED(s.device->GetId(&text)) && text != nullptr)
+            {
+                s.id = text;
+                CoTaskMemFree(text);
+            }
+        }
+        std::string name = "default device";
+        {
+            IPropertyStore *props = nullptr;
+            if (SUCCEEDED(s.device->OpenPropertyStore(STGM_READ, &props)))
+            {
+                PROPVARIANT v;
+                PropVariantInit(&v);
+                if (SUCCEEDED(props->GetValue(kFriendlyName, &v)) && v.vt == VT_LPWSTR && v.pwszVal != nullptr)
+                {
+                    char buffer[128];
+                    WideCharToMultiByte(CP_UTF8, 0, v.pwszVal, -1, buffer, sizeof(buffer), nullptr, nullptr);
+                    name = buffer;
+                }
+                PropVariantClear(&v);
+                release(props);
+            }
+        }
+
+        IAudioClient3 *client3 = nullptr;
+        if (FAILED(s.device->Activate(__uuidof(IAudioClient3), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(&client3))))
+            client3 = nullptr;
+        if (client3 != nullptr)
+            s.client = client3; // an IAudioClient3 is an IAudioClient
+        else if (FAILED(s.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(&s.client))))
+            return false;
+
+        WAVEFORMATEX *mix = nullptr;
+        if (FAILED(s.client->GetMixFormat(&mix)) || mix == nullptr)
+            return false;
+        const Sample mixSample = sampleOf(mix);
+        const bool native = mix->nSamplesPerSec == g_rate && mix->nChannels >= 2 && mixSample != Sample::Unsupported;
+
+        bool lowLatency = false;
+        HRESULT hr = E_FAIL;
+        if (native && client3 != nullptr)
+        {
+            UINT32 def = 0, fundamental = 0, minPeriod = 0, maxPeriod = 0;
+            if (SUCCEEDED(client3->GetSharedModeEnginePeriod(mix, &def, &fundamental, &minPeriod, &maxPeriod)) &&
+                fundamental != 0u)
+            {
+                uint32_t want = minPeriod;
+                if (const char *value = std::getenv("PS2X_AUDIO_PERIOD"))
+                    want = static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
+                want = std::clamp<uint32_t>((want + fundamental - 1u) / fundamental * fundamental, minPeriod, maxPeriod);
+                hr = client3->InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, want, mix, nullptr);
+                if (SUCCEEDED(hr))
+                {
+                    lowLatency = want < def;
+                    s.period = want;
+                }
+                std::fprintf(stderr, "[audio] %s: engine periods %u..%u frames (default %u, step %u) - %s %u\n",
+                             name.c_str(), minPeriod, maxPeriod, def, fundamental,
+                             SUCCEEDED(hr) ? "using" : "could not use", want);
+            }
+        }
+        if (FAILED(hr))
+        {
+            // An ordinary shared stream: the device's own format when it is ours, else ours
+            // converted by Windows.
+            WAVEFORMATEXTENSIBLE ours{};
+            const WAVEFORMATEX *format = mix;
+            DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+            if (!native)
+            {
+                ours.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+                ours.Format.nChannels = 2;
+                ours.Format.nSamplesPerSec = g_rate;
+                ours.Format.wBitsPerSample = 32;
+                ours.Format.nBlockAlign = 8;
+                ours.Format.nAvgBytesPerSec = g_rate * 8u;
+                ours.Format.cbSize = 22;
+                ours.Samples.wValidBitsPerSample = 32;
+                ours.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+                ours.SubFormat = kSubtypeFloat;
+                format = &ours.Format;
+                flags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            }
+            // A fresh client: a failed InitializeSharedAudioStream may leave the first unusable.
+            release(s.client);
+            client3 = nullptr;
+            if (FAILED(s.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(&s.client))))
+            {
+                CoTaskMemFree(mix);
+                return false;
+            }
+            hr = s.client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0 /* the engine's own period */, 0, format, nullptr);
+            if (FAILED(hr))
+            {
+                std::fprintf(stderr, "[audio] %s: WASAPI initialize failed (0x%08lX)\n", name.c_str(), static_cast<unsigned long>(hr));
+                CoTaskMemFree(mix);
+                return false;
+            }
+            REFERENCE_TIME defaultPeriod = 0, minimumPeriod = 0;
+            s.client->GetDevicePeriod(&defaultPeriod, &minimumPeriod);
+            s.period = static_cast<uint32_t>(defaultPeriod * g_rate / 10000000ll);
+            s.channels = native ? mix->nChannels : 2u;
+            s.sample = native ? mixSample : Sample::Float32;
+        }
+        else
+        {
+            s.channels = mix->nChannels;
+            s.sample = mixSample;
+        }
+        const uint32_t deviceRate = mix->nSamplesPerSec;
+        const uint32_t deviceChannels = mix->nChannels;
+        CoTaskMemFree(mix);
+
+        if (FAILED(s.client->GetBufferSize(&s.bufferFrames)) || s.bufferFrames == 0u)
+            return false;
+        s.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (s.event == nullptr || FAILED(s.client->SetEventHandle(s.event)) ||
+            FAILED(s.client->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void **>(&s.render))))
+            return false;
+        if (s.period == 0u)
+            s.period = std::max(1u, s.bufferFrames / 2u);
+        // What the engine takes at its next pass, plus a margin for our own wake-up: 128 frames
+        // (2.7 ms) on a 10 ms period, a whole period on a small one. An underrun widens it.
+        s.target = std::min(s.bufferFrames, s.period + (s.period >= 256u ? 128u : s.period));
+        REFERENCE_TIME latency = 0;
+        s.client->GetStreamLatency(&latency);
+
+        // Start with the queue full of silence, so the first period is never short.
+        BYTE *data = nullptr;
+        if (SUCCEEDED(s.render->GetBuffer(s.target, &data)))
+            s.render->ReleaseBuffer(s.target, AUDCLNT_BUFFERFLAGS_SILENT);
+        if (FAILED(s.client->Start()))
+            return false;
+
+        std::lock_guard<std::mutex> lock(g_statusMutex);
+        g_status = ps2wasapi::Status{};
+        g_status.lowLatency = lowLatency;
+        g_status.periodFrames = s.period;
+        g_status.queuedFrames = s.target;
+        g_status.streamLatencyMs = static_cast<double>(latency) / 10000.0;
+        g_status.deviceRate = deviceRate;
+        g_status.deviceChannels = deviceChannels;
+        std::snprintf(g_status.device, sizeof(g_status.device), "%s", name.c_str());
+        std::fprintf(stderr,
+                     "[audio] WASAPI %s stream on %s: %u-frame period (%.2f ms), %u frames queued, buffer %u, stream latency %.2f ms, device %u Hz %u ch\n",
+                     lowLatency ? "low-latency" : "shared", name.c_str(), s.period, 1000.0 * s.period / g_rate, s.target,
+                     s.bufferFrames, g_status.streamLatencyMs, deviceRate, deviceChannels);
+        return true;
+    }
+
+    void writeFrames(Stream &s, uint32_t frames, std::vector<int16_t> &pcm)
+    {
+        BYTE *data = nullptr;
+        if (FAILED(s.render->GetBuffer(frames, &data)) || data == nullptr)
+            return;
+        pcm.resize(static_cast<size_t>(frames) * 2u);
+        g_render(pcm.data(), frames);
+        const float gain = g_volume.load(std::memory_order_relaxed);
+        const uint32_t ch = s.channels;
+        switch (s.sample)
+        {
+        case Sample::Float32:
+        {
+            float *out = reinterpret_cast<float *>(data);
+            const float scale = gain / 32768.0f;
+            for (uint32_t i = 0; i < frames; ++i)
+            {
+                out[i * ch + 0u] = static_cast<float>(pcm[i * 2u + 0u]) * scale;
+                out[i * ch + 1u] = static_cast<float>(pcm[i * 2u + 1u]) * scale;
+                for (uint32_t c = 2; c < ch; ++c)
+                    out[i * ch + c] = 0.0f;
+            }
+            break;
+        }
+        case Sample::Int16:
+        {
+            int16_t *out = reinterpret_cast<int16_t *>(data);
+            for (uint32_t i = 0; i < frames; ++i)
+            {
+                out[i * ch + 0u] = static_cast<int16_t>(std::lround(pcm[i * 2u + 0u] * gain));
+                out[i * ch + 1u] = static_cast<int16_t>(std::lround(pcm[i * 2u + 1u] * gain));
+                for (uint32_t c = 2; c < ch; ++c)
+                    out[i * ch + c] = 0;
+            }
+            break;
+        }
+        case Sample::Int32:
+        {
+            int32_t *out = reinterpret_cast<int32_t *>(data);
+            for (uint32_t i = 0; i < frames; ++i)
+            {
+                out[i * ch + 0u] = static_cast<int32_t>(std::lround(pcm[i * 2u + 0u] * gain)) * 65536;
+                out[i * ch + 1u] = static_cast<int32_t>(std::lround(pcm[i * 2u + 1u] * gain)) * 65536;
+                for (uint32_t c = 2; c < ch; ++c)
+                    out[i * ch + c] = 0;
+            }
+            break;
+        }
+        default:
+            std::memset(data, 0, static_cast<size_t>(frames) * ch * 4u);
+            break;
+        }
+        s.render->ReleaseBuffer(frames, 0);
+    }
+
+    void threadMain(std::atomic<int> *result)
+    {
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        IMMDeviceEnumerator *enumerator = nullptr;
+        Stream s;
+        bool ok = SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                             reinterpret_cast<void **>(&enumerator))) &&
+                  open(enumerator, s);
+        result->store(ok ? 1 : -1, std::memory_order_release);
+        if (!ok)
+        {
+            s.close();
+            release(enumerator);
+            if (SUCCEEDED(com))
+                CoUninitialize();
+            return;
+        }
+        g_running.store(true, std::memory_order_release);
+        std::vector<int16_t> pcm;
+        auto lastDeviceCheck = std::chrono::steady_clock::now();
+        while (g_run.load(std::memory_order_acquire))
+        {
+            const DWORD wait = WaitForSingleObject(s.event, 200);
+            bool reopen = false;
+            if (wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT)
+            {
+                UINT32 padding = 0;
+                const HRESULT hr = s.client->GetCurrentPadding(&padding);
+                if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING)
+                    reopen = true;
+                else if (SUCCEEDED(hr))
+                {
+                    // Empty when the engine came for more: it played silence (a click). Keep more.
+                    if (padding == 0u && wait == WAIT_OBJECT_0 && s.target < std::min(s.bufferFrames, 2u * s.period))
+                    {
+                        s.target = std::min({s.bufferFrames, 2u * s.period, s.target + 128u});
+                        std::lock_guard<std::mutex> lock(g_statusMutex);
+                        g_status.queuedFrames = s.target;
+                        ++g_status.underruns;
+                        std::fprintf(stderr, "[audio] output ran dry - now keeping %u frames queued\n", s.target);
+                    }
+                    if (padding < s.target)
+                        writeFrames(s, std::min(s.target - padding, s.bufferFrames - padding), pcm);
+                }
+            }
+            // The default device changed (headphones plugged in, a new default chosen): follow it.
+            const auto now = std::chrono::steady_clock::now();
+            if (!reopen && now - lastDeviceCheck > std::chrono::seconds(1))
+            {
+                lastDeviceCheck = now;
+                const std::wstring id = defaultDeviceId(enumerator);
+                reopen = !id.empty() && id != s.id;
+            }
+            if (reopen)
+            {
+                std::fprintf(stderr, "[audio] output device changed or lost - reopening\n");
+                while (g_run.load(std::memory_order_acquire) && !open(enumerator, s))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            }
+        }
+        s.close();
+        release(enumerator);
+        g_running.store(false, std::memory_order_release);
+        if (SUCCEEDED(com))
+            CoUninitialize();
+    }
+}
+
+namespace
+{
+    std::thread g_probeThread;
+    std::atomic<bool> g_probeRun{false};
+
+    void probeMain(ps2wasapi::ProbeHeardFn heard)
+    {
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        IMMDeviceEnumerator *enumerator = nullptr;
+        IMMDevice *device = nullptr;
+        IAudioClient *client = nullptr;
+        IAudioCaptureClient *capture = nullptr;
+        WAVEFORMATEX *mix = nullptr;
+        bool ok = SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                             reinterpret_cast<void **>(&enumerator))) &&
+                  SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) &&
+                  SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(&client))) &&
+                  SUCCEEDED(client->GetMixFormat(&mix)) && sampleOf(mix) == Sample::Float32 &&
+                  SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2000000, 0, mix, nullptr)) &&
+                  SUCCEEDED(client->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void **>(&capture))) &&
+                  SUCCEEDED(client->Start());
+        std::fprintf(stderr, "[latency] audio probe: loopback capture %s\n", ok ? "running" : "unavailable");
+        const uint32_t channels = ok ? mix->nChannels : 0u;
+        const double rate = ok ? static_cast<double>(mix->nSamplesPerSec) : 48000.0;
+        float previous = 0.0f;
+        int run = 0, cooldown = 0;
+        float peak = 0.0f;
+        uint64_t captured = 0, silentPackets = 0;
+        auto lastLevel = std::chrono::steady_clock::now();
+        while (ok && g_probeRun.load(std::memory_order_acquire))
+        {
+            if (std::chrono::steady_clock::now() - lastLevel > std::chrono::seconds(5))
+            {
+                lastLevel = std::chrono::steady_clock::now();
+                std::fprintf(stderr, "[latency] audio probe: loopback heard %llu frames, peak %.3f, %llu silent packets\n",
+                             static_cast<unsigned long long>(captured), peak, static_cast<unsigned long long>(silentPackets));
+                peak = 0.0f;
+                captured = silentPackets = 0;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            UINT32 packet = 0;
+            while (SUCCEEDED(capture->GetNextPacketSize(&packet)) && packet != 0u)
+            {
+                BYTE *data = nullptr;
+                UINT32 frames = 0;
+                DWORD flags = 0;
+                UINT64 devicePosition = 0, qpcPosition = 0; // qpc in 100 ns units
+                if (FAILED(capture->GetBuffer(&data, &frames, &flags, &devicePosition, &qpcPosition)))
+                    break;
+                const float *samples = reinterpret_cast<const float *>(data);
+                captured += frames;
+                silentPackets += (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? 1u : 0u;
+                for (UINT32 i = 0; i < frames; ++i)
+                {
+                    const float s = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? 0.0f : samples[i * channels];
+                    peak = std::max(peak, std::fabs(s));
+                    if (cooldown > 0)
+                    {
+                        --cooldown;
+                        previous = s;
+                        continue;
+                    }
+                    const bool loud = std::fabs(s) > 0.3f;
+                    run = (loud && std::fabs(previous) > 0.3f && ((s > 0.0f) != (previous > 0.0f))) ? run + 1 : (loud ? 1 : 0);
+                    previous = s;
+                    if (run >= 8)
+                    {
+                        // The burst began 7 samples before this one.
+                        const double startNs = static_cast<double>(qpcPosition) * 100.0 +
+                                               (static_cast<double>(i) - 7.0) * 1e9 / rate;
+                        heard(static_cast<int64_t>(startNs));
+                        run = 0;
+                        cooldown = 4800; // 100 ms
+                    }
+                }
+                capture->ReleaseBuffer(frames);
+            }
+        }
+        if (client != nullptr)
+            client->Stop();
+        release(capture);
+        release(client);
+        release(device);
+        release(enumerator);
+        if (mix != nullptr)
+            CoTaskMemFree(mix);
+        if (SUCCEEDED(com))
+            CoUninitialize();
+    }
+}
+
+namespace ps2wasapi
+{
+    bool startLoopbackProbe(ProbeHeardFn heard)
+    {
+        if (g_probeRun.exchange(true, std::memory_order_acq_rel))
+            return true;
+        g_probeThread = std::thread(probeMain, heard);
+        return true;
+    }
+
+    void stopLoopbackProbe()
+    {
+        if (!g_probeRun.exchange(false, std::memory_order_acq_rel))
+            return;
+        if (g_probeThread.joinable())
+            g_probeThread.join();
+    }
+
+    bool start(uint32_t sampleRate, RenderFn render)
+    {
+        if (g_run.load(std::memory_order_acquire))
+            return g_running.load(std::memory_order_acquire);
+        const char *backend = std::getenv("PS2X_AUDIO_BACKEND");
+        if (backend != nullptr && std::strcmp(backend, "raylib") == 0)
+            return false;
+        g_rate = sampleRate;
+        g_render = render;
+        std::atomic<int> result{0};
+        g_run.store(true, std::memory_order_release);
+        g_thread = std::thread(threadMain, &result);
+        while (result.load(std::memory_order_acquire) == 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (result.load() < 0)
+        {
+            g_run.store(false, std::memory_order_release);
+            g_thread.join();
+            return false;
+        }
+        return true;
+    }
+
+    void stop()
+    {
+        if (!g_run.exchange(false, std::memory_order_acq_rel))
+            return;
+        if (g_thread.joinable())
+            g_thread.join();
+    }
+
+    bool running()
+    {
+        return g_running.load(std::memory_order_acquire);
+    }
+
+    void setVolume(float volume)
+    {
+        g_volume.store(volume, std::memory_order_relaxed);
+    }
+
+    Status status()
+    {
+        std::lock_guard<std::mutex> lock(g_statusMutex);
+        return g_status;
+    }
+
+    double outputPathLatencyMs()
+    {
+        if (!running())
+            return 0.0;
+        std::lock_guard<std::mutex> lock(g_statusMutex);
+        return 1000.0 * static_cast<double>(g_status.periodFrames + g_status.queuedFrames) / static_cast<double>(g_rate) +
+               g_status.streamLatencyMs;
+    }
+}
+
+#else
+
+namespace ps2wasapi
+{
+    bool start(uint32_t, RenderFn) { return false; }
+    void stop() {}
+    bool running() { return false; }
+    void setVolume(float) {}
+    Status status() { return Status{}; }
+    double outputPathLatencyMs() { return 0.0; }
+    bool startLoopbackProbe(ProbeHeardFn) { return false; }
+    void stopLoopbackProbe() {}
+}
+
+#endif

@@ -1,5 +1,7 @@
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/ps2_gfx_census.h" // TEMP diag
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_gpu_backend.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include <atomic>
@@ -8,7 +10,32 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <sstream>
+#include <thread>
+
+namespace
+{
+    // The HOST (main) thread's way into GS::m_stateMutex (session 16, AMPLITUDE_RECOMP.md 4 #145).
+    // The producer - the VIF1 worker, or the EE - holds that mutex for a whole GIF packet, and
+    // inside it GSGpuBackend::Submit can wait for THIS thread to execute the draws it has
+    // recorded (back-pressure). Blocking plainly would close a cycle - the EE waits in vif1Sync
+    // for the worker, the worker for the main thread, the main thread for the lock - which hung
+    // attract mode at song starts. So while this thread waits for the lock, back-pressure is
+    // lifted and the producer runs on to the end of its packet. (A first version pumped in a
+    // try_lock loop instead - equally correct and measured equally fast, but it spins a core.)
+    std::unique_lock<std::recursive_mutex> lockStateFromHost(std::recursive_mutex &mutex)
+    {
+        std::unique_lock<std::recursive_mutex> lock(mutex, std::try_to_lock);
+        if (!lock.owns_lock())
+        {
+            GSGpuBackendHostWantsGsLock(true);
+            lock.lock();
+            GSGpuBackendHostWantsGsLock(false);
+        }
+        return lock;
+    }
+}
 
 namespace
 {
@@ -102,11 +129,36 @@ namespace
     std::atomic<uint32_t> s_debugTexaWriteCount{0};
     std::atomic<uint32_t> s_debugCvFontUploadCount{0};
     std::atomic<uint32_t> s_debugLocalCopyCount{0};
+
+    // The first-N debug prints below take a ticket from one of these counters on EVERY register
+    // write, vertex and kick (the ps2_runtime build defines AGRESSIVE_LOGS for the census and
+    // watchdog), and a `lock xadd` per GS register is not free at ~2.7M registers a second
+    // (session 16). A relaxed load first means the atomic read-modify-write is only paid while
+    // the print budget lasts; once spent, the ticket is `budget` and the caller prints nothing.
+    inline uint32_t debugTicket(std::atomic<uint32_t> &counter, uint32_t budget)
+    {
+        if (counter.load(std::memory_order_relaxed) >= budget)
+            return budget;
+        return counter.fetch_add(1u, std::memory_order_relaxed);
+    }
 }
 
 
+namespace
+{
+    // PS2X_GS_BACKEND=gpu selects the OpenGL rasterizer (AMPLITUDE_RECOMP.md 4 #137). Unset means
+    // the CPU backend HERE - the reference, and what unit tests get - but the game runner's main()
+    // sets gpu when the user has not chosen (session 16, #145).
+    std::unique_ptr<GSRasterBackend> makeDefaultBackend()
+    {
+        if (GSGpuBackend::Requested())
+            return std::make_unique<GSGpuBackend>();
+        return std::make_unique<GSCpuBackend>();
+    }
+}
+
 GS::GS()
-    : m_backend(std::make_unique<GSCpuBackend>())
+    : m_backend(makeDefaultBackend())
 {
     reset();
 }
@@ -117,7 +169,7 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
     m_localMemorySize = vramSize;
     m_privRegs = privRegs;
     if (!m_backend)
-        m_backend = std::make_unique<GSCpuBackend>();
+        m_backend = makeDefaultBackend();
     m_backend->Initialize(vram, vramSize);
     reset();
 }
@@ -528,7 +580,7 @@ void GS::latchHostPresentationFrame()
 {
     GSPresentationRequest request{};
     {
-        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+        const auto lock = lockStateFromHost(m_stateMutex); // main thread: never block without pumping
         if (!m_backend || !m_privRegs)
         {
             std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
@@ -570,7 +622,7 @@ void GS::latchHostPresentationFrame()
 
     if (hasFrame)
     {
-        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+        const auto lock = lockStateFromHost(m_stateMutex);
         recordPresentDebugEventUnlocked(displayFbp, sourceFbp, width, height, usedPreferred);
     }
 }
@@ -638,6 +690,7 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
     return true;
 }
 
+
 void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
@@ -648,7 +701,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
         return;
 
     PS2_IF_AGRESSIVE_LOGS({
-        const uint32_t packetIndex = s_debugGifPacketCount.fetch_add(1, std::memory_order_relaxed);
+        const uint32_t packetIndex = debugTicket(s_debugGifPacketCount, 48u);
         if (packetIndex < 48u)
         {
             const uint64_t tagLo = loadLE64(data);
@@ -912,7 +965,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
         uint8_t f = static_cast<uint8_t>((hi >> 36) & 0xFF);
         bool adk = ((hi >> 47) & 1) != 0;
         PS2_IF_AGRESSIVE_LOGS({
-            const uint32_t debugIndex = s_debugGsPackedVertexCount.fetch_add(1, std::memory_order_relaxed);
+            const uint32_t debugIndex = debugTicket(s_debugGsPackedVertexCount, 64u);
             if (debugIndex < 64u)
             {
                 RUNTIME_LOG("[gs:packed-xyzf] idx=" << debugIndex
@@ -950,7 +1003,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
         uint32_t z = static_cast<uint32_t>(hi & 0xFFFFFFFF);
         bool adk = ((hi >> 47) & 1) != 0;
         PS2_IF_AGRESSIVE_LOGS({
-            const uint32_t debugIndex = s_debugGsPackedVertexCount.fetch_add(1, std::memory_order_relaxed);
+            const uint32_t debugIndex = debugTicket(s_debugGsPackedVertexCount, 64u);
             if (debugIndex < 64u)
             {
                 RUNTIME_LOG("[gs:packed-xyz] idx=" << debugIndex
@@ -986,7 +1039,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
     case 0x0C:
     {
         PS2_IF_AGRESSIVE_LOGS({
-            const uint32_t debugIndex = s_debugGsPackedVertexCount.fetch_add(1, std::memory_order_relaxed);
+            const uint32_t debugIndex = debugTicket(s_debugGsPackedVertexCount, 64u);
             if (debugIndex < 64u)
             {
                 RUNTIME_LOG("[gs:packed-xyzf3] idx=" << debugIndex
@@ -1017,7 +1070,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
     case 0x0D:
     {
         PS2_IF_AGRESSIVE_LOGS({
-            const uint32_t debugIndex = s_debugGsPackedVertexCount.fetch_add(1, std::memory_order_relaxed);
+            const uint32_t debugIndex = debugTicket(s_debugGsPackedVertexCount, 64u);
             if (debugIndex < 64u)
             {
                 RUNTIME_LOG("[gs:packed-xyz3] idx=" << debugIndex
@@ -1065,6 +1118,13 @@ void GS::writeRegister(uint8_t regAddr, uint64_t value)
     writeRegisterUnlocked(regAddr, value);
 }
 
+void GS::flush()
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (m_backend)
+        m_backend->Flush();
+}
+
 void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
 {
     const bool interestingReg =
@@ -1100,7 +1160,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     PS2_IF_AGRESSIVE_LOGS({
         if (interestingReg)
         {
-            const uint32_t debugIndex = s_debugGsRegisterCount.fetch_add(1, std::memory_order_relaxed);
+            const uint32_t debugIndex = debugTicket(s_debugGsRegisterCount, 128u);
             if (debugIndex < 128u)
             {
                 RUNTIME_LOG("[gs:reg] idx=" << debugIndex
@@ -1124,7 +1184,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         regAddr == GS_REG_SCISSOR_2;
     PS2_IF_AGRESSIVE_LOGS({
         if (isCopyRelevantReg &&
-            s_debugCopyRegCount.fetch_add(1u, std::memory_order_relaxed) < 64u)
+            debugTicket(s_debugCopyRegCount, 64u) < 64u)
         {
             RUNTIME_LOG("[gs:copy-reg] reg=0x"
                         << std::hex << static_cast<uint32_t>(regAddr)
@@ -1528,7 +1588,7 @@ void GS::vertexKick(bool drawing)
     ++m_vtxIndex;
 
     PS2_IF_AGRESSIVE_LOGS({
-        const uint32_t debugIndex = s_debugGsVertexKickCount.fetch_add(1, std::memory_order_relaxed);
+        const uint32_t debugIndex = debugTicket(s_debugGsVertexKickCount, 96u);
         if (debugIndex < 96u)
         {
             RUNTIME_LOG("[gs:kick] idx=" << debugIndex

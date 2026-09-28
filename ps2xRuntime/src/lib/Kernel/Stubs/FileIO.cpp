@@ -1,6 +1,11 @@
 #include "Common.h"
 #include "FileIO.h"
 
+namespace ps2_syscalls
+{
+    bool discFileBusy(uint8_t *rdram, int ps2Fd); // Syscalls/FileIO.cpp (session 22)
+}
+
 namespace ps2_stubs
 {
     void sceFsDbChk(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -8,24 +13,26 @@ namespace ps2_stubs
         TODO_NAMED("sceFsDbChk", rdram, ctx, runtime);
     }
 
+    // The SCE fs semaphore only serializes the EE file-I/O RPC path. The runtime services
+    // file I/O itself, so there is nothing to lock.
     void sceFsIntrSigSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        TODO_NAMED("sceFsIntrSigSema", rdram, ctx, runtime);
+        setReturnS32(ctx, 0);
     }
 
     void sceFsSemExit(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        TODO_NAMED("sceFsSemExit", rdram, ctx, runtime);
+        setReturnS32(ctx, 0);
     }
 
     void sceFsSemInit(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        TODO_NAMED("sceFsSemInit", rdram, ctx, runtime);
+        setReturnS32(ctx, 0);
     }
 
     void sceFsSigSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        TODO_NAMED("sceFsSigSema", rdram, ctx, runtime);
+        setReturnS32(ctx, 0);
     }
 
     void close(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -81,7 +88,8 @@ namespace ps2_stubs
         const uint32_t argAddr = getRegU32(ctx, 6);
 
         // HTCI wait paths poll sceIoctl(fd, 1, &state) and expect state to move
-        // away from 1 once host-side I/O is no longer busy.
+        // away from 1 once host-side I/O is no longer busy. Session 22: a no-wait read from a
+        // disc drive reports busy until its data has arrived (Amplitude's AsyncFile polls this).
         if (cmd == 1 && argAddr != 0u)
         {
             uint8_t *argPtr = getMemPtr(rdram, argAddr);
@@ -91,8 +99,9 @@ namespace ps2_stubs
                 return;
             }
 
-            const uint32_t ready = 0u;
-            std::memcpy(argPtr, &ready, sizeof(ready));
+            const int32_t fd = static_cast<int32_t>(getRegU32(ctx, 4));
+            const uint32_t state = ps2_syscalls::discFileBusy(rdram, fd) ? 1u : 0u;
+            std::memcpy(argPtr, &state, sizeof(state));
         }
 
         setReturnS32(ctx, 0);

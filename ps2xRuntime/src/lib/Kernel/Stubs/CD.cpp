@@ -204,11 +204,58 @@ namespace ps2_stubs
         return snapshot;
     }
 
+    namespace
+    {
+        // Session 22: a read from a disc DRIVE that is not in its cache yet completes the way the
+        // PS2's did - sceCdRead accepts it, sceCdSync(1) says "busy" until the data is there, and
+        // the copy into guest memory happens when sceCdSync sees it done (or waits, mode 0).
+        struct PendingCdRead
+        {
+            bool active = false;
+            uint64_t offset = 0;
+            size_t bytes = 0;
+            uint32_t dst = 0; // RDRAM offset
+        };
+        PendingCdRead g_cdPendingRead;
+
+        void finishPendingCdRead(uint8_t *rdram)
+        {
+            if (!g_cdPendingRead.active)
+                return;
+            g_cdPendingRead.active = false;
+            if (ps2disc::Disc *disc = ps2disc::current())
+                g_lastCdError = disc->readBytes(g_cdPendingRead.offset, g_cdPendingRead.bytes,
+                                                rdram + g_cdPendingRead.dst) ? 0 : -1;
+        }
+    }
+
     void sceCdRead(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t a0 = getRegU32(ctx, 4); // usually lbn
         const uint32_t a1 = getRegU32(ctx, 5); // usually sector count
         const uint32_t a2 = getRegU32(ctx, 6); // usually destination buffer
+
+        if (ps2disc::Disc *disc = ps2disc::current(); disc != nullptr && disc->slow())
+        {
+            finishPendingCdRead(rdram); // one command at a time, as the drive has
+            const uint32_t offset = a2 & PS2_RAM_MASK;
+            const uint64_t requested = static_cast<uint64_t>(a1) * kCdSectorSize;
+            const size_t bytes = static_cast<size_t>(std::min<uint64_t>(requested, PS2_RAM_SIZE - offset));
+            if (bytes != 0u && static_cast<uint64_t>(a0) + a1 <= disc->sectorCount())
+            {
+                const uint64_t discOffset = static_cast<uint64_t>(a0) * kCdSectorSize;
+                if (disc->ready(discOffset, bytes))
+                    g_lastCdError = disc->readBytes(discOffset, bytes, rdram + offset) ? 0 : -1;
+                else
+                {
+                    disc->request(discOffset, bytes);
+                    g_cdPendingRead = {true, discOffset, bytes, offset};
+                }
+                g_cdStreamingLbn = a0 + a1;
+                setReturnS32(ctx, 1);
+                return;
+            }
+        }
 
         struct CdReadArgs
         {
@@ -325,7 +372,19 @@ namespace ps2_stubs
 
     void sceCdSync(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        setReturnS32(ctx, 0); // 0 = completed/not busy
+        // mode 0 waits; 1 asks. 0 = completed / not busy, 1 = busy.
+        if (g_cdPendingRead.active)
+        {
+            ps2disc::Disc *disc = ps2disc::current();
+            const uint32_t mode = getRegU32(ctx, 4);
+            if (mode != 0u && disc != nullptr && !disc->ready(g_cdPendingRead.offset, g_cdPendingRead.bytes))
+            {
+                setReturnS32(ctx, 1);
+                return;
+            }
+            finishPendingCdRead(rdram);
+        }
+        setReturnS32(ctx, 0);
     }
 
     void sceCdGetError(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -825,7 +884,14 @@ namespace ps2_stubs
                 const bool hitStreamEnd = g_cdStreamingEndLbn != 0xFFFFFFFFu && g_cdStreamingLbn >= g_cdStreamingEndLbn;
                 notifyMpegCdStreamDataProduced(static_cast<uint32_t>(readBytes), hitStreamEnd);
 
-                if (g_cdStReadTraceCount < 32u)
+                // PS2X_MPEG_LOG=1 only (session 20): these reads feed the intro movie, and each trace
+                // line is several unbuffered std::cerr writes.
+                static const bool s_streamLog = []()
+                {
+                    const char *value = std::getenv("PS2X_MPEG_LOG");
+                    return value != nullptr && *value != 0 && *value != '0';
+                }();
+                if (s_streamLog && g_cdStReadTraceCount < 32u)
                 {
                     std::cerr << "[sceCdStRead] requested=" << state.requestedSectors
                               << " accumulated=" << state.sectorsRead

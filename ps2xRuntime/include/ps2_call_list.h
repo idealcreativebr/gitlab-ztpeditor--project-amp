@@ -685,7 +685,19 @@
     X(sceVu0UnitMatrix)                       \
     X(sceVu0ViewScreenMatrix)                 \
     X(sceWrite)                               \
-    /* Game/middleware */
+    /* Game/middleware */                     \
+    /* SCE-RT platform network layer (Medius games; NetRT.cpp) */ \
+    X(rtPlatNetInit)                          \
+    X(rtPlatNetTerm)                          \
+    X(rtPlatNetOpen)                          \
+    X(rtPlatNetClose)                         \
+    X(rtPlatNetRecv)                          \
+    X(rtPlatNetSend)                          \
+    X(rtPlatNetSendTo)                        \
+    X(rtPlatNetRecvFrom)                      \
+    X(rtPlatNetPing)                          \
+    X(rtPlatNetPingPoll)                      \
+    X(rtPlatNetLocalAddress)
 
 // Test hooks: override pad input for scePadRead.
 #define PS2_TEST_HOOK_LIST(X)                                         \

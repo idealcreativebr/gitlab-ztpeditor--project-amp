@@ -1,6 +1,12 @@
 #include "Common.h"
+#include <cstdlib>
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/ps2_video_timeline.h"
+#include "runtime/ps2_host_settings.h"
+#include <chrono>
+#include <cmath>
+#include "ps2_fpu_host.h"
 
 #if !defined(PS2X_HAS_FFMPEG)
 #define PS2X_HAS_FFMPEG 1
@@ -25,6 +31,28 @@ namespace ps2_stubs
 {
     namespace
     {
+        // PS2X_MPEG_LOG=1: the per-call MPEG/PSS traces. Session 20: they had been compiled in with
+        // the runtime's TEMP AGRESSIVE_LOGS (CMakeLists.txt) and each one is a dozen unbuffered
+        // std::cerr writes, ~3 ms - the first 16 sceMpegIsEnd calls alone made Amplitude's intro
+        // movie loop miss its flip 16 times running and start the picture ~0.5 s behind its audio.
+        bool mpegLogEnabled()
+        {
+            static const bool s_on = []()
+            {
+                const char *value = std::getenv("PS2X_MPEG_LOG");
+                return value != nullptr && *value != 0 && *value != '0';
+            }();
+            return s_on;
+        }
+#define PS2_MPEG_LOG(code) \
+    do                     \
+    {                      \
+        if (mpegLogEnabled()) \
+        {                  \
+            code;          \
+        }                  \
+    } while (0)
+
         struct MpegDecodedFrame
         {
             int width = 0;
@@ -144,7 +172,7 @@ namespace ps2_stubs
 
                 if (shouldLog)
                 {
-                    PS2_IF_AGRESSIVE_LOGS({
+                    PS2_MPEG_LOG({
                         std::cerr << "[MPEG:feed] inSize=" << size
                                   << " parsed=" << totalParsed
                                   << " packets=" << totalPacketsSent
@@ -482,7 +510,31 @@ namespace ps2_stubs
         // NTSC-style fields at ~59.94 Hz to keep MPEG timing yet (29.97 fps).
         constexpr uint64_t kDefaultPictureIntervalQ32 = 2ull * kPictureClockOne;
         constexpr size_t kMpegTimingScanLimit = 4096u;
-        constexpr size_t kMaxDecodedPicturesAhead = 8u;
+        // 16, not 8 (session 16, 4 #154): a PSS's audio is muxed beside its video, so the demux can
+        // only run as far ahead of the display as this. Each time Amplitude's movie loop misses a
+        // field, the picture falls 33 ms behind real-time audio; with 8 pictures (267 ms) of slack
+        // the audio starved about four times a movie and the SPU2 ring replayed a 128 ms pass.
+        constexpr size_t kMaxDecodedPicturesAhead = 16u;
+
+        // PS2X_MPEG_TRACE=1 (diag, session 20): one line per picture handed to the game - the vsync
+        // tick, how many decoded pictures and audio packets were waiting, the demux calls / bytes /
+        // backpressured calls since the previous picture, and whether the PTS pacing below made the
+        // call wait (and until which tick).
+        bool mpegTraceEnabled()
+        {
+            static const bool s_on = []()
+            {
+                const char *value = std::getenv("PS2X_MPEG_TRACE");
+                return value != nullptr && *value != 0 && *value != '0';
+            }();
+            return s_on;
+        }
+        struct MpegTraceCounters
+        {
+            uint64_t demuxCalls = 0u, demuxBytes = 0u, backpressured = 0u;
+            uint64_t lastPictureTick = 0u;
+        };
+        MpegTraceCounters g_mpegTrace;
 
         struct MpegPlaybackState
         {
@@ -523,6 +575,8 @@ namespace ps2_stubs
             uint64_t pts = 0xFFFFFFFFFFFFFFFFull;
             uint64_t dts = 0xFFFFFFFFFFFFFFFFull;
             std::vector<MpegRegisteredCallback> callbacks;
+            // Audio packets carry a copy of their payload; see dispatchGuestStreamCallback.
+            std::vector<uint8_t> payload;
         };
 
         struct MpegStubState
@@ -1022,7 +1076,7 @@ namespace ps2_stubs
             const uint32_t feedEsIdx = g_mpeg_stub_state.feedEsTraceCount++;
             if (feedEsIdx < 32u)
             {
-                PS2_IF_AGRESSIVE_LOGS({
+                PS2_MPEG_LOG({
                     char hexBuf[16] = {};
                     for (size_t i = 0; i < std::min<size_t>(4u, size); ++i)
                     {
@@ -1345,6 +1399,7 @@ namespace ps2_stubs
                     const size_t payloadStart = pes.payloadOffset;
                     if (payloadStart < packetEnd && payloadStart < playback.pssGuestAddrs.size())
                     {
+                        const size_t before = callbackEvents.size();
                         queueStreamCallbackEvent(
                             mpegAddr,
                             kMpegStrPCM,
@@ -1361,6 +1416,9 @@ namespace ps2_stubs
                             callbackEvents,
                             pes.pts90k,
                             pes.dts90k);
+                        for (size_t e = before; e < callbackEvents.size(); ++e)
+                            callbackEvents[e].payload.assign(buffer.begin() + static_cast<std::ptrdiff_t>(payloadStart),
+                                                             buffer.begin() + static_cast<std::ptrdiff_t>(packetEnd));
                     }
                 }
 
@@ -1583,21 +1641,42 @@ namespace ps2_stubs
                                          R5900Context *callerCtx,
                                          PS2Runtime *runtime,
                                          const MpegStreamCallbackEvent &event,
-                                         const MpegRegisteredCallback &callback)
+                                         const MpegRegisteredCallback &callback,
+                                         std::function<void(bool accepted)> done = {})
         {
             if (!rdram || !callerCtx || !runtime || callback.func == 0u || !runtime->hasFunction(callback.func))
             {
                 return;
             }
 
-            const uint32_t cbDataAddr = runtime->guestMalloc(kMpegCallbackDataSize, 16u);
+            const uint32_t cbDataAddr = runtime->runtimeGuestMalloc(kMpegCallbackDataSize, 16u);
             if (cbDataAddr == 0u)
             {
                 return;
             }
-            if (!writeMpegCallbackData(rdram, cbDataAddr, event))
+
+            // An audio callback gets its packet from a private copy, not from the game's demux ring.
+            // Real libmpeg calls it inside sceMpegDemuxPssRing, while the packet is still in the
+            // ring; ours runs later as a queued invocation, by which time the game has released
+            // that ring space and read the next sectors over it. The intro movie's sound came out
+            // as bursts of static, a packet (~4 KB) at a time, from copying video data as PCM.
+            uint32_t payloadAddr = 0u;
+            MpegStreamCallbackEvent delivered = event;
+            if (!event.payload.empty())
+            {
+                payloadAddr = runtime->runtimeGuestMalloc(static_cast<uint32_t>(event.payload.size()), 16u);
+                uint8_t *copy = payloadAddr != 0u ? getMemPtr(rdram, payloadAddr) : nullptr;
+                if (copy != nullptr)
+                {
+                    std::memcpy(copy, event.payload.data(), event.payload.size());
+                    delivered.dataAddr = payloadAddr;
+                }
+            }
+            if (!writeMpegCallbackData(rdram, cbDataAddr, delivered))
             {
                 runtime->guestFree(cbDataAddr);
+                if (payloadAddr != 0u)
+                    runtime->guestFree(payloadAddr);
                 return;
             }
 
@@ -1613,11 +1692,69 @@ namespace ps2_stubs
             GuestInvocation invocation{};
             invocation.kind = GuestInvocationKind::RpcCallback;
             invocation.context = callbackCtx;
-            invocation.onComplete = [runtime, cbDataAddr](const R5900Context &, R5900Context &)
+            invocation.onComplete = [runtime, cbDataAddr, payloadAddr, done](const R5900Context &completed, R5900Context &)
             {
                 runtime->guestFree(cbDataAddr);
+                if (payloadAddr != 0u)
+                    runtime->guestFree(payloadAddr);
+                if (done)
+                    done(getRegU32(&completed, 2) != 0u);
             };
             runtime->eeScheduler().queueInvocation(std::move(invocation));
+        }
+
+        // Audio packets go to the game one at a time, in order, and a refused one is offered again
+        // (4 #154). libmpeg calls the stream callback inside sceMpegDemuxPssRing; when it returns 0
+        // (Amplitude's movie: the EE audio buffer is full) the demux stops and the packet is
+        // delivered again on a later call. Ours are queued invocations that run afterwards, so the
+        // packet was simply lost - and the PCM is split across packets at odd byte counts, so one
+        // lost packet shifted every later sample by a byte: the whole movie played as static.
+        struct MpegAudioDelivery
+        {
+            MpegStreamCallbackEvent event;
+            MpegRegisteredCallback callback;
+            R5900Context callerCtx; // the callback runs with the caller's gp
+        };
+        std::mutex g_mpeg_audio_mutex;
+        std::deque<MpegAudioDelivery> g_mpeg_audio_queue;
+        bool g_mpeg_audio_in_flight = false;
+        uint64_t g_mpeg_audio_generation = 0u;
+
+        void pumpMpegAudio(uint8_t *rdram, PS2Runtime *runtime)
+        {
+            MpegAudioDelivery head;
+            uint64_t generation = 0u;
+            {
+                std::lock_guard<std::mutex> lock(g_mpeg_audio_mutex);
+                if (g_mpeg_audio_in_flight || g_mpeg_audio_queue.empty())
+                    return;
+                g_mpeg_audio_in_flight = true;
+                head = g_mpeg_audio_queue.front();
+                generation = g_mpeg_audio_generation;
+            }
+            dispatchGuestStreamCallback(
+                rdram, &head.callerCtx, runtime, head.event, head.callback,
+                [rdram, runtime, generation](bool accepted)
+                {
+                    {
+                        std::lock_guard<std::mutex> lock(g_mpeg_audio_mutex);
+                        if (generation != g_mpeg_audio_generation)
+                            return; // the stream was reset meanwhile
+                        g_mpeg_audio_in_flight = false;
+                        if (!accepted)
+                            return; // offered again by the next demux call
+                        g_mpeg_audio_queue.pop_front();
+                    }
+                    pumpMpegAudio(rdram, runtime);
+                });
+        }
+
+        void resetMpegAudio()
+        {
+            std::lock_guard<std::mutex> lock(g_mpeg_audio_mutex);
+            g_mpeg_audio_queue.clear();
+            g_mpeg_audio_in_flight = false;
+            ++g_mpeg_audio_generation;
         }
 
         void dispatchStreamCallbacks(uint8_t *rdram,
@@ -1630,13 +1767,23 @@ namespace ps2_stubs
                 return;
             }
 
+            bool audio = false;
             for (const MpegStreamCallbackEvent &event : events)
             {
                 for (const MpegRegisteredCallback &callback : event.callbacks)
                 {
+                    if (!event.payload.empty())
+                    {
+                        std::lock_guard<std::mutex> lock(g_mpeg_audio_mutex);
+                        g_mpeg_audio_queue.push_back(MpegAudioDelivery{event, callback, *ctx});
+                        audio = true;
+                        continue;
+                    }
                     dispatchGuestStreamCallback(rdram, ctx, runtime, event, callback);
                 }
             }
+            if (audio)
+                pumpMpegAudio(rdram, runtime);
         }
 
         void dispatchStreamCallbacksUnlocked(uint8_t *rdram,
@@ -1804,7 +1951,7 @@ namespace ps2_stubs
         {
             playback = makeFreshPlaybackStatePreservingConfig(playback);
         }
-        PS2_IF_AGRESSIVE_LOGS({
+        PS2_MPEG_LOG({
             std::cerr << "[MPEG:CdStreamStart] generation=" << g_mpeg_stub_state.cdStreamGeneration
                       << " reopened=" << g_mpeg_stub_state.playbackByMpeg.size() << std::endl;
         });
@@ -1834,7 +1981,7 @@ namespace ps2_stubs
             static uint32_t s_eofLogCount = 0u;
             if (s_eofLogCount < 8u)
             {
-                PS2_IF_AGRESSIVE_LOGS({
+                PS2_MPEG_LOG({
                     std::cerr << "[MPEG:CdStreamEof] finalized active MPEG playback" << std::endl;
                 });
                 ++s_eofLogCount;
@@ -1851,6 +1998,7 @@ namespace ps2_stubs
 
     void sceMpegFlush(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         (void)rdram;
         const uint32_t mpegAddr = getRegU32(ctx, 4);
         bool wakePictureWaiter = false;
@@ -1875,6 +2023,7 @@ namespace ps2_stubs
 
     void sceMpegAddBs(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         const uint32_t mpegAddr = getRegU32(ctx, 4);
         const uint32_t dataAddr = getRegU32(ctx, 5);
         const uint32_t byteCount = getRegU32(ctx, 6);
@@ -1910,6 +2059,7 @@ namespace ps2_stubs
 
     void sceMpegAddCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         (void)rdram;
         (void)runtime;
 
@@ -1931,6 +2081,7 @@ namespace ps2_stubs
 
     void sceMpegAddStrCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         (void)runtime;
         const uint32_t mpegAddr = getRegU32(ctx, 4);
         const uint32_t streamType = getRegU32(ctx, 5);
@@ -1949,6 +2100,7 @@ namespace ps2_stubs
 
     void sceMpegClearRefBuff(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         (void)ctx;
         (void)runtime;
         static const uint32_t kRefGlobalAddrs[] = {
@@ -1985,9 +2137,11 @@ namespace ps2_stubs
 
     void sceMpegCreate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         const uint32_t param_1 = getRegU32(ctx, 4); // a0
         const uint32_t param_2 = getRegU32(ctx, 5); // a1
         const uint32_t param_3 = getRegU32(ctx, 6); // a2
+        resetMpegAudio();
 
         const uint32_t uVar3 = (param_2 + 3u) & 0xFFFFFFFCu;
         const int32_t iVar2_signed = static_cast<int32_t>(param_3) - static_cast<int32_t>(uVar3 - param_2);
@@ -2014,7 +2168,7 @@ namespace ps2_stubs
         mpegGuestWrite32(rdram, puVar4 + 0x8, a1_init);
         mpegGuestWrite32(rdram, puVar4 + 0xC, a1_init);
 
-        const uint32_t allocResult = runtime ? runtime->guestMalloc(0x600, 8u) : (uVar3 + 0x200u);
+        const uint32_t allocResult = runtime ? runtime->runtimeGuestMalloc(0x600, 8u) : (uVar3 + 0x200u);
         mpegGuestWrite32(rdram, uVar3 + 0x44, allocResult);
 
         // param_1[0..2] = 0; param_1[4..0xe] = 0xffffffff/0 as per decompilation
@@ -2064,6 +2218,7 @@ namespace ps2_stubs
 
     void sceMpegDelete(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         (void)rdram;
 
         const uint32_t mpegAddr = getRegU32(ctx, 4);
@@ -2072,12 +2227,14 @@ namespace ps2_stubs
             g_mpeg_stub_state.callbacksByMpeg.erase(mpegAddr);
             g_mpeg_stub_state.playbackByMpeg.erase(mpegAddr);
         }
+        resetMpegAudio();
         runtime->eeScheduler().completeExternalWait(kMpegPictureWaitType, mpegAddr, KE_WAIT_DELETE);
         setReturnU32(ctx, 0u);
     }
 
     void sceMpegDemuxPss(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         const uint32_t mpegAddr = getRegU32(ctx, 4);
         const uint32_t dataAddr = getRegU32(ctx, 5);
         const uint32_t byteCount = getRegU32(ctx, 6);
@@ -2108,7 +2265,7 @@ namespace ps2_stubs
         {
             if (traceIdx < 32u)
             {
-                PS2_IF_AGRESSIVE_LOGS({
+                PS2_MPEG_LOG({
                     std::cerr << "[MPEG:DemuxPss:BACKPRESSURE] mpeg=0x" << std::hex << mpegAddr << std::dec << " decoded=" << decodedCount << std::endl;
                 });
             }
@@ -2130,7 +2287,7 @@ namespace ps2_stubs
 
         if (traceIdx < 32u)
         {
-            PS2_IF_AGRESSIVE_LOGS({
+            PS2_MPEG_LOG({
                 std::cerr << "[MPEG:DemuxPss] mpeg=0x" << std::hex << mpegAddr
                           << " data=0x" << dataAddr << std::dec
                           << " bytes=" << byteCount
@@ -2147,11 +2304,12 @@ namespace ps2_stubs
 
     void sceMpegDemuxPssRing(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         static std::atomic<uint32_t> s_demuxRingEntryCount{0u};
         const uint32_t entryIdx = s_demuxRingEntryCount.fetch_add(1u, std::memory_order_relaxed);
         if (entryIdx < 4u)
         {
-            PS2_IF_AGRESSIVE_LOGS({
+            PS2_MPEG_LOG({
                 std::cerr << "[MPEG:DemuxPssRing:ENTER] call #" << entryIdx
                           << " pc=0x" << std::hex << ctx->pc
                           << " ra=0x" << getRegU32(ctx, 31)
@@ -2164,6 +2322,8 @@ namespace ps2_stubs
         const uint32_t availableBytes = getRegU32(ctx, 6);
         const uint32_t ringBaseAddr = getRegU32(ctx, 7);
         const uint32_t ringSize = readAbiArg4(rdram, ctx);
+
+        pumpMpegAudio(rdram, runtime); // a packet the game refused last time
 
         std::vector<MpegStreamCallbackEvent> callbackEvents;
         std::vector<uint32_t> completedMpegIds;
@@ -2193,13 +2353,19 @@ namespace ps2_stubs
             }
             decodedCount = playback.decodedFrames.size();
             traceIdx = g_mpeg_stub_state.demuxRingTraceCount++;
+            if (mpegTraceEnabled())
+            {
+                ++g_mpegTrace.demuxCalls;
+                g_mpegTrace.demuxBytes += consumed;
+                g_mpegTrace.backpressured += backpressured ? 1u : 0u;
+            }
         }
 
         if (backpressured)
         {
             if (traceIdx < 32u)
             {
-                PS2_IF_AGRESSIVE_LOGS({
+                PS2_MPEG_LOG({
                     std::cerr << "[MPEG:DemuxPssRing:BACKPRESSURE] mpeg=0x" << std::hex << mpegAddr
                               << std::dec << " decoded=" << decodedCount
                               << " avail=" << availableBytes << std::endl;
@@ -2223,7 +2389,7 @@ namespace ps2_stubs
 
         if (traceIdx < 32u)
         {
-            PS2_IF_AGRESSIVE_LOGS({
+            PS2_MPEG_LOG({
                 std::cerr << "[MPEG:DemuxPssRing] mpeg=0x" << std::hex << mpegAddr
                           << " data=0x" << dataAddr
                           << " ring=0x" << ringBaseAddr << std::dec
@@ -2241,6 +2407,7 @@ namespace ps2_stubs
 
     void sceMpegDispCenterOffX(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         (void)rdram;
         (void)runtime;
         setReturnS32(ctx, 0);
@@ -2248,6 +2415,7 @@ namespace ps2_stubs
 
     void sceMpegDispCenterOffY(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         (void)rdram;
         (void)runtime;
         setReturnS32(ctx, 0);
@@ -2255,6 +2423,7 @@ namespace ps2_stubs
 
     void sceMpegDispHeight(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         (void)rdram;
         (void)runtime;
         const uint32_t mpegAddr = getRegU32(ctx, 4);
@@ -2264,6 +2433,7 @@ namespace ps2_stubs
 
     void sceMpegDispWidth(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         (void)rdram;
         (void)runtime;
         const uint32_t mpegAddr = getRegU32(ctx, 4);
@@ -2273,6 +2443,7 @@ namespace ps2_stubs
 
     void sceMpegGetDecodeMode(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         (void)rdram;
         (void)runtime;
         const uint32_t mpegAddr = getRegU32(ctx, 4);
@@ -2282,6 +2453,11 @@ namespace ps2_stubs
 
     void sceMpegGetPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
+        if (mpegTraceEnabled())
+            std::fprintf(stderr, "[mpeg-trace] enter line=%.0f\n",
+                         std::fmod(ps2VideoTimelineLines(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch()).count()), 525.0));
         const uint32_t mpegAddr = getRegU32(ctx, 4);
         const uint32_t imageAddr = getRegU32(ctx, 5);
         uint32_t width = kStubMovieWidth;
@@ -2299,7 +2475,7 @@ namespace ps2_stubs
             {
                 if (g_mpeg_stub_state.getPictureWaitTraceCount < 32u)
                 {
-                    PS2_IF_AGRESSIVE_LOGS({
+                    PS2_MPEG_LOG({
                         std::cerr << "[MPEG:GetPicture] waiting for frames, mpeg=0x" << std::hex << mpegAddr
                                   << std::dec << " ended=" << playback.streamEnded
                                   << " failed=" << playback.decoderFailed
@@ -2344,6 +2520,9 @@ namespace ps2_stubs
                 if (currentTickQ32 < presentationTargetQ32)
                 {
                     const uint64_t eligibleTick = (presentationTargetQ32 + kPictureClockOne - 1u) >> 32u;
+                    if (mpegTraceEnabled())
+                        std::fprintf(stderr, "[mpeg-trace] tick=%llu wait-until=%llu (PTS pacing)\n",
+                                     (unsigned long long)currentTick, (unsigned long long)(eligibleTick - 1u));
                     lock.unlock();
                     runtime->eeScheduler().waitVSync(
                         eligibleTick - 1u,
@@ -2358,6 +2537,38 @@ namespace ps2_stubs
                         });
                 }
 
+                if (mpegTraceEnabled())
+                {
+                    size_t audioQueued = 0u;
+                    {
+                        std::lock_guard<std::mutex> audioLock(g_mpeg_audio_mutex);
+                        audioQueued = g_mpeg_audio_queue.size();
+                    }
+                    std::fprintf(stderr,
+                                 "[mpeg-trace] tick=%llu (+%llu) line=%.0f picture=%u ahead=%zu audioQ=%zu demux calls=%llu bytes=%llu backpressured=%llu\n",
+                                 (unsigned long long)currentTick,
+                                 (unsigned long long)(currentTick - g_mpegTrace.lastPictureTick),
+                                 std::fmod(ps2VideoTimelineLines(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               std::chrono::steady_clock::now().time_since_epoch()).count()), 525.0),
+                                 playback.picturesServed,
+                                 playback.decodedFrames.size() - 1u, audioQueued,
+                                 (unsigned long long)g_mpegTrace.demuxCalls, (unsigned long long)g_mpegTrace.demuxBytes,
+                                 (unsigned long long)g_mpegTrace.backpressured);
+                    g_mpegTrace = MpegTraceCounters{};
+                    g_mpegTrace.lastPictureTick = currentTick;
+                    const MpegDecodedFrame &shown = playback.decodedFrames.front();
+                    uint64_t sum[3] = {0u, 0u, 0u};
+                    const size_t pixels = shown.rgba.size() / 4u;
+                    for (size_t i = 0; i < pixels; i += 97u)
+                        for (int c = 0; c < 3; ++c)
+                            sum[c] += shown.rgba[i * 4u + c];
+                    const size_t samples = pixels / 97u + 1u;
+                    std::fprintf(stderr, "[mpeg-trace]   picture %ux%u pts=%lld mean rgb %llu %llu %llu\n",
+                                 (unsigned)shown.width, (unsigned)shown.height, (long long)shown.pts90k,
+                                 (unsigned long long)(sum[0] / samples), (unsigned long long)(sum[1] / samples),
+                                 (unsigned long long)(sum[2] / samples));
+                }
+                hostNoteFullscreenVideoFrame(); // shown 4:3 whatever the aspect setting (session 20)
                 frame = std::move(playback.decodedFrames.front());
                 playback.decodedFrames.pop_front();
                 playback.width = static_cast<uint32_t>(frame.width);
@@ -2371,7 +2582,7 @@ namespace ps2_stubs
                 haveFrame = true;
                 if (g_mpeg_stub_state.pictureTraceCount < 32u)
                 {
-                    PS2_IF_AGRESSIVE_LOGS({
+                    PS2_MPEG_LOG({
                         std::cerr << "[MPEG:GetPicture:FRAME] mpeg=0x" << std::hex << mpegAddr
                                   << std::dec << " generation=" << g_mpeg_stub_state.cdStreamGeneration
                                   << " frame=" << frameCount
@@ -2430,6 +2641,7 @@ namespace ps2_stubs
 
     void sceMpegInit(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         (void)rdram;
         std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
         const uint64_t cdStreamGeneration = g_mpeg_stub_state.cdStreamGeneration;
@@ -2449,9 +2661,31 @@ namespace ps2_stubs
 
     void sceMpegIsEnd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         (void)rdram;
         const uint32_t mpegAddr = getRegU32(ctx, 4);
 
+        // PS2X_SKIP_MOVIE=1 reports the stream as finished straight away, which skips a long
+        // intro movie when iterating on what comes after it.
+        // Session 22: or the player's "Skip the intro movie" setting (F2 / the first-boot screen) -
+        // AMP.PSS is the game's only full-screen movie.
+        static const bool s_skipMovie = []()
+        {
+            const char *value = std::getenv("PS2X_SKIP_MOVIE");
+            return value != nullptr && *value != '0' && *value != '\0';
+        }();
+        // Session 24: under the launcher only when it hides the boot (with skip intro off the
+        // player sees the intro, as on the console, and the launcher comes up at the title).
+        if (s_skipMovie || hostSettings().skipIntroMovie || ps2LauncherBootHidden())
+        {
+            setReturnS32(ctx, 1);
+            return;
+        }
+
+        if (mpegTraceEnabled())
+            std::fprintf(stderr, "[mpeg-trace] isend line=%.0f\n",
+                         std::fmod(ps2VideoTimelineLines(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch()).count()), 525.0));
         std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
         g_mpeg_stub_state.initialized = true;
         MpegPlaybackState &playback = getPlaybackState(mpegAddr);
@@ -2473,7 +2707,7 @@ namespace ps2_stubs
 
         if (g_mpeg_stub_state.isEndTraceCount < 16u)
         {
-            PS2_IF_AGRESSIVE_LOGS({
+            PS2_MPEG_LOG({
                 std::cerr << "[MPEG:IsEnd] mpeg=0x" << std::hex << mpegAddr << std::dec
                           << " ended=" << ended
                           << " producerEof=" << producerEnded
@@ -2491,6 +2725,7 @@ namespace ps2_stubs
 
     void sceMpegIsRefBuffEmpty(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         (void)rdram;
         (void)runtime;
         const uint32_t mpegAddr = getRegU32(ctx, 4);
@@ -2501,7 +2736,9 @@ namespace ps2_stubs
 
     void sceMpegReset(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         (void)runtime;
+        hostEndFullscreenVideo(); // back to the chosen aspect at once (session 20)
         const uint32_t param_1 = getRegU32(ctx, 4);
         {
             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
@@ -2537,6 +2774,7 @@ namespace ps2_stubs
 
     void sceMpegResetDefaultPtsGap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         (void)rdram;
         (void)runtime;
         setReturnS32(ctx, 0);
@@ -2544,6 +2782,7 @@ namespace ps2_stubs
 
     void sceMpegSetDecodeMode(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         (void)rdram;
         (void)runtime;
         const uint32_t mpegAddr = getRegU32(ctx, 4);
@@ -2555,6 +2794,7 @@ namespace ps2_stubs
 
     void sceMpegSetDefaultPtsGap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         (void)rdram;
         (void)runtime;
         setReturnS32(ctx, 0);
@@ -2562,6 +2802,7 @@ namespace ps2_stubs
 
     void sceMpegSetImageBuff(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        Ps2HostFpuScope hostFpu; // ffmpeg decodes in the host's float mode (ps2_fpu_host.h)
         (void)rdram;
         (void)runtime;
         const uint32_t mpegAddr = getRegU32(ctx, 4);

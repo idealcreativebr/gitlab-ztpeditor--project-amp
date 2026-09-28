@@ -1,11 +1,17 @@
 #ifndef PS2_VU1_H
 #define PS2_VU1_H
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #include <array>
 #include <cstdint>
 
 class GS;
 class PS2Memory;
+// The seam recompiled microprograms reach the interpreter through (ps2_vu1_recomp.h). They run the
+// interpreter's own semantics; only the scheduling is decided ahead of time.
+struct VU1RecompAccess;
 
 struct VU1State
 {
@@ -61,6 +67,8 @@ public:
 
     VU1State &state() { return m_state; }
     const VU1State &state() const { return m_state; }
+
+    friend struct VU1RecompAccess;
 
 private:
     enum Pipeline : uint8_t
@@ -187,6 +195,12 @@ private:
         uint32_t currentTagEnd = 0;
         uint32_t cycleCredit = 0;
         uint64_t issueCycle = 0;
+        // Native overlays (session 18): the part of VU memory this packet has still to read, a
+        // wrapping range [guardStart, guardStart + guardLen). A store outside it cannot change the
+        // packet, so it need not bring PATH1 up to date first. ~0u = unknown, every store syncs;
+        // VU1RecompAccess::kickGuardUpdate recomputes it by walking the remaining GIFtags.
+        uint32_t guardStart = 0;
+        uint32_t guardLen = 0xFFFFFFFFu;
         bool active = false;
         bool currentTagEop = false;
     };
@@ -210,6 +224,38 @@ private:
     bool m_decodedCodeCacheValid = false;
 
     std::array<FlagPipelineEntry, kMaxFlagEntries> m_flagPipeline{};
+    // Bit i set when m_flagPipeline[i].valid. Seven separate linear scans over the eight entries
+    // used to answer "which are live?" and "where is a free slot?" - the commit walk, two
+    // issue-cycle fixups and four free-slot searches. commitReadyPipelines alone measured 8.90%
+    // of the guest thread, entirely self time (AMPLITUDE_RECOMP.md 4 #123).
+    //
+    // A missed update here makes a pending flag write silently never land, exactly as #70 warned
+    // for m_pipelineLive, so PS2X_VU_VERIFY=1 cross-checks it against scanFlagValid() on every
+    // commit. That check is not optional.
+    uint8_t m_flagValid = 0u;
+
+    // Index of the lowest set bit. std::countr_zero would need <bit> in a header this widely
+    // included; the mask is eight bits and this compiles to BSF/TZCNT either way.
+    static uint32_t lowestFlagSlot(uint8_t mask)
+    {
+        unsigned long index = 0;
+#if defined(_MSC_VER)
+        _BitScanForward(&index, static_cast<unsigned long>(mask));
+#else
+        index = static_cast<unsigned long>(__builtin_ctz(static_cast<unsigned>(mask)));
+#endif
+        return static_cast<uint32_t>(index);
+    }
+
+    // First free flag slot, or kMaxFlagEntries when all eight are taken. Replaces four separate
+    // linear searches for `!valid`.
+    uint32_t firstFreeFlagSlot() const
+    {
+        const uint8_t free = static_cast<uint8_t>(~m_flagValid);
+        if (free == 0u)
+            return kMaxFlagEntries;
+        return lowestFlagSlot(free);
+    }
     ScalarPipelineEntry m_fdiv{};
     std::array<ScalarPipelineEntry, 2> m_efu{};
     std::array<PendingStore, kMaxPendingStores> m_storePipeline{};
@@ -223,6 +269,19 @@ private:
     std::array<std::array<uint64_t, 4>, 32> m_vfLatestWrite{};
     std::array<uint64_t, 16> m_viLatestWrite{};
     std::array<uint64_t, 4> m_accLatestWrite{};
+
+    // Which of the write pipelines currently hold an entry. commitReadyPipelines(),
+    // pipelinesPending() and flushPipelines() all used to answer that by scanning every slot of
+    // all seven, and a recompiled program leaves three of them (VF, VI, ACC - 32 of the 51 slots)
+    // empty for its whole run.
+    static constexpr uint8_t kPipeFlag = 1u;
+    static constexpr uint8_t kPipeFdiv = 2u;
+    static constexpr uint8_t kPipeEfu = 4u;
+    static constexpr uint8_t kPipeStore = 8u;
+    static constexpr uint8_t kPipeVf = 16u;
+    static constexpr uint8_t kPipeVi = 32u;
+    static constexpr uint8_t kPipeAcc = 64u;
+    uint8_t m_pipelineLive = 0;
 
     uint64_t m_cycle = 0;
     uint64_t m_nextWriteSequence = 0;
@@ -240,6 +299,21 @@ private:
     bool m_pendingHaltD = false;
     bool m_pendingHaltT = false;
 
+    // Recompiled-program state. A generated program commits VF/VI/ACC/store writes as it goes -
+    // those are interlocked, so the queue could only ever change the cycle count - but MAC, status
+    // and CLIP are not interlocked, so the generator decides per pair whether the write can land
+    // now or has to stay on the flag pipeline. m_rcImmediateFlags carries that decision.
+    bool m_rcImmediateFlags = false;
+    bool m_rcActive = false;
+    // PS2X_VU_RECOMP_VERIFY runs the recompiled program over a copy of the state first and
+    // compares; that pass must not reach the GS, or every primitive would be drawn twice.
+    bool m_rcSilent = false;
+    // ...and it compares what PATH1 SENT, not only the final VU memory: a packet is copied while
+    // the program runs, so a store can change it without leaving a trace in the end state
+    // (session 18). A running hash of every finished packet, kept only while verifying.
+    uint64_t m_xgkickHash = 0;
+    uint64_t m_xgkickHashCount = 0;
+
     void run(uint8_t *vuCode, uint32_t codeSize,
              uint8_t *vuData, uint32_t dataSize,
              GS &gs, PS2Memory *memory, uint32_t maxCycles);
@@ -250,7 +324,10 @@ private:
     static void addVfWrite(InstructionUsage &usage, uint8_t reg, uint8_t lanes);
     static uint8_t vfReadLanes(const InstructionUsage &usage, uint8_t reg);
     DecodedInstructionPair decodeInstructionPair(const uint8_t *vuCode, uint32_t pc) const;
-    DecodedInstructionPair getDecodedInstructionPairForPc(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t pc);
+    // Returns a reference into the decode cache; the pair is ~80 bytes and this runs per
+    // instruction. m_uncachedDecode backs the paths that cannot use the cache.
+    const DecodedInstructionPair &getDecodedInstructionPairForPc(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t pc);
+    DecodedInstructionPair m_uncachedDecode{};
     void rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize, const PS2Memory *memory, uint64_t generation);
 
     void execUpper(uint32_t instr);
@@ -278,6 +355,21 @@ private:
 
     void resetScheduler();
     void commitReadyPipelines();
+    // The slow scan m_pipelineReadyMin replaces; PS2X_VU_VERIFY=1 compares the two.
+    uint64_t earliestPipelineReadyCycle() const;
+    // The slow answer m_pipelineLive replaces; PS2X_VU_VERIFY=1 compares the two.
+    uint8_t scanPipelineLive() const;
+    // The slow answer m_flagValid replaces; PS2X_VU_VERIFY=1 compares the two.
+    uint8_t scanFlagValid() const;
+    // The earliest readyCycle of any queued pipeline entry (kNoPipelineWork when all are empty).
+    // commitReadyPipelines() is a no-op before it, which is the common case by a wide margin.
+    static constexpr uint64_t kNoPipelineWork = ~static_cast<uint64_t>(0);
+    uint64_t m_pipelineReadyMin = kNoPipelineWork;
+    void notePipelineReady(uint64_t cycle)
+    {
+        if (cycle < m_pipelineReadyMin)
+            m_pipelineReadyMin = cycle;
+    }
     void advanceOneCycle();
     void advanceTo(uint64_t targetCycle);
     void flushPipelines();

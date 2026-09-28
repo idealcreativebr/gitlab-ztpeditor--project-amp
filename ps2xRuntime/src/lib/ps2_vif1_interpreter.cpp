@@ -1,6 +1,10 @@
 // Based on Blackline Interactive implementation
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2_gfx_census.h" // TEMP diag
+#include <cstdio>
 #include <cstring>
+#include <atomic>
+#include <cstdlib>
 
 enum VIFCmd : uint8_t
 {
@@ -29,6 +33,145 @@ enum VIFCmd : uint8_t
 namespace
 {
     constexpr uint8_t kGifFmtImage = 2u;
+
+    // The diagnostic probes inside the UNPACK loop used to read their environment through
+    // function-local statics - a guard check per VECTOR, ~12.5M vectors per 2 s in gameplay (the
+    // #51/#90 trap). Read once here instead, and skip the probe blocks entirely when both are off.
+    const unsigned long long g_vifMatchRaw = []() -> unsigned long long
+    {
+        const char *value = std::getenv("PS2X_VIF1_MATCH");
+        return (value && *value) ? std::strtoull(value, nullptr, 16) : 0ull;
+    }();
+    const bool g_vifWild = []()
+    {
+        const char *value = std::getenv("PS2X_VIF1_WILD");
+        return value != nullptr && *value != 0 && *value != '0';
+    }();
+    const unsigned long long g_vifWildTick = []() -> unsigned long long
+    {
+        const char *value = std::getenv("PS2X_VIF1_WILD");
+        return value ? std::strtoull(value, nullptr, 10) : 0ull;
+    }();
+    const bool g_vifProbes = g_vifMatchRaw != 0ull || g_vifWild;
+
+    bool vifEnvFlag(const char *name, bool fallback)
+    {
+        const char *value = std::getenv(name);
+        if (value == nullptr || *value == 0)
+            return fallback;
+        return *value != '0';
+    }
+    // PS2X_VIF1_FAST=0 forces every UNPACK through the general per-field loop.
+    const bool g_vifFast = vifEnvFlag("PS2X_VIF1_FAST", true);
+    // PS2X_VIF1_VERIFY=1: every fast-path UNPACK is also run through the general loop, over a copy
+    // of VU1 data memory, and the two 16 KB images compared. PS2X_VIF1_VERIFY_POISON=1 flips one
+    // bit of the fast path's output - the positive control (4 #123).
+    const bool g_vifVerify = vifEnvFlag("PS2X_VIF1_VERIFY", false);
+    const bool g_vifVerifyPoison = vifEnvFlag("PS2X_VIF1_VERIFY_POISON", false);
+    uint64_t g_vifVerifyChecked = 0;
+    uint64_t g_vifVerifyMismatched = 0;
+
+    inline uint32_t unpackExtend16(uint16_t raw, bool zeroExtend)
+    {
+        return zeroExtend ? static_cast<uint32_t>(raw)
+                          : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(raw)));
+    }
+
+    inline uint32_t unpackExtend8(uint8_t raw, bool zeroExtend)
+    {
+        return zeroExtend ? static_cast<uint32_t>(raw)
+                          : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(raw)));
+    }
+
+    // UNPACK with no mask, MODE 0 and CL >= WL - every write consumes one source vector and
+    // nothing but the decoded data is written. That is the case Amplitude sends ~12.5M vectors
+    // a second through in gameplay, and in it the general loop's per-vector modulo, mask-field
+    // walk and row/column logic all reduce to "decode and store". Same decode, same destination
+    // sequence, same lanes preserved (V2/V3 keep the old W, V1 broadcasts), so the output is the
+    // general loop's by construction - and PS2X_VIF1_VERIFY compares them anyway.
+    template <int Components, int Bits>
+    void unpackFastLoop(uint8_t *vuData, const uint8_t *src, bool zeroExtend,
+                        uint32_t vuAddr, uint32_t count, uint32_t cl, uint32_t wl)
+    {
+        constexpr uint32_t kBytesPerVector = (Bits == 5) ? 2u : static_cast<uint32_t>(Components * Bits / 8);
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const uint32_t destVec = (cl == wl) ? ((vuAddr + i) & 0x3FFu)
+                                                : ((vuAddr + (i / wl) * cl + (i % wl)) & 0x3FFu);
+            uint8_t *dst = vuData + destVec * 16u;
+            const uint8_t *s = src + i * kBytesPerVector;
+            uint32_t lanes[4];
+            if constexpr (Bits == 5)
+            {
+                uint16_t packed;
+                std::memcpy(&packed, s, sizeof(packed));
+                lanes[0] = packed & 0x1Fu;
+                lanes[1] = (packed >> 5) & 0x1Fu;
+                lanes[2] = (packed >> 10) & 0x1Fu;
+                lanes[3] = (packed >> 15) & 0x01u;
+            }
+            else
+            {
+                if constexpr (Components > 1 && Components < 4)
+                    std::memcpy(lanes, dst, sizeof(lanes));
+                if constexpr (Components == 1)
+                {
+                    uint32_t v;
+                    if constexpr (Bits == 32)
+                        std::memcpy(&v, s, 4);
+                    else if constexpr (Bits == 16)
+                    {
+                        uint16_t raw;
+                        std::memcpy(&raw, s, 2);
+                        v = unpackExtend16(raw, zeroExtend);
+                    }
+                    else
+                        v = unpackExtend8(s[0], zeroExtend);
+                    lanes[0] = lanes[1] = lanes[2] = lanes[3] = v;
+                }
+                else
+                {
+                    for (int c = 0; c < Components; ++c)
+                    {
+                        if constexpr (Bits == 32)
+                            std::memcpy(&lanes[c], s + c * 4, 4);
+                        else if constexpr (Bits == 16)
+                        {
+                            uint16_t raw;
+                            std::memcpy(&raw, s + c * 2, 2);
+                            lanes[c] = unpackExtend16(raw, zeroExtend);
+                        }
+                        else
+                            lanes[c] = unpackExtend8(s[c], zeroExtend);
+                    }
+                }
+            }
+            std::memcpy(dst, lanes, sizeof(lanes));
+        }
+    }
+
+    // Returns false when the format is one only the general loop handles.
+    bool unpackFast(uint8_t *vuData, const uint8_t *src, uint8_t vn, uint8_t vl, bool zeroExtend,
+                    uint32_t vuAddr, uint32_t count, uint32_t cl, uint32_t wl)
+    {
+        switch ((vn << 2) | vl)
+        {
+        case (0 << 2) | 0: unpackFastLoop<1, 32>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case (0 << 2) | 1: unpackFastLoop<1, 16>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case (0 << 2) | 2: unpackFastLoop<1, 8>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case (1 << 2) | 0: unpackFastLoop<2, 32>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case (1 << 2) | 1: unpackFastLoop<2, 16>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case (1 << 2) | 2: unpackFastLoop<2, 8>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case (2 << 2) | 0: unpackFastLoop<3, 32>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case (2 << 2) | 1: unpackFastLoop<3, 16>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case (2 << 2) | 2: unpackFastLoop<3, 8>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case (3 << 2) | 0: unpackFastLoop<4, 32>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case (3 << 2) | 1: unpackFastLoop<4, 16>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case (3 << 2) | 2: unpackFastLoop<4, 8>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case (3 << 2) | 3: unpackFastLoop<4, 5>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        default: return false;
+        }
+    }
 
     uint32_t gifImageQwcFromTag(const uint8_t *data, uint32_t sizeBytes)
     {
@@ -256,13 +399,25 @@ void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
     if (requestedEnd > static_cast<uint64_t>(PS2_RAM_SIZE))
         sizeBytes = PS2_RAM_SIZE - srcPhys;
 
+    ps2xgfx::headerScan(m_rdram + srcPhys, sizeBytes, srcPhys, "rdram", m_rdram);
+    // TEMP diag (session 15): the guest address this packet was DMA'd from, so the VIF1 wild
+    // probe can report where in RAM a bad vertex actually lives - which is the handle needed
+    // to find the EE code that wrote it.
+    ps2xgfx::g_vif1PacketBase = m_rdram + srcPhys;
+    ps2xgfx::g_vif1PacketPhys = srcPhys;
+    ps2xgfx::g_vif1PacketKind = "rdram";
     processVIF1Data(m_rdram + srcPhys, sizeBytes);
+    ps2xgfx::g_vif1PacketBase = nullptr;
 }
 
 void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 {
     if (sizeBytes == 0u)
         return;
+
+    ++ps2xgfx::g_census.vif1Calls; // TEMP diag
+    ps2xgfx::g_census.vif1Bytes += sizeBytes;
+    ps2xgfx::vif1Dump(data, sizeBytes);
 
     uint32_t pos = 0;
 
@@ -354,6 +509,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             // VIF command docs: MSKPATH3 uses IMMEDIATE bit 15.
             const bool wasMasked = m_path3Masked;
             m_path3Masked = (imm & 0x8000u) != 0u;
+            if (m_path3Masked)
+                ++ps2xgfx::g_census.mskpath3On; // TEMP diag
+            else
+                ++ps2xgfx::g_census.mskpath3Off;
             if (wasMasked && !m_path3Masked)
                 flushMaskedPath3Packets();
             continue;
@@ -370,6 +529,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         }
         else if (opcode == VIF_MSCAL || opcode == VIF_MSCALF)
         {
+            ++ps2xgfx::g_census.vif1Mscal; // TEMP diag
             uint32_t startPC = (uint32_t)imm * 8u;
 
             // Values visible to the VU program for this MSCAL.
@@ -393,6 +553,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         }
         else if (opcode == VIF_MSCNT)
         {
+            ++ps2xgfx::g_census.vif1Mscnt; // TEMP diag
             const uint32_t runTop = vif1_regs.tops & 0x3FFu;
             const uint32_t runItop = vif1_regs.itops & 0x3FFu;
             vif1_regs.top = runTop;
@@ -437,6 +598,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         }
         else if (opcode == VIF_MPG)
         {
+            ++ps2xgfx::g_census.vif1Mpg; // TEMP diag
             uint32_t destAddr = (uint32_t)imm * 8u;
             // VIF MPG semantics: NUM==0 means 256 instructions (2048 bytes).
             // MPG payload is instruction-packed and should not be QW-aligned.
@@ -470,6 +632,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             if (qwCount > 0)
             {
+                ps2xgfx::g_census.vif1DirectQw += qwCount; // TEMP diag
                 const bool directHl = (opcode == VIF_DIRECTHL);
                 submitGifPacket(GifPathId::Path2, data + pos, qwCount * 16, true, directHl);
 
@@ -549,7 +712,29 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             const bool zeroExtend = (imm & 0x4000u) != 0u;
 
-            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
+            ++ps2xgfx::g_census.vif1Unpacks; // TEMP diag
+            ps2xgfx::g_census.vif1UnpackBytes += totalBytes;
+            // The fast path (unpackFast above) covers no mask, MODE 0, CL >= WL; the probes need
+            // the general loop's per-vector context, so they force it.
+            const bool fastCase = g_vifFast && !g_vifProbes && !maskEnable && (vif1_regs.mode & 3u) == 0u && cl >= wl;
+            bool fastDone = false;
+            std::vector<uint8_t> verifyImage;
+            if (fastCase && m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
+            {
+                if (g_vifVerify)
+                {
+                    verifyImage.assign(m_vu1Data, m_vu1Data + PS2_VU1_DATA_SIZE);
+                    if (!unpackFast(verifyImage.data(), data + pos, vn, vl, zeroExtend, vuAddr, writeVectorCount, cl, wl))
+                        verifyImage.clear();
+                    else if (g_vifVerifyPoison)
+                        verifyImage[(vuAddr & 0x3FFu) * 16u] ^= 1u;
+                }
+                else
+                {
+                    fastDone = unpackFast(m_vu1Data, data + pos, vn, vl, zeroExtend, vuAddr, writeVectorCount, cl, wl);
+                }
+            }
+            if (!fastDone && m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {
                 const uint8_t *srcBase = data + pos;
                 uint32_t srcIndex = 0u;
@@ -743,8 +928,140 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                         lanes[field] = writeVal;
                     }
 
+
+
+                    // PS2X_VIF1_MATCH=<hex> - see the comment where s_matchBits is read.
+                    if (g_vifProbes)
+                    {
+                        const unsigned long long s_matchRaw = g_vifMatchRaw;
+                        static int s_matchLeft = 8;
+                        if (s_matchRaw != 0ull && s_matchLeft > 0 &&
+                            lanes[0] == static_cast<uint32_t>(s_matchRaw) && srcVec != nullptr &&
+                            ps2xgfx::g_vif1PacketBase != nullptr)
+                        {
+                            --s_matchLeft;
+                            const unsigned off = (unsigned)(srcVec - ps2xgfx::g_vif1PacketBase);
+                            const bool chain = std::strcmp(ps2xgfx::g_vif1PacketKind, "chain") == 0;
+                            const unsigned guest = chain ? ps2xgfx::chainGuestAddress(ps2xgfx::g_vif1PacketBase, off)
+                                                         : ps2xgfx::g_vif1PacketPhys + off;
+                            const unsigned long long tick =
+                                ps2xgfx::g_scanVsyncTick
+                                    ? static_cast<const std::atomic<uint64_t> *>(ps2xgfx::g_scanVsyncTick)->load()
+                                    : 0ull;
+                            float f[4];
+                            std::memcpy(f, lanes, sizeof(f));
+                            std::fprintf(stderr,
+                                         "[vifmatch] tick=%llu dest=%u kind=%s chainOff=%u guest=0x%08X "
+                                         "vn=%u vl=%u cl=%u wl=%u num=%u vuAddr=%u out=(%g,%g,%g,%g)\n",
+                                         tick, destVec, ps2xgfx::g_vif1PacketKind, off, guest,
+                                         (unsigned)vn, (unsigned)vl, cl, wl, writeVectorCount, vuAddr,
+                                         f[0], f[1], f[2], f[3]);
+                            const unsigned phys = guest & 0x01FFFFFFu;
+                            if (guest != 0xFFFFFFFFu && phys >= 128u && phys + 128u <= PS2_RAM_SIZE)
+                            {
+                                std::fprintf(stderr, "[vifmatch]   host=%p (rdram base %p)\n",
+                                             (const void *)(m_rdram + phys), (const void *)m_rdram);
+                                const unsigned start = (phys - 128u) & ~15u;
+                                for (unsigned a = start; a < start + 256u; a += 16u)
+                                {
+                                    float g[4];
+                                    uint32_t w[4];
+                                    std::memcpy(g, m_rdram + a, sizeof(g));
+                                    std::memcpy(w, m_rdram + a, sizeof(w));
+                                    std::fprintf(stderr,
+                                                 "[vifmatch]   ram 0x%08X  %11.5g %11.5g %11.5g %11.5g   %08X %08X %08X %08X%s\n",
+                                                 a, g[0], g[1], g[2], g[3], w[0], w[1], w[2], w[3],
+                                                 (a <= phys && phys < a + 16u) ? "  <==" : "");
+                                }
+                            }
+                        }
+                    }
+                    // PS2X_VIF1_WILD=1 - the last fork in the vertex-explosion hunt
+                    // (AMPLITUDE_RECOMP.md 4 #133). The ribbon node that blows up is already wrong
+                    // in VU1's memory before VU1 runs, so either the EE put it in the DMA chain or
+                    // this unpack fabricated it while decoding. Printing the SOURCE bytes next to
+                    // the decoded result settles that without tracing an address: if the source
+                    // already holds the wild value the EE is at fault, and if it holds something
+                    // sane the decode is.
+                    //
+                    // Filtered to the vertex array this object uses (qwords 356..472) and to a
+                    // decoded x outside the band every healthy node sits in.
+                    if (g_vifProbes)
+                    {
+                        const bool s_wild = g_vifWild;
+                        static int s_left = 400;
+                        const unsigned long long s_wildTick = g_vifWildTick;
+                        bool inWindow = true;
+                        unsigned long long nowTick = 0ull;
+                        if (s_wildTick > 1ull && ps2xgfx::g_scanVsyncTick != nullptr)
+                        {
+                            nowTick = static_cast<const std::atomic<uint64_t> *>(ps2xgfx::g_scanVsyncTick)
+                                          ->load(std::memory_order_relaxed);
+                            inWindow = nowTick + 6ull >= s_wildTick && nowTick <= s_wildTick;
+                        }
+                        if (s_wild && inWindow && s_left > 0 && destVec >= 356u && destVec <= 472u)
+                        {
+                            float fx = 0.0f;
+                            std::memcpy(&fx, &lanes[0], sizeof(fx));
+                            // The front end unpacks a full-screen quad into this same range with
+                            // x = +-320, which burned the print budget before the ribbon appeared.
+                            const float ax = (fx < 0.0f) ? -fx : fx;
+                            if (ax > 1.2f && ax < 100.0f)
+                            {
+                                --s_left;
+                                std::fprintf(stderr,
+                                             "[vifwild] tick=%llu dest=%u src=%s guest=0x%08X vn=%u vl=%u mask=%u mode=%u cl=%u wl=%u "
+                                             "bpv=%u zx=%u decoded=%u src=",
+                                             nowTick, destVec, ps2xgfx::g_vif1PacketKind,
+                                             (ps2xgfx::g_vif1PacketBase == nullptr || srcVec == nullptr)
+                                                 ? 0u
+                                                 : (std::strcmp(ps2xgfx::g_vif1PacketKind, "chain") == 0)
+                                                       ? ps2xgfx::chainGuestAddress(ps2xgfx::g_vif1PacketBase,
+                                                                                    (unsigned)(srcVec - ps2xgfx::g_vif1PacketBase))
+                                                       : (ps2xgfx::g_vif1PacketPhys + (unsigned)(srcVec - ps2xgfx::g_vif1PacketBase)),
+                                             (unsigned)vn, (unsigned)vl,
+                                             (unsigned)(maskEnable ? 1u : 0u), (unsigned)vif1_regs.mode,
+                                             cl, wl, bytesPerVector, (unsigned)(zeroExtend ? 1u : 0u),
+                                             (unsigned)(decoded ? 1u : 0u));
+                                if (srcVec != nullptr)
+                                    for (uint32_t bi = 0; bi < bytesPerVector && bi < 16u; ++bi)
+                                        std::fprintf(stderr, "%02X", srcVec[bi]);
+                                else
+                                    std::fprintf(stderr, "<none>");
+                                float f[4];
+                                std::memcpy(f, lanes, sizeof(f));
+                                float sf[4] = {0, 0, 0, 0};
+                                if (srcVec != nullptr)
+                                    std::memcpy(sf, srcVec, (bytesPerVector < 16u) ? bytesPerVector : 16u);
+                                std::fprintf(stderr,
+                                             "  srcAsF32=(%g,%g,%g,%g)  out=(%g,%g,%g,%g)\n",
+                                             sf[0], sf[1], sf[2], sf[3], f[0], f[1], f[2], f[3]);
+                            }
+                        }
+                    }
                     std::memcpy(m_vu1Data + destOff, lanes, sizeof(lanes));
                 }
+            }
+            if (!verifyImage.empty())
+            {
+                ++g_vifVerifyChecked;
+                if (std::memcmp(verifyImage.data(), m_vu1Data, PS2_VU1_DATA_SIZE) != 0)
+                {
+                    ++g_vifVerifyMismatched;
+                    if (g_vifVerifyMismatched <= 20u)
+                    {
+                        uint32_t off = 0u;
+                        while (off < PS2_VU1_DATA_SIZE && verifyImage[off] == m_vu1Data[off])
+                            ++off;
+                        std::fprintf(stderr,
+                                     "[vif1-verify] MISMATCH vn=%u vl=%u zx=%u cl=%u wl=%u num=%u vuAddr=%u first byte 0x%04X\n",
+                                     (unsigned)vn, (unsigned)vl, (unsigned)(zeroExtend ? 1u : 0u), cl, wl,
+                                     writeVectorCount, vuAddr, off);
+                    }
+                }
+                if ((g_vifVerifyChecked % 200000ull) == 0ull)
+                    std::fprintf(stderr, "[vif1-verify] checked=%llu mismatched=%llu\n",
+                                 (unsigned long long)g_vifVerifyChecked, (unsigned long long)g_vifVerifyMismatched);
             }
             pos += totalBytes;
 
@@ -754,6 +1071,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         }
         else
         {
+            ++ps2xgfx::g_census.vif1Unknown; // TEMP diag
             continue;
         }
     }

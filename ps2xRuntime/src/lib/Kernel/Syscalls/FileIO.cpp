@@ -1,8 +1,56 @@
 #include "Common.h"
 #include "FileIO.h"
+#include "runtime/ps2_disc.h"
 
 namespace ps2_syscalls
 {
+    // Session 22: `cdrom0:` files on the game disc (ps2disc::current(), the release layout). They
+    // share the descriptor numbers with host files. A no-wait read (PS2_FIO_O_NOWAIT, how the game's
+    // AsyncFile opens everything) from a DRIVE that has not got the data yet is accepted at once and
+    // lands when the game polls sceIoctl(fd, 1) - as on the console, whose drive was slow too.
+    struct DiscFile
+    {
+        uint32_t lsn = 0;
+        uint32_t size = 0;
+        uint64_t position = 0;
+        bool noWait = false;
+        bool pending = false;       // an accepted read still on its way
+        uint64_t pendingOffset = 0; // on the disc
+        uint32_t pendingBytes = 0;
+        uint32_t pendingBuf = 0;    // guest address
+    };
+    static std::unordered_map<int, DiscFile> g_discFiles; // under g_fd_mutex
+
+    static bool isDiscPath(const char *ps2Path)
+    {
+        if (ps2disc::current() == nullptr || ps2Path == nullptr)
+            return false;
+        const std::string lower = toLowerAscii(ps2Path);
+        return lower.rfind("cdrom0:", 0) == 0 || lower.rfind("cdrom:", 0) == 0;
+    }
+
+    static void landDiscRead(uint8_t *rdram, DiscFile &file)
+    {
+        if (!file.pending)
+            return;
+        file.pending = false;
+        if (uint8_t *dst = getMemPtr(rdram, file.pendingBuf))
+            ps2disc::current()->readBytes(file.pendingOffset, file.pendingBytes, dst);
+    }
+
+    bool discFileBusy(uint8_t *rdram, int ps2Fd)
+    {
+        std::lock_guard<std::mutex> lock(g_fd_mutex);
+        auto it = g_discFiles.find(ps2Fd);
+        if (it == g_discFiles.end() || !it->second.pending)
+            return false;
+        DiscFile &file = it->second;
+        if (!ps2disc::current()->ready(file.pendingOffset, file.pendingBytes))
+            return true;
+        landDiscRead(rdram, file);
+        return false;
+    }
+
     static int allocatePs2Fd(FILE *file)
     {
         if (!file)
@@ -11,6 +59,23 @@ namespace ps2_syscalls
         std::lock_guard<std::mutex> lock(g_fd_mutex);
         int fd = g_nextFd++;
         g_fileDescriptors[fd] = file;
+        return fd;
+    }
+
+    static int openDiscFile(const char *ps2Path, int flags)
+    {
+        if ((flags & 3) != static_cast<int>(PS2_FIO_O_RDONLY) || (flags & static_cast<int>(PS2_FIO_O_CREAT)) != 0)
+            return -1; // the disc is read-only
+        ps2disc::Entry entry;
+        if (!ps2disc::current()->find(ps2Path, entry) || entry.directory)
+            return -1;
+        std::lock_guard<std::mutex> lock(g_fd_mutex);
+        const int fd = g_nextFd++;
+        DiscFile file;
+        file.lsn = entry.lsn;
+        file.size = entry.size;
+        file.noWait = (flags & static_cast<int>(PS2_FIO_O_NOWAIT)) != 0;
+        g_discFiles[fd] = file;
         return fd;
     }
 
@@ -86,6 +151,14 @@ namespace ps2_syscalls
             return;
         }
 
+        if (isDiscPath(ps2Path))
+        {
+            const int fd = openDiscFile(ps2Path, flags);
+            RUNTIME_LOG("fioOpen: disc '" << ps2Path << "' flags=0x" << std::hex << flags << std::dec << " -> " << fd);
+            setReturnS32(ctx, fd);
+            return;
+        }
+
         std::string hostPath = translatePs2Path(ps2Path);
         if (hostPath.empty())
         {
@@ -100,7 +173,8 @@ namespace ps2_syscalls
         FILE *fp = ::fopen(hostPath.c_str(), mode);
         if (!fp)
         {
-            std::cerr << "fioOpen error: fopen failed for '" << hostPath << "': " << strerror(errno) << std::endl;
+            std::cerr << "fioOpen error: fopen failed for '" << hostPath << "' (guest '" << ps2Path
+                      << "' ra=0x" << std::hex << getRegU32(ctx, 31) << std::dec << "): " << strerror(errno) << std::endl;
             setReturnS32(ctx, -1); // e.g., -ENOENT, -EACCES
             return;
         }
@@ -121,6 +195,18 @@ namespace ps2_syscalls
     void fioClose(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         int ps2Fd = (int)getRegU32(ctx, 4);
+
+        {
+            std::lock_guard<std::mutex> lock(g_fd_mutex);
+            auto it = g_discFiles.find(ps2Fd);
+            if (it != g_discFiles.end())
+            {
+                landDiscRead(rdram, it->second); // a close waits for a read in flight
+                g_discFiles.erase(it);
+                setReturnS32(ctx, 0);
+                return;
+            }
+        }
 
         FILE *fp = getHostFile(ps2Fd);
         if (!fp)
@@ -171,7 +257,6 @@ namespace ps2_syscalls
         size_t size = getRegU32(ctx, 6);      // $a2
 
         uint8_t *hostBuf = getMemPtr(rdram, bufAddr);
-        FILE *fp = getHostFile(ps2Fd);
 
         if (!hostBuf)
         {
@@ -179,6 +264,41 @@ namespace ps2_syscalls
             setReturnS32(ctx, -1); // -EFAULT
             return;
         }
+
+        {
+            std::unique_lock<std::mutex> lock(g_fd_mutex);
+            auto it = g_discFiles.find(ps2Fd);
+            if (it != g_discFiles.end())
+            {
+                DiscFile &file = it->second;
+                landDiscRead(rdram, file); // one read at a time per file
+                const uint64_t left = file.position < file.size ? file.size - file.position : 0u;
+                const uint32_t bytes = static_cast<uint32_t>(std::min<uint64_t>(left, size));
+                const uint64_t offset = static_cast<uint64_t>(file.lsn) * ps2disc::kSectorSize + file.position;
+                file.position += bytes;
+                ps2disc::Disc *disc = ps2disc::current();
+                if (bytes != 0u)
+                {
+                    if (file.noWait && disc->slow() && !disc->ready(offset, bytes))
+                    {
+                        disc->request(offset, bytes);
+                        file.pending = true;
+                        file.pendingOffset = offset;
+                        file.pendingBytes = bytes;
+                        file.pendingBuf = bufAddr;
+                    }
+                    else
+                    {
+                        lock.unlock(); // a blocking drive read must not hold every descriptor
+                        disc->readBytes(offset, bytes, hostBuf);
+                    }
+                }
+                setReturnS32(ctx, static_cast<int32_t>(bytes));
+                return;
+            }
+        }
+
+        FILE *fp = getHostFile(ps2Fd);
         if (!fp)
         {
             std::cerr << "fioRead error: Invalid file descriptor " << ps2Fd << std::endl;
@@ -288,6 +408,34 @@ namespace ps2_syscalls
         int ps2Fd = (int)getRegU32(ctx, 4);  // $a0
         int32_t offset = getRegU32(ctx, 5);  // $a1 (PS2 seems to use 32-bit offset here commonly)
         int whence = (int)getRegU32(ctx, 6); // $a2 (PS2 FIO_SEEK constants)
+
+        {
+            std::lock_guard<std::mutex> lock(g_fd_mutex);
+            auto it = g_discFiles.find(ps2Fd);
+            if (it != g_discFiles.end())
+            {
+                DiscFile &file = it->second;
+                int64_t base = 0;
+                if (whence == PS2_FIO_SEEK_CUR)
+                    base = static_cast<int64_t>(file.position);
+                else if (whence == PS2_FIO_SEEK_END)
+                    base = static_cast<int64_t>(file.size);
+                else if (whence != PS2_FIO_SEEK_SET)
+                {
+                    setReturnS32(ctx, -1);
+                    return;
+                }
+                const int64_t target = base + offset;
+                if (target < 0)
+                {
+                    setReturnS32(ctx, -1);
+                    return;
+                }
+                file.position = static_cast<uint64_t>(target);
+                setReturnS32(ctx, static_cast<int32_t>(target));
+                return;
+            }
+        }
 
         FILE *fp = getHostFile(ps2Fd);
         if (!fp)
@@ -448,9 +596,11 @@ namespace ps2_syscalls
 
     void fioGetstat(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        // we wont implement this for now.
         uint32_t pathAddr = getRegU32(ctx, 4);    // $a0
         uint32_t statBufAddr = getRegU32(ctx, 5); // $a1
+
+        // sce_stat: mode, attr, size, ctime[8], atime[8], mtime[8], hisize, private[6].
+        constexpr uint32_t kStatBytes = 64u;
 
         const char *ps2Path = reinterpret_cast<const char *>(getConstMemPtr(rdram, pathAddr));
         uint8_t *ps2StatBuf = getMemPtr(rdram, statBufAddr);
@@ -461,10 +611,26 @@ namespace ps2_syscalls
             setReturnS32(ctx, -1);
             return;
         }
-        if (!ps2StatBuf)
+        if (!ps2StatBuf || !getMemPtr(rdram, statBufAddr + kStatBytes - 1u))
         {
             std::cerr << "fioGetstat error: Invalid buffer addr" << std::endl;
             setReturnS32(ctx, -1);
+            return;
+        }
+
+        if (isDiscPath(ps2Path))
+        {
+            ps2disc::Entry entry;
+            if (!ps2disc::current()->find(ps2Path, entry))
+            {
+                setReturnS32(ctx, -1);
+                return;
+            }
+            const uint32_t mode = (entry.directory ? 0x20u : 0x10u) | 0x05u;
+            std::memset(ps2StatBuf, 0, kStatBytes);
+            std::memcpy(ps2StatBuf + 0, &mode, sizeof(mode));
+            std::memcpy(ps2StatBuf + 8, &entry.size, sizeof(entry.size));
+            setReturnS32(ctx, 0);
             return;
         }
 
@@ -476,7 +642,37 @@ namespace ps2_syscalls
             return;
         }
 
-        setReturnS32(ctx, -1);
+        std::error_code ec;
+        const std::filesystem::file_status status = std::filesystem::status(hostPath, ec);
+        if (ec || !std::filesystem::exists(status))
+        {
+            RUNTIME_LOG("fioGetstat: not found '" << hostPath << "'");
+            setReturnS32(ctx, -1);
+            return;
+        }
+
+        const bool isDirectory = std::filesystem::is_directory(status);
+        uint64_t size = 0;
+        if (!isDirectory)
+        {
+            size = static_cast<uint64_t>(std::filesystem::file_size(hostPath, ec));
+            if (ec)
+            {
+                size = 0;
+            }
+        }
+
+        // Type bits are 0x10 file / 0x20 directory in both SCE_STM_* and FIO_SO_*. Those two
+        // conventions disagree on which low bit means "read", so set both readable bits.
+        const uint32_t mode = (isDirectory ? 0x20u : 0x10u) | 0x05u;
+        const uint32_t sizeLow = static_cast<uint32_t>(size);
+        const uint32_t sizeHigh = static_cast<uint32_t>(size >> 32);
+
+        std::memset(ps2StatBuf, 0, kStatBytes);
+        std::memcpy(ps2StatBuf + 0, &mode, sizeof(mode));
+        std::memcpy(ps2StatBuf + 8, &sizeLow, sizeof(sizeLow));
+        std::memcpy(ps2StatBuf + 36, &sizeHigh, sizeof(sizeHigh));
+        setReturnS32(ctx, 0);
     }
 
     void fioRemove(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

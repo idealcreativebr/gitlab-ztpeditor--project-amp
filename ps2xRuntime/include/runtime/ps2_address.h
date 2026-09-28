@@ -50,8 +50,20 @@ static inline constexpr bool Ps2IsPhysicalSpecialAddress(uint32_t physAddr)
            (physAddr >= PS2_VU0_DATA_BASE && physAddr < (PS2_VU1_CODE_BASE + PS2_VU1_CODE_SIZE));
 }
 
-static inline constexpr bool Ps2IsSpecialAddress(uint32_t addr)
+#if defined(_MSC_VER)
+#define PS2_ALWAYS_INLINE __forceinline
+#else
+#define PS2_ALWAYS_INLINE inline __attribute__((always_inline))
+#endif
+
+// Called on every guest load and store the generated code makes. Main RAM (below 32 MB) is nearly
+// all of them and is never special - every special range starts far above it - so it is answered
+// by the first compare (session 17).
+static PS2_ALWAYS_INLINE constexpr bool Ps2IsSpecialAddress(uint32_t addr)
 {
+    if (addr < PS2_RAM_SIZE)
+        return false;
+
     if (Ps2IsKseg23Address(addr))
         return true;
 

@@ -99,6 +99,15 @@ struct alignas(16) R5900Context
     uint32_t vu0_xitop; // VU0 XITOP - input ITOP for VIF/VU sync
     uint32_t vu0_pc;
 
+    // A VCALLMS'd micro subroutine still "running". We execute it to completion at the call, but on
+    // the hardware it takes tens of cycles, and a QMFC2/CFC2 WITHOUT the interlock bit issued in that
+    // window reads the registers as they were before it. Amplitude's skinning loop (sub_215D18)
+    // depends on this: it starts vertex n and then reads vertex n-1's result. Those reads see the
+    // registers captured here while vu0_micro_busy is set; any interlocking COP2 instruction clears it.
+    __m128 vu0_vf_at_call[32];
+    uint16_t vi_at_call[16];
+    uint32_t vu0_micro_busy;
+
     float vu0_cf[4]; // VU0 FMAC control floating-point registers
 
     // COP0 System control registers
@@ -351,6 +360,8 @@ public:
     void SignalException(R5900Context *ctx, PS2Exception exception);
 
     void executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address);
+    // VPU-STAT's VU1 D/T-stop bits after a VU1 run; a no-op on the VIF1 worker (session 16).
+    void updateVpuStatAfterVu1(R5900Context *cpuContext);
     void vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_t address);
 
 public:
@@ -369,6 +380,15 @@ public:
     uint32_t guestCalloc(uint32_t count, uint32_t size, uint32_t alignment = 16u);
     uint32_t guestRealloc(uint32_t guestAddr, uint32_t newSize, uint32_t alignment = 16u);
     void guestFree(uint32_t guestAddr);
+    // Guest memory for the runtime's own buffers (HLE GIF packets, stub scratch, thread stacks it allocates).
+    // It comes from kernel RAM below the ELF, never from the SetupHeap range: many games run their own
+    // allocator over that whole range, so a runtime allocation there overwrites live game data.
+    // Falls back to guestMalloc when the arena is full. Release with guestFree.
+    uint32_t runtimeGuestMalloc(uint32_t size, uint32_t alignment = 16u);
+    // COP0 Count advances with the scheduler's EE clock; MTC0 sets the value it counts up from.
+    // Games time with it (Amplitude's master clock reads Count every frame).
+    uint32_t readCop0Count(R5900Context *ctx);
+    void writeCop0Count(R5900Context *ctx, uint32_t value);
     uint32_t guestHeapBase() const;
     uint32_t guestHeapEnd() const;
     uint32_t guestHeapLimit() const;
@@ -383,6 +403,11 @@ public:
     const EeScheduler &eeScheduler() const;
     void postEeEvent(EeEvent event);
     bool eeCheckpointDue(uint32_t cycles = 32u) noexcept;
+    // The backward edge of a loop the recompiler proved is a pure spin-wait (no stores, calls or
+    // loop-carried registers: only an outside change to memory can end it). With PS2X_SPIN_SKIP on
+    // - the default in PS2X_UNCAPPED runs - the EE clock jumps to the next event instead of
+    // spinning its cycles off 32 at a time, unless the pass read a hardware register (session 17).
+    bool eeSpinCheckpoint() noexcept;
     [[noreturn]] void eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc);
 
     struct EeExitHandlerRegistration
@@ -427,7 +452,14 @@ public:
     inline PS2Memory &memory() { return m_memory; }
     inline const PS2Memory &memory() const { return m_memory; }
 
-    inline GS &gs() { return m_gs; }
+    // Host-side GS library stubs reach the GS front end through here on the EE thread; with the
+    // VIF1 worker running, whatever it still has queued must land first (session 16). vif1Sync
+    // is a no-op on any other thread.
+    inline GS &gs()
+    {
+        m_memory.vif1SyncIfPending();
+        return m_gs;
+    }
     inline const GS &gs() const { return m_gs; }
     inline GifArbiter &gifArbiter() { return m_gifArbiter; }
     inline const GifArbiter &gifArbiter() const { return m_gifArbiter; }
@@ -456,10 +488,12 @@ private:
     uint32_t clampGuestHeapLimit(uint32_t guestLimit) const;
     void resetGuestHeapLocked(uint32_t guestBase, uint32_t guestLimit);
     void ensureGuestHeapInitializedLocked();
-    int32_t findGuestHeapBlockIndexLocked(uint32_t guestAddr) const;
-    uint32_t allocateGuestBlockLocked(uint32_t size, uint32_t alignment);
-    void freeGuestBlockLocked(uint32_t guestAddr);
-    void coalesceGuestHeapLocked();
+    static int32_t findGuestHeapBlockIndexLocked(const std::vector<GuestHeapBlock> &blocks, uint32_t guestAddr);
+    static uint32_t allocateGuestBlockLocked(std::vector<GuestHeapBlock> &blocks, uint32_t size, uint32_t alignment);
+    static bool freeGuestBlockLocked(std::vector<GuestHeapBlock> &blocks, uint32_t guestAddr);
+    static void coalesceGuestHeapLocked(std::vector<GuestHeapBlock> &blocks);
+    void noteGuestHeapAllocationLocked(uint32_t guestAddr, uint32_t size);
+    void ensureRuntimeArenaInitializedLocked();
     void HandleIntegerOverflow(R5900Context *ctx);
 
     [[nodiscard]] ps2x::iop::RpcAbi selectIopRpcAbi(const ps2x::iop::RpcAbiRequest &request) const;
@@ -494,11 +528,19 @@ private:
     uint32_t m_guestHeapLimit = PS2_RAM_SIZE;
     uint32_t m_guestHeapSuggestedBase = 0x00100000u;
     bool m_guestHeapConfigured = false;
-    uint32_t m_asyncCallbackStackFloor = 0x01F00000u;
-    uint32_t m_asyncCallbackStackTop = PS2_RAM_SIZE;
+    std::vector<GuestHeapBlock> m_runtimeArenaBlocks;
+    uint32_t m_runtimeArenaLimit = PS2_RUNTIME_ARENA_LIMIT;
+    bool m_runtimeArenaInitialized = false;
+    bool m_runtimeArenaFallbackReported = false;
+    uint32_t m_cop0CountBase = 0u;
+    uint32_t m_asyncCallbackStackFloor = PS2_RUNTIME_CALLBACK_STACK_FLOOR;
+    uint32_t m_asyncCallbackStackTop = PS2_RUNTIME_CALLBACK_STACK_TOP;
 
     std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::ContinueToTarget)};
     std::atomic<bool> m_missingFunctionReported{false};
+    // Set by every slow-path load (a hardware register, VU memory, ...): a spin-wait whose pass did
+    // one may be waiting on something the EE clock does not schedule, so it is not skipped.
+    std::atomic<bool> m_spinSawSpecialLoad{false};
     std::atomic<bool> m_stopRequested{false};
     DebugUiCallback m_debugUiInitCallback = nullptr;
     DebugUiCallback m_debugUiDrawCallback = nullptr;

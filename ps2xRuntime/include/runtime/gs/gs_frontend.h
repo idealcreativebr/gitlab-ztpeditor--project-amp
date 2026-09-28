@@ -116,6 +116,12 @@ public:
                            uint32_t sizeBytes);
     void writeRegister(uint8_t regAddr, uint64_t value);
 
+    // The raster backend queues primitives so it can rasterize scanline bands in parallel, so
+    // local memory is not coherent the instant a vertex kick returns. Anything that reads VRAM
+    // without going through the backend - a test, a tool, a debugger view - calls this first.
+    // The backend drains itself before any of its own reads, and on vsync.
+    void flush();
+
     const uint8_t *lockDisplaySnapshot(uint32_t &outSize);
     void unlockDisplaySnapshot();
     uint32_t getLastDisplayBaseBytes() const;

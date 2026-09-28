@@ -6,6 +6,7 @@
 
 namespace ps2_stubs
 {
+    void setSifIopHeapWindow(uint32_t base, uint32_t size);
     bool isSifIopHeapAddress(uint32_t address);
     bool isSifIopHeapRange(uint32_t address, size_t size);
     bool readSifIopHeap(uint32_t address, void *destination, size_t size);
