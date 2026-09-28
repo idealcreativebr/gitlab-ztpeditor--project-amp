@@ -146,9 +146,20 @@ namespace ps2x::iop::detail
         std::string imageBodyUpperName;
     };
 
+    struct HarmonixSynthBindings
+    {
+        std::string serviceName;
+        uint32_t synthSid = 0u;
+        uint32_t softFxSid = 0u;
+    };
+
     std::unique_ptr<IopService> createDbcmanService(IopHost &host);
+    std::unique_ptr<IopService> createHarmonixSynthService(IopHost &host, HarmonixSynthBindings bindings);
     std::unique_ptr<IopService> createLibSdService(IopHost &host);
     std::unique_ptr<IopService> createMcservService(IopHost &host);
+    // ezNetCnf / ezNetCtl: one built-in network configuration, host networking (online play).
+    std::unique_ptr<IopService> createEzNetService(IopHost &host);
+    std::unique_ptr<IopService> createUsbKbService(IopHost &host);
     std::unique_ptr<IopService> createTsnddrvService(IopHost &host, TsnddrvBindings bindings);
     std::unique_ptr<IopService> createCriDtxService(IopHost &host, CriDtxBindings bindings);
     std::unique_ptr<IopService> createClFileService(IopHost &host, ClFileBindings bindings);

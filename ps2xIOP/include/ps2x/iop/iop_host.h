@@ -91,5 +91,10 @@ namespace ps2x::iop
                                          uint32_t *resultAddress) = 0;
 
         virtual void log(LogLevel level, std::string_view message) = 0;
+
+        // The GUEST's clock in microseconds, or 0 if the host has none. IOP-side models that pace
+        // something "in real time" (the softFX stream ring) use it so a run stays deterministic per
+        // guest frame; at full speed it matches the wall clock (AMPLITUDE_RECOMP.md 4 #150).
+        virtual uint64_t guestTimeMicroseconds() const { return 0u; }
     };
 }

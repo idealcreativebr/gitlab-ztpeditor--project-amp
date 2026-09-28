@@ -75,6 +75,15 @@ namespace ps2x::iop::detail
             };
         }
 
+        HarmonixSynthBindings amplitudeSynthBindings()
+        {
+            return {
+                .serviceName = "Harmonix synth/softFX",
+                .synthSid = 0x75433178u,  // "x1Cu"
+                .softFxSid = 0x75433776u, // "v7Cu"
+            };
+        }
+
         SdrdrvBindings fatalFrameSdrdrvBindings()
         {
             return {
@@ -141,6 +150,20 @@ namespace ps2x::iop::detail
             {
                 ServiceList services;
                 services.emplace_back(createSdrdrvService(host, fatalFrameSdrdrvBindings()));
+                return services;
+            },
+        });
+
+        profiles.push_back({
+            "amplitude-us",
+            "builtin",
+            {.elfName = "SCUS_972.58"},
+            [](IopHost &host, const GameIdentity &)
+            {
+                ServiceList services;
+                services.emplace_back(createHarmonixSynthService(host, amplitudeSynthBindings()));
+                services.emplace_back(createEzNetService(host)); // online play (PS Rewired)
+                services.emplace_back(createUsbKbService(host)); // USB keyboard (text entry)
                 return services;
             },
         });
