@@ -29,15 +29,18 @@ VS 2026**.
 
 1. Copy `SCUS_972.58` from the root of your disc (or ISO) into `Amplitude\`.
 
-2. Configure (this downloads raylib, SDL2, Dear ImGui and FFmpeg the first time):
+2. Generate the VU1 microcode translations. CMake needs these files before it can configure:
+
+   ```powershell
+   python Amplitude\tools\vu_recomp.py --elf Amplitude\SCUS_972.58 --emit ps2xRuntime\src\lib\vu\generated\ps2_vu1_programs.cpp
+   python Amplitude\tools\vu_native.py --elf Amplitude\SCUS_972.58
+   ```
+
+3. Configure (this downloads raylib, SDL2, Dear ImGui and FFmpeg the first time), then build the
+   recompiler:
 
    ```powershell
    cmake -S . -B out\build -G "Visual Studio 18 2026" -A x64
-   ```
-
-3. Build the recompiler:
-
-   ```powershell
    cmake --build out\build --config RelWithDebInfo --target ps2_recomp
    ```
 
@@ -51,20 +54,16 @@ VS 2026**.
    Copy-Item Amplitude\output_ida\*.h   ps2xRuntime\include\    -Force
    ```
 
+   Git will now list `ps2xRuntime/src/runner/register_functions.cpp` as modified. That is expected:
+   it is generated code, and it must not be committed.
+
 5. Apply the project's hand edits to the generated code:
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File Amplitude\apply_runner_patches.ps1
    ```
 
-6. Generate the VU1 microcode translations:
-
-   ```powershell
-   python Amplitude\tools\vu_recomp.py --elf Amplitude\SCUS_972.58 --emit ps2xRuntime\src\lib\vu\generated\ps2_vu1_programs.cpp
-   python Amplitude\tools\vu_native.py --elf Amplitude\SCUS_972.58
-   ```
-
-7. Build the game and the tests, then run the tests:
+6. Build the game and the tests, then run the tests:
 
    ```powershell
    cmake --build out\build --config RelWithDebInfo --target ps2EntryRunner -- /m /p:UseMultiToolTask=true
@@ -72,7 +71,7 @@ VS 2026**.
    out\build\ps2xTest\RelWithDebInfo\ps2x_tests.exe
    ```
 
-8. Play: start `out\build\ps2xRuntime\RelWithDebInfo\ps2EntryRunner.exe`. The first start asks for
+7. Play: start `out\build\ps2xRuntime\RelWithDebInfo\ps2EntryRunner.exe`. The first start asks for
    your disc (a DVD drive or an ISO). **F1** opens the settings.
 
 **Build notes**
@@ -83,7 +82,7 @@ VS 2026**.
 - The first full build takes 20+ minutes. After that, a runtime change rebuilds in under a minute.
 - Linker warning `LNK4088` is expected. If `CL.exe` crashes mid-build (it happens occasionally on
   very large builds), run the same command again.
-- Rebuild after regenerating: repeat steps 4-7 whenever `amplitude_ida.toml` or the recompiler
+- Rebuild after regenerating: repeat steps 4-6 whenever `amplitude_ida.toml` or the recompiler
   changes.
 
 ## Making a release package

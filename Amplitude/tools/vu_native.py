@@ -1475,6 +1475,7 @@ def emit(path, elf_path, debug=0, old_schedule=False, old_sync=False, defer=True
         for problem in problems:
             print("  ERROR: %s" % problem)
         raise SystemExit("generated code is inconsistent; nothing written")
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)  # vu/generated is not in git
     with open(path, "w", newline="\n") as handle:
         handle.write("\n".join(out))
     print("wrote %s (%d lines)" % (path, len(out)))
