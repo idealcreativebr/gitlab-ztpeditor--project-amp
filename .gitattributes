@@ -1,0 +1,3 @@
+# Patches for generated code (Amplitude/patches) must be checked out byte for byte: a CRLF
+# conversion would stop them from applying.
+*.patch -text
