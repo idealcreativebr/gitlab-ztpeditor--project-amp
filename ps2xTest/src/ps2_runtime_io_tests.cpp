@@ -620,5 +620,88 @@ void register_ps2_runtime_io_tests()
             t.Equals(std::memcmp(test.rdram.data() + bufAddr, "cd-image", 8), 0,
                      "sceCdRead should copy sector data from the configured image");
         });
+
+        tc.Run("sceCdSearchFile reports the real ISO9660 layout when cdImage is configured", [](TestCase &t)
+        {
+            TestContext test;
+
+            constexpr uint32_t kSectorSize = 2048u;
+            constexpr uint32_t kRootLsn = 20u;
+            constexpr uint32_t kGenLsn = 21u;
+            constexpr uint32_t kArkLsn = 24u;
+            const std::string payload = "hello";
+
+            std::vector<uint8_t> image(25u * kSectorSize, 0);
+            auto putU32 = [&image](size_t offset, uint32_t value)
+            {
+                std::memcpy(image.data() + offset, &value, sizeof(value));
+            };
+            auto putRecord = [&](size_t offset, const std::string &name, uint32_t lsn, uint32_t size, bool isDirectory)
+            {
+                const size_t length = 33u + name.size() + ((33u + name.size()) % 2u);
+                image[offset] = static_cast<uint8_t>(length);
+                putU32(offset + 2, lsn);
+                putU32(offset + 10, size);
+                image[offset + 25] = isDirectory ? 0x02u : 0x00u;
+                image[offset + 32] = static_cast<uint8_t>(name.size());
+                std::memcpy(image.data() + offset + 33, name.data(), name.size());
+                return offset + length;
+            };
+
+            const size_t pvd = 16u * kSectorSize;
+            image[pvd] = 1u;
+            std::memcpy(image.data() + pvd + 1, "CD001", 5);
+            putRecord(pvd + 156, std::string(1, '\0'), kRootLsn, kSectorSize, true);
+
+            size_t pos = putRecord(kRootLsn * kSectorSize, std::string(1, '\0'), kRootLsn, kSectorSize, true);
+            pos = putRecord(pos, std::string(1, '\1'), kRootLsn, kSectorSize, true);
+            putRecord(pos, "GEN", kGenLsn, kSectorSize, true);
+
+            pos = putRecord(kGenLsn * kSectorSize, std::string(1, '\0'), kGenLsn, kSectorSize, true);
+            pos = putRecord(pos, std::string(1, '\1'), kRootLsn, kSectorSize, true);
+            putRecord(pos, "MAIN.ARK;1", kArkLsn, static_cast<uint32_t>(payload.size()), false);
+
+            std::memcpy(image.data() + kArkLsn * kSectorSize, payload.data(), payload.size());
+
+            const std::filesystem::path imagePath = test.paths.base / "layout.iso";
+            {
+                std::ofstream out(imagePath, std::ios::binary);
+                out.write(reinterpret_cast<const char *>(image.data()), static_cast<std::streamsize>(image.size()));
+            }
+
+            PS2Runtime::IoPaths ioPaths;
+            ioPaths.elfDirectory = test.paths.cdRoot;
+            ioPaths.hostRoot = test.paths.cdRoot;
+            ioPaths.cdRoot = test.paths.cdRoot;
+            ioPaths.mcRoot = test.paths.mcRoot;
+            ioPaths.cdImage = imagePath;
+            PS2Runtime::setIoPaths(ioPaths);
+
+            constexpr uint32_t fileAddr = GUEST_BUFFER_AREA_START + 0x1E00;
+            constexpr uint32_t pathAddr = GUEST_STRING_AREA_START + 0xC00;
+            constexpr uint32_t bufAddr = GUEST_BUFFER_AREA_START + 0x2800;
+            writeGuestString(test.rdram.data(), pathAddr, "\\GEN\\MAIN.ARK;1");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, fileAddr);
+            setRegU32(test.ctx, 5, pathAddr);
+            ps2_stubs::sceCdSearchFile(test.rdram.data(), &test.ctx, nullptr);
+
+            t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdSearchFile should find a file that exists only in the image");
+            t.Equals(readGuestU32(test.rdram.data(), fileAddr + 0), kArkLsn,
+                     "sceCdSearchFile should report the file's real LSN from the image");
+            t.Equals(readGuestU32(test.rdram.data(), fileAddr + 4), static_cast<uint32_t>(payload.size()),
+                     "sceCdSearchFile should report the size recorded in the image");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, kArkLsn);
+            setRegU32(test.ctx, 5, 1u);
+            setRegU32(test.ctx, 6, bufAddr);
+            ps2_stubs::sceCdRead(test.rdram.data(), &test.ctx, nullptr);
+
+            t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdRead should read the unextracted file from the image");
+            t.Equals(std::memcmp(test.rdram.data() + bufAddr, payload.data(), payload.size()), 0,
+                     "sceCdRead should return the file's bytes at its real LSN");
+        });
     });
 }

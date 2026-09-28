@@ -1,5 +1,6 @@
 #include "MiniTest.h"
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2_ipu.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "ps2_runtime.h"
@@ -286,6 +287,134 @@ void register_ps2_memory_tests()
 
             mem.writeIORegister(kTimer2Mode, mem.readIORegister(kTimer2Mode) | kOvff);
             t.IsTrue((mem.readIORegister(kTimer2Mode) & kOvff) == 0u, "writing one should clear OVFF");
+        });
+
+        tc.Run("lazy EE timers: checkpoint-sized steps match one step, interrupt on the exact step", [](TestCase &t)
+        {
+            // Session 17 (AMPLITUDE_RECOMP.md 4 #158): cycles pile up until an interrupt is possible or
+            // a register is touched. Stepping 32 cycles at a time - what the checkpoint does - must
+            // raise the compare interrupt on the step that reaches it, report the right distance to it
+            // while cycles are pending, and show the same COUNT as a single large step.
+            constexpr uint32_t kTimer2Count = 0x10001000u;
+            constexpr uint32_t kTimer2Mode = 0x10001010u;
+            constexpr uint32_t kTimer2Compare = 0x10001020u;
+            constexpr uint32_t kCue = 1u << 7u;
+            constexpr uint32_t kCmpe = 1u << 8u;
+            constexpr uint32_t kBusClockDiv256 = 2u; // one tick per 512 EE cycles
+
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            mem.writeIORegister(kTimer2Count, 0u);
+            mem.writeIORegister(kTimer2Compare, 100u);
+            mem.writeIORegister(kTimer2Mode, kBusClockDiv256 | kCue | kCmpe);
+
+            uint32_t firedAt = 0u;
+            for (uint32_t step = 1u; step <= 2000u && firedAt == 0u; ++step)
+            {
+                if (mem.advanceEeTimers(32u) != 0u)
+                    firedAt = step;
+                if (step == 800u)
+                    t.Equals(mem.cyclesUntilNextEeTimerInterrupt(), static_cast<uint64_t>(100u * 512u - 800u * 32u),
+                             "the distance to the interrupt should count the pending cycles");
+                if (step == 1000u)
+                    t.Equals(mem.readIORegister(kTimer2Count), 62u, "a COUNT read mid-way should see every cycle so far");
+            }
+            t.Equals(firedAt, 1600u, "compare should fire on the step that reaches 100 ticks (51200 cycles)");
+
+            PS2Memory once;
+            t.IsTrue(once.initialize(), "PS2Memory initialize should succeed");
+            once.writeIORegister(kTimer2Count, 0u);
+            once.writeIORegister(kTimer2Compare, 0xFFFFu);
+            once.writeIORegister(kTimer2Mode, kBusClockDiv256 | kCue);
+            PS2Memory steps;
+            t.IsTrue(steps.initialize(), "PS2Memory initialize should succeed");
+            steps.writeIORegister(kTimer2Count, 0u);
+            steps.writeIORegister(kTimer2Compare, 0xFFFFu);
+            steps.writeIORegister(kTimer2Mode, kBusClockDiv256 | kCue);
+            once.advanceEeTimers(3u * 12345u);
+            for (uint32_t i = 0; i < 12345u; ++i)
+                steps.advanceEeTimers(3u);
+            t.Equals(steps.readIORegister(kTimer2Count), once.readIORegister(kTimer2Count),
+                     "many small steps should land on the same COUNT as one large step");
+        });
+
+        tc.Run("GIF arbiter on its own thread keeps batch order and drains its pending count", [](TestCase &t)
+        {
+            // Session 17 (4 #159): drain() hands its sorted batch to the GIF thread; each batch counts in
+            // the pending counter until processed, which is what PS2Memory::vif1Sync waits on.
+            std::vector<uint8_t> seen;
+            GifArbiter arbiter([&](const uint8_t *data, uint32_t sizeBytes)
+                               {
+                                   if (sizeBytes >= 16u)
+                                       seen.push_back(data[8]); });
+            std::atomic<uint32_t> pending{0u};
+            arbiter.enableAsync(&pending);
+            auto packet = [](uint8_t mark)
+            {
+                std::array<uint8_t, 16> p{};
+                p[8] = mark;
+                return p;
+            };
+            const auto a = packet(1), b = packet(2), c = packet(3), d = packet(4);
+            arbiter.submit(GifPathId::Path2, a.data(), 16u);
+            arbiter.submit(GifPathId::Path1, b.data(), 16u); // PATH1 goes first within a batch
+            arbiter.drain();
+            arbiter.submit(GifPathId::Path3, c.data(), 16u);
+            arbiter.drain();
+            arbiter.submit(GifPathId::Path1, d.data(), 16u);
+            arbiter.drain();
+            arbiter.waitIdle();
+            t.Equals(pending.load(), 0u, "every batch should be counted out once processed");
+            t.IsTrue(seen == std::vector<uint8_t>({2u, 1u, 3u, 4u}), "batches in drain order, paths sorted within one");
+            arbiter.stopAsync();
+            arbiter.submit(GifPathId::Path1, a.data(), 16u);
+            arbiter.drain();
+            t.IsTrue(seen.size() == 5u && seen.back() == 1u, "after stopAsync, drain processes inline");
+        });
+
+        tc.Run("GIF arbiter batching thread accumulates drains until flush, in drain order", [](TestCase &t)
+        {
+            // Session 18: the VIF1 worker's drains build one batch (one handoff, one pending count)
+            // that the GIF thread processes group by group - the sequence per-drain handoffs gave.
+            std::vector<uint8_t> seen;
+            GifArbiter arbiter([&](const uint8_t *data, uint32_t sizeBytes)
+                               {
+                                   if (sizeBytes >= 16u)
+                                       seen.push_back(data[8]); });
+            std::atomic<uint32_t> pending{0u};
+            arbiter.enableAsync(&pending);
+            arbiter.setBatchingThread(std::this_thread::get_id());
+            auto packet = [](uint8_t mark)
+            {
+                std::array<uint8_t, 16> p{};
+                p[8] = mark;
+                return p;
+            };
+            const auto a = packet(1), b = packet(2), c = packet(3), d = packet(4);
+            arbiter.submit(GifPathId::Path2, a.data(), 16u);
+            arbiter.submit(GifPathId::Path1, b.data(), 16u);
+            arbiter.drain();
+            t.IsTrue(arbiter.empty(), "a drained group counts as handed on");
+            arbiter.submit(GifPathId::Path3, c.data(), 16u);
+            arbiter.drain();
+            arbiter.submit(GifPathId::Path1, d.data(), 16u);
+            arbiter.drain();
+            t.Equals(pending.load(), 0u, "nothing handed on before the flush");
+            arbiter.waitIdle();
+            t.IsTrue(seen.empty(), "and nothing processed");
+            arbiter.flush();
+            arbiter.waitIdle();
+            t.Equals(pending.load(), 0u, "one batch, counted out once processed");
+            t.IsTrue(seen == std::vector<uint8_t>({2u, 1u, 3u, 4u}), "groups in drain order, paths sorted within one");
+
+            // Past the size cap (64 KB by default) a drain hands the batch on by itself.
+            std::vector<uint8_t> large(80u * 1024u, 0u);
+            large[8] = 5u;
+            arbiter.submit(GifPathId::Path1, large.data(), static_cast<uint32_t>(large.size()));
+            arbiter.drain();
+            arbiter.waitIdle();
+            t.IsTrue(seen.size() == 5u && seen.back() == 5u, "a batch over the cap goes without a flush");
+            arbiter.stopAsync();
         });
 
         tc.Run("EE timer zero-return clears COUNT on compare", [](TestCase &t)
@@ -1396,7 +1525,7 @@ void register_ps2_memory_tests()
             });
 
             t.IsTrue(mem.writeIORegister(kVif1Ch + 0x30u, kTag), "write VIF1 TADR should succeed");
-            t.IsTrue(mem.writeIORegister(kVif1Ch + 0x00u, 0x104u), "write VIF1 CHCR STR|CHAIN should succeed");
+            t.IsTrue(mem.writeIORegister(kVif1Ch + 0x00u, 0x144u), "write VIF1 CHCR STR|CHAIN|TTE should succeed");
 
             mem.processPendingTransfers();
 
@@ -1435,7 +1564,7 @@ void register_ps2_memory_tests()
             std::memcpy(rdram + kTag + 12u, &itopCmd, sizeof(itopCmd));
 
             t.IsTrue(mem.writeIORegister(kVif1Ch + 0x30u, kTag), "write VIF1 TADR should succeed");
-            t.IsTrue(mem.writeIORegister(kVif1Ch + 0x00u, 0x104u), "write VIF1 CHCR STR|CHAIN should succeed");
+            t.IsTrue(mem.writeIORegister(kVif1Ch + 0x00u, 0x144u), "write VIF1 CHCR STR|CHAIN|TTE should succeed");
 
             mem.processPendingTransfers();
 
@@ -1497,7 +1626,7 @@ void register_ps2_memory_tests()
             });
 
             t.IsTrue(mem.writeIORegister(kVif1Ch + 0x30u, kBaseAddr), "write VIF1 TADR should succeed");
-            t.IsTrue(mem.writeIORegister(kVif1Ch + 0x00u, 0x104u), "write VIF1 CHCR STR|CHAIN should succeed");
+            t.IsTrue(mem.writeIORegister(kVif1Ch + 0x00u, 0x144u), "write VIF1 CHCR STR|CHAIN|TTE should succeed");
 
             mem.processPendingTransfers();
 
@@ -1539,6 +1668,147 @@ void register_ps2_memory_tests()
             t.Equals(chcr & 0x100u, 0u, "VIF1 STR should clear after DMA chain drain");
             t.Equals(chcr & 0x70000000u, 0x70000000u, "VIF1 CHCR should expose the terminal END tag id");
             t.IsTrue((mem.readIORegister(0x1000E010u) & 0x2u) != 0u, "VIF1 DMA completion should raise D_STAT channel bit");
+        });
+
+        tc.Run("VIF1 DMA chain sends tag-embedded VIF codes only when CHCR.TTE is set", [](TestCase &t)
+        {
+            // The upper 64 bits of a DMAtag hold two VIF codes, but the channel transfers them only
+            // with CHCR.TTE set. With TTE clear they are tag fields, not commands.
+            constexpr uint32_t kVif1Ch = 0x10009000u;
+            constexpr uint32_t kTag = 0x00025400u;
+
+            auto runChain = [&](uint32_t chcr, std::vector<std::vector<uint8_t>> &captured)
+            {
+                PS2Memory mem;
+                t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+                uint8_t *rdram = mem.getRDRAM();
+                std::memset(rdram + kTag, 0, 48u);
+
+                const uint64_t endTag = makeDmaTag(1u, 7u, 0u, false); // END, one QW of payload
+                std::memcpy(rdram + kTag, &endTag, sizeof(endTag));
+                const uint32_t directCmd = makeVifCmd(0x50u, 0u, 1u); // DIRECT, one QW
+                std::memcpy(rdram + kTag + 12u, &directCmd, sizeof(directCmd));
+                for (uint32_t i = 0; i < 16u; ++i)
+                    rdram[kTag + 16u + i] = static_cast<uint8_t>(0x70u + i);
+
+                mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+                {
+                    captured.emplace_back(data, data + sizeBytes);
+                });
+                t.IsTrue(mem.writeIORegister(kVif1Ch + 0x30u, kTag), "write VIF1 TADR should succeed");
+                t.IsTrue(mem.writeIORegister(kVif1Ch + 0x00u, chcr), "write VIF1 CHCR should succeed");
+                mem.processPendingTransfers();
+            };
+
+            std::vector<std::vector<uint8_t>> withTte;
+            runChain(0x144u, withTte);
+            t.Equals(withTte.size(), static_cast<size_t>(1u),
+                     "with TTE set the tag's DIRECT command should send its payload to the GIF");
+
+            std::vector<std::vector<uint8_t>> withoutTte;
+            runChain(0x104u, withoutTte);
+            t.Equals(withoutTte.size(), static_cast<size_t>(0u),
+                     "with TTE clear the tag's upper half is not a VIF command and sends nothing");
+        });
+
+        tc.Run("DMAC SPR1 copies main memory into the scratchpad and wraps SADR", [](TestCase &t)
+        {
+            // Amplitude pulls prebuilt display-list blocks into the scratchpad with SPR1 and then
+            // advances its write pointer past them, so the data has to actually land there.
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            constexpr uint32_t kSpr1Ch = 0x1000D400u;
+            constexpr uint32_t kSrc = 0x00029000u;
+            constexpr uint32_t kSadr = 0x00000100u;
+            constexpr uint32_t kQwc = 3u;
+
+            uint8_t *rdram = mem.getRDRAM();
+            uint8_t *scratch = mem.getScratchpad();
+            for (uint32_t i = 0; i < kQwc * 16u; ++i)
+                rdram[kSrc + i] = static_cast<uint8_t>(0x10u + i);
+            std::memset(scratch + kSadr, 0, kQwc * 16u);
+            (void)mem.consumeCompletedDmacCauses();
+
+            t.IsTrue(mem.writeIORegister(kSpr1Ch + 0x10u, kSrc), "write SPR1 MADR should succeed");
+            t.IsTrue(mem.writeIORegister(kSpr1Ch + 0x80u, 0x80000000u | kSadr), "write SPR1 SADR should succeed");
+            t.IsTrue(mem.writeIORegister(kSpr1Ch + 0x20u, kQwc), "write SPR1 QWC should succeed");
+            t.IsTrue(mem.writeIORegister(kSpr1Ch + 0x00u, 0x101u), "start SPR1 transfer should succeed");
+
+            t.IsTrue(std::memcmp(scratch + kSadr, rdram + kSrc, kQwc * 16u) == 0,
+                     "SPR1 should copy main memory into the scratchpad");
+            t.Equals(mem.readIORegister(kSpr1Ch + 0x10u), kSrc + kQwc * 16u, "SPR1 MADR should advance past the source");
+            t.Equals(mem.readIORegister(kSpr1Ch + 0x80u), kSadr + kQwc * 16u, "SPR1 SADR should advance past the destination");
+            t.Equals(mem.readIORegister(kSpr1Ch + 0x20u), 0u, "SPR1 QWC should reach zero");
+            t.Equals(mem.readIORegister(kSpr1Ch + 0x00u) & 0x100u, 0u, "SPR1 STR should clear");
+            t.IsTrue((mem.readIORegister(0x1000E010u) & (1u << 9)) != 0u, "D_STAT channel 9 status should be set");
+            const std::vector<uint32_t> causes = mem.consumeCompletedDmacCauses();
+            t.IsTrue(causes.size() == 1u && causes[0] == 9u, "SPR1 completion should queue DMAC cause 9");
+
+            // SADR wraps inside the 16 KB scratchpad.
+            const uint32_t nearEnd = PS2_SCRATCHPAD_SIZE - 16u;
+            for (uint32_t i = 0; i < 32u; ++i)
+                rdram[kSrc + i] = static_cast<uint8_t>(0xC0u + i);
+            t.IsTrue(mem.writeIORegister(kSpr1Ch + 0x10u, kSrc), "write SPR1 MADR should succeed");
+            t.IsTrue(mem.writeIORegister(kSpr1Ch + 0x80u, 0x80000000u | nearEnd), "point SADR at the last scratchpad slot");
+            t.IsTrue(mem.writeIORegister(kSpr1Ch + 0x20u, 2u), "write SPR1 QWC should succeed");
+            t.IsTrue(mem.writeIORegister(kSpr1Ch + 0x00u, 0x101u), "start wrapping SPR1 transfer should succeed");
+            t.Equals(static_cast<uint32_t>(scratch[nearEnd]), 0xC0u, "first QW should land in the last scratchpad slot");
+            t.Equals(static_cast<uint32_t>(scratch[0]), 0xD0u, "second QW should wrap to the scratchpad start");
+            t.Equals(mem.readIORegister(kSpr1Ch + 0x80u), 16u, "SADR should wrap within the scratchpad");
+        });
+
+        tc.Run("DMAC memory FIFO feeds VIF1 from SPR0 and waits at the write pointer", [](TestCase &t)
+        {
+            // Amplitude (Harmonix) builds display lists in the scratchpad, copies them into a ring with SPR0
+            // and lets VIF1 drain the ring (D_CTRL.MFD = VIF1).
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            constexpr uint32_t kVif1Ch = 0x10009000u;
+            constexpr uint32_t kSpr0Ch = 0x1000D000u;
+            constexpr uint32_t kRingBase = 0x00680000u;
+            constexpr uint32_t kRingMask = 0x0007FFF0u;
+            constexpr uint32_t kSprBlock = 0x20u;
+
+            uint8_t *rdram = mem.getRDRAM();
+            uint8_t *scratch = mem.getScratchpad();
+            t.IsTrue(mem.writeIORegister(0x1000E050u, kRingBase), "write D_RBOR should succeed");
+            t.IsTrue(mem.writeIORegister(0x1000E040u, kRingMask), "write D_RBSR should succeed");
+            t.IsTrue(mem.writeIORegister(0x1000E000u, 0x9u), "write D_CTRL (DMAE, MFD=VIF1) should succeed");
+            t.IsTrue(mem.writeIORegister(kSpr0Ch + 0x10u, kRingBase), "write SPR0 MADR should succeed");
+
+            t.IsTrue(mem.writeIORegister(kVif1Ch + 0x30u, kRingBase), "write VIF1 TADR should succeed");
+            t.IsTrue(mem.writeIORegister(kVif1Ch + 0x00u, 0x105u), "start VIF1 chain on the empty ring should succeed");
+            t.Equals(mem.readIORegister(kVif1Ch + 0x30u), kRingBase,
+                     "VIF1 should wait at the write pointer instead of walking an empty ring");
+
+            writeDmaTag(scratch, kSprBlock, makeDmaTag(1u, 1u, 0u, false)); // CNT, one QW of payload
+            std::memset(scratch + kSprBlock + 0x10u, 0, 0x10u);
+            writeDmaTag(scratch, kSprBlock + 0x20u, makeDmaTag(0u, 7u, 0u, false)); // END
+
+            t.IsTrue(mem.writeIORegister(kSpr0Ch + 0x80u, 0x80000000u | kSprBlock), "write SPR0 SADR should succeed");
+            t.IsTrue(mem.writeIORegister(kSpr0Ch + 0x20u, 3u), "write SPR0 QWC should succeed");
+            t.IsTrue(mem.writeIORegister(kSpr0Ch + 0x00u, 0x101u), "start SPR0 transfer should succeed");
+
+            t.IsTrue(std::memcmp(rdram + kRingBase, scratch + kSprBlock, 0x30u) == 0,
+                     "SPR0 should copy the scratchpad block into the ring");
+            t.Equals(mem.readIORegister(kSpr0Ch + 0x10u), kRingBase + 0x30u, "SPR0 MADR should advance past the copied data");
+            t.Equals(mem.readIORegister(kSpr0Ch + 0x20u), 0u, "SPR0 QWC should reach zero");
+            t.Equals(mem.readIORegister(kSpr0Ch + 0x00u) & 0x100u, 0u, "SPR0 STR should clear");
+            t.Equals(mem.readIORegister(kVif1Ch + 0x30u), kRingBase + 0x30u,
+                     "the waiting VIF1 drain should consume the new data through the END tag");
+            t.IsTrue((mem.readIORegister(0x1000E010u) & 0x2u) != 0u, "VIF1 should report completion at the END tag");
+
+            // Writes wrap at the end of the ring.
+            t.IsTrue(mem.writeIORegister(kSpr0Ch + 0x10u, kRingBase + kRingMask), "move SPR0 MADR to the last ring slot");
+            std::memset(scratch + kSprBlock, 0xA5, 0x20u);
+            t.IsTrue(mem.writeIORegister(kSpr0Ch + 0x80u, 0x80000000u | kSprBlock), "write SPR0 SADR should succeed");
+            t.IsTrue(mem.writeIORegister(kSpr0Ch + 0x20u, 2u), "write SPR0 QWC should succeed");
+            t.IsTrue(mem.writeIORegister(kSpr0Ch + 0x00u, 0x101u), "start wrapping SPR0 transfer should succeed");
+            t.Equals(mem.readIORegister(kSpr0Ch + 0x10u), kRingBase + 0x10u, "SPR0 MADR should wrap to the ring start");
+            t.Equals(rdram[kRingBase + kRingMask], static_cast<uint8_t>(0xA5u), "first QW should land in the last ring slot");
+            t.Equals(rdram[kRingBase], static_cast<uint8_t>(0xA5u), "second QW should wrap to the ring start");
         });
 
         tc.Run("GIF DMA chain CALL sources payload from TADR+16", [](TestCase &t)
@@ -1737,6 +2007,59 @@ void register_ps2_memory_tests()
             const uint32_t dstatCleared = mem.readIORegister(kDStat);
             t.IsTrue((dstatCleared & kGifStatusBit) == 0u, "write-one should clear GIF channel status bit");
             t.IsTrue((dstatCleared & kSummaryBit) == 0u, "summary bit should clear after status clear");
+        });
+
+        tc.Run("IPU IDEC decodes a macroblock into IPU_FROM and completes the channel", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            constexpr uint32_t kDStat = 0x1000E010u;
+            constexpr uint32_t kIpuCmd = 0x10002000u;
+            constexpr uint32_t kIpuCtrl = 0x10002010u;
+            constexpr uint32_t kIpuInFifo = 0x10007010u;
+            constexpr uint32_t kIpuFromCh = 0x1000B000u;
+            constexpr uint32_t kDst = 0x00028000u;
+            constexpr uint32_t kQwc = 32u; // one 16x16 RGB16 macroblock
+
+            uint8_t *rdram = mem.getRDRAM();
+            std::memset(rdram + kDst, 0xAB, kQwc * 16u + 8u);
+            (void)mem.consumeCompletedDmacCauses();
+
+            // One intra macroblock with every DC difference and AC coefficient zero, then a start
+            // code: macroblock_type '1', four luma blocks (dc size '100', EOB '10'), two chroma blocks
+            // (dc size '00', EOB '10'), three zero bits to the byte boundary, 00 00 01 B0.
+            alignas(16) const uint8_t stream[16] = {0xCA, 0x52, 0x91, 0x10, 0x00, 0x00, 0x01, 0xB0,
+                                                    0, 0, 0, 0, 0, 0, 0, 0};
+            t.IsTrue(mem.writeIORegister(kIpuCtrl, 0x40000000u), "IPU reset should succeed");
+            mem.write128(kIpuInFifo, _mm_load_si128(reinterpret_cast<const __m128i *>(stream)));
+
+            t.IsTrue(mem.writeIORegister(kIpuFromCh + 0x10u, kDst), "write MADR should succeed");
+            t.IsTrue(mem.writeIORegister(kIpuFromCh + 0x20u, kQwc), "write QWC should succeed");
+            t.IsTrue(mem.writeIORegister(kIpuFromCh + 0x00u, 0x100u), "write CHCR STR should succeed");
+            t.Equals(mem.readIORegister(kIpuFromCh + 0x20u), kQwc, "IPU_FROM should wait for decoded output");
+            t.IsTrue(mem.consumeCompletedDmacCauses().empty(), "nothing should complete before the IDEC");
+
+            // IDEC, RGB16 output, quantiser scale code 1
+            t.IsTrue(mem.writeIORegister(kIpuCmd, 0x18010000u), "IDEC should be accepted");
+
+            t.Equals(mem.readIORegister(kIpuFromCh + 0x20u), 0u, "IPU_FROM QWC should reach zero");
+            t.Equals(mem.readIORegister(kIpuFromCh + 0x10u), kDst + kQwc * 16u, "IPU_FROM MADR should advance past the output");
+            t.IsTrue((mem.readIORegister(kDStat) & (1u << 3)) != 0u, "D_STAT channel 3 status should be set");
+            const std::vector<uint32_t> causes = mem.consumeCompletedDmacCauses();
+            t.IsTrue(causes.size() == 1u && causes[0] == 3u, "the IPU_FROM completion should queue DMAC cause 3");
+            t.IsTrue((mem.readIORegister(kIpuCtrl) & 0x8000u) != 0u, "IDEC should stop on the start code (SCD)");
+
+            // DC 128 in Y, Cb and Cr: studio-range grey 130 in all three channels, 130 >> 3 = 16 each.
+            bool grey = true;
+            for (uint32_t i = 0; i < 256u; ++i)
+            {
+                uint16_t pixel = 0;
+                std::memcpy(&pixel, rdram + kDst + i * 2u, sizeof(pixel));
+                grey = grey && pixel == 0x4210u;
+            }
+            t.IsTrue(grey, "every pixel should be RGB16 0x4210");
+            t.Equals(static_cast<uint32_t>(rdram[kDst + kQwc * 16u]), 0xABu, "bytes past the output should be untouched");
         });
 
         tc.Run("DMAC D_CTRL DMAE gates GIF DMA start", [](TestCase &t)
@@ -1960,6 +2283,54 @@ void register_ps2_memory_tests()
 
             t.IsTrue(threwRead32, "unaligned read32 should throw");
             t.IsTrue(threwWrite64, "unaligned write64 should throw");
+        });
+
+        tc.Run("IPU colour conversion: SSE2 matches the scalar reference bit for bit", [](TestCase &t)
+        {
+            uint32_t seed = 0x2545F491u;
+            auto next = [&seed]()
+            {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                return seed;
+            };
+            const uint32_t thresholds[] = {0u, 1u, 2u, 17u, 128u, 254u, 255u, 256u, 257u, 511u};
+            uint8_t y[256];
+            uint8_t cb[64];
+            uint8_t cr[64];
+            uint8_t fast[1024];
+            uint8_t slow[1024];
+            int mismatches = 0;
+            for (int round = 0; round < 64; ++round)
+            {
+                // Rounds 0-3 pin the extremes (saturation on both sides), the rest are random;
+                // round 4+ with a narrow range keeps many pixels near the thresholds.
+                for (int i = 0; i < 256; ++i)
+                    y[i] = round < 4 ? static_cast<uint8_t>((round & 1) ? 255 : 0)
+                                     : static_cast<uint8_t>(round & 8 ? next() & 0x3F : next());
+                for (int i = 0; i < 64; ++i)
+                {
+                    cb[i] = round < 4 ? static_cast<uint8_t>((round & 2) ? 255 : 0) : static_cast<uint8_t>(next());
+                    cr[i] = round < 4 ? static_cast<uint8_t>((round & 2) ? 0 : 255) : static_cast<uint8_t>(next());
+                }
+                for (uint32_t th0 : thresholds)
+                {
+                    for (uint32_t th1 : thresholds)
+                    {
+                        for (int rgb16 = 0; rgb16 < 2; ++rgb16)
+                        {
+                            std::memset(fast, 0xCD, sizeof(fast));
+                            std::memset(slow, 0xCD, sizeof(slow));
+                            Ps2Ipu::convertMacroblock(y, cb, cr, th0, th1, rgb16 != 0, fast);
+                            Ps2Ipu::convertMacroblockScalar(y, cb, cr, th0, th1, rgb16 != 0, slow);
+                            if (std::memcmp(fast, slow, sizeof(fast)) != 0)
+                                ++mismatches;
+                        }
+                    }
+                }
+            }
+            t.Equals(mismatches, 0, "every macroblock, threshold pair and output format should match");
         });
     });
 }

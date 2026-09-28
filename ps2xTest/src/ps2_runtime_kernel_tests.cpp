@@ -899,6 +899,47 @@ void register_ps2_runtime_kernel_tests()
             t.Equals(reused, heapBase, "guestFree should make the head block reusable");
         });
 
+        tc.Run("COP0 Count follows the EE clock and honors writes", [](TestCase &t)
+        {
+            TestEnv env;
+            const uint32_t start = env.runtime.readCop0Count(&env.ctx);
+            env.runtime.eeScheduler().accountCycles(5000u);
+            const uint32_t later = env.runtime.readCop0Count(&env.ctx);
+            t.Equals(later - start, 5000u, "Count should advance with accounted EE cycles");
+            t.Equals(env.ctx.cop0_count, later, "reading Count should mirror it into the context");
+
+            env.runtime.writeCop0Count(&env.ctx, 0x100u);
+            t.Equals(env.runtime.readCop0Count(&env.ctx), 0x100u, "a write should set the current Count");
+            env.runtime.eeScheduler().accountCycles(16u);
+            t.Equals(env.runtime.readCop0Count(&env.ctx), 0x110u, "Count should keep advancing from the written value");
+        });
+
+        tc.Run("runtime guest allocations stay out of a game-owned heap", [](TestCase &t)
+        {
+            TestEnv env;
+            // Amplitude runs its own allocator over the whole SetupHeap range; a GS packet placed there
+            // overwrote its pool table and hung boot.
+            constexpr uint32_t kHeapBase = 0x005498A0u;
+            env.runtime.configureGuestHeap(kHeapBase, 0x01F80000u);
+
+            const uint32_t packet = env.runtime.runtimeGuestMalloc(128u, 16u);
+            t.Equals(packet, PS2_RUNTIME_ARENA_BASE, "runtime allocations should come from the kernel-RAM arena");
+            t.IsTrue(packet + 128u <= PS2_RUNTIME_ARENA_LIMIT, "runtime allocations should end below the ELF load address");
+            t.Equals(env.runtime.guestMalloc(16u, 16u), kHeapBase,
+                     "a runtime allocation should not consume the guest heap");
+            env.runtime.guestFree(kHeapBase);
+
+            env.runtime.guestFree(packet);
+            t.Equals(env.runtime.runtimeGuestMalloc(64u, 16u), PS2_RUNTIME_ARENA_BASE,
+                     "guestFree should release runtime arena blocks");
+            env.runtime.guestFree(PS2_RUNTIME_ARENA_BASE);
+
+            const uint32_t oversized = env.runtime.runtimeGuestMalloc(PS2_RUNTIME_ARENA_LIMIT - PS2_RUNTIME_ARENA_BASE + 0x1000u, 16u);
+            t.Equals(oversized, kHeapBase, "an allocation larger than the arena should fall back to the guest heap");
+            env.runtime.guestFree(oversized);
+            t.Equals(env.runtime.guestMalloc(16u, 16u), kHeapBase, "guestFree should release the fallback block");
+        });
+
         tc.Run("memalign stubs allocate aligned guest memory", [](TestCase &t)
         {
             TestEnv env;
@@ -1055,6 +1096,7 @@ void register_ps2_runtime_kernel_tests()
             constexpr uint32_t kInitialLoaderSp = PS2_RAM_SIZE - 0x10u;
             constexpr uint32_t kMainStackSize = 0x00020000u;
             constexpr uint32_t kExpectedStack = PS2_RAM_SIZE - kMainStackSize;
+            constexpr uint32_t kExpectedSp = PS2_RAM_SIZE;
             constexpr uint32_t kMainGp = 0x0036A7F0u;
 
             env.ctx.pc = 0x00100000u;
@@ -1064,12 +1106,12 @@ void register_ps2_runtime_kernel_tests()
             setRegU32(env.ctx, 6, kMainStackSize);
             t.IsTrue(callSyscall(0x3Cu, env.rdram.data(), &env.ctx, &env.runtime),
                      "SetupThread syscall should dispatch");
-            t.Equals(::getRegU32(&env.ctx, 2), kExpectedStack,
-                     "automatic main stack should start below the reserved top-of-RDRAM area");
+            t.Equals(::getRegU32(&env.ctx, 2), kExpectedSp,
+                     "automatic main stack should occupy the end of RDRAM with $sp at its top");
 
             // ReferThreadStatus can be called after many nested frames have moved $sp.
             // It must report the initial stack recorded by SetupThread, not this live snapshot.
-            constexpr uint32_t kTransientSp = kExpectedStack - 0x80u;
+            constexpr uint32_t kTransientSp = kExpectedSp - 0x80u;
             setRegU32(env.ctx, 29, kTransientSp);
             setRegU32(env.ctx, 4, 0u);
             setRegU32(env.ctx, 5, K_STATUS_ADDR);
@@ -1087,6 +1129,52 @@ void register_ps2_runtime_kernel_tests()
                      "main thread status must preserve SetupThread's global pointer");
             t.IsTrue(status.stack != kInitialLoaderSp && status.stack != kTransientSp,
                      "main thread status must never expose a live stack-pointer snapshot");
+        });
+
+        tc.Run("SetupHeap with size -1 ends at the automatic main stack base", [](TestCase &t)
+        {
+            TestEnv env;
+            constexpr uint32_t kMainStackSize = 0x00080000u;
+            constexpr uint32_t kHeapStart = 0x00549898u;
+
+            env.ctx.pc = 0x00100000u;
+            setRegU32(env.ctx, 29, PS2_RAM_SIZE - 0x10u);
+            setRegU32(env.ctx, 4, 0x0036A7F0u);
+            setRegU32(env.ctx, 5, 0xFFFFFFFFu);
+            setRegU32(env.ctx, 6, kMainStackSize);
+            t.IsTrue(callSyscall(0x3Cu, env.rdram.data(), &env.ctx, &env.runtime),
+                     "SetupThread syscall should dispatch");
+
+            setRegU32(env.ctx, 4, kHeapStart);
+            setRegU32(env.ctx, 5, 0xFFFFFFFFu);
+            t.IsTrue(callSyscall(0x3Du, env.rdram.data(), &env.ctx, &env.runtime),
+                     "SetupHeap syscall should dispatch");
+
+            t.IsTrue(callSyscall(0x3Eu, env.rdram.data(), &env.ctx, &env.runtime),
+                     "EndOfHeap syscall should dispatch");
+            // Amplitude mallocs everything up to 0x01F70000, relying on the retail kernel's layout.
+            t.Equals(::getRegU32(&env.ctx, 2), PS2_RAM_SIZE - kMainStackSize,
+                     "EndOfHeap should report the main stack base for a rest-of-RAM heap");
+        });
+
+        tc.Run("GetRomName fills only the 14-byte ROMVER record and ignores $a1", [](TestCase &t)
+        {
+            TestEnv env;
+            constexpr uint32_t kRomNameAddr = 0x00006000u;
+            std::memset(env.rdram.data() + kRomNameAddr, 0xAA, 32);
+
+            setRegU32(env.ctx, 4, kRomNameAddr);
+            // Amplitude leaves an unrelated value in $a1; it must not be treated as a length.
+            setRegU32(env.ctx, 5, 0x005A52A8u);
+            GetRomName(env.rdram.data(), &env.ctx, &env.runtime);
+
+            t.Equals(::getRegU32(&env.ctx, 2), kRomNameAddr, "GetRomName should return the buffer it filled");
+            const std::string romVer(reinterpret_cast<const char *>(env.rdram.data() + kRomNameAddr), 14);
+            t.Equals(romVer.size(), size_t{14}, "ROMVER record should be 14 bytes");
+            t.IsTrue(std::isdigit(static_cast<unsigned char>(romVer[0])) != 0,
+                     "ROMVER should start with the BIOS version digits");
+            t.Equals(env.rdram[kRomNameAddr + 14], uint8_t{0xAA},
+                     "GetRomName must not write past the 14-byte record");
         });
 
         tc.Run("OSD config2 syscalls round-trip extended config", [](TestCase &t)

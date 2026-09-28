@@ -62,6 +62,10 @@ namespace
     constexpr uint32_t kTimer2WaitPc = 0x00160500u;
     constexpr uint32_t kTimer2ResumePc = 0x00160510u;
     constexpr uint32_t kTimer2HandlerPc = 0x00160520u;
+    constexpr uint32_t kMaskedDmacWaitPc = 0x00160600u;
+    constexpr uint32_t kMaskedDmacResumePc = 0x00160610u;
+    constexpr uint32_t kMaskedDmacHandlerPc = 0x00160620u;
+    constexpr uint32_t kMaskedDmacThreadSp = 0x01F00000u;
 
     constexpr uint32_t kTimer2Count = 0x10001000u;
     constexpr uint32_t kTimer2Mode = 0x10001010u;
@@ -79,6 +83,7 @@ namespace
     int g_testSemaphoreId = 0;
     int g_testEventFlagId = 0;
     int32_t g_resumedResult = 0;
+    uint32_t g_handlerSp = 0u;
     uint32_t g_vsyncFlag = 0;
     uint64_t g_vsyncTick = 0;
     uint64_t g_vsyncCsr = 0;
@@ -180,6 +185,38 @@ namespace
     void schedulerIrqResume(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
     {
         g_dispatchTrace.push_back(3);
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    void schedulerMaskedDmacHandler(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        g_dispatchTrace.push_back(3);
+        g_lastIntcArg.store(getRegU32(ctx, 4), std::memory_order_relaxed);
+        g_handlerSp = getRegU32(ctx, 29);
+        ctx->pc = 0u;
+    }
+
+    void schedulerMaskedDmacWait(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        setRegU32(*ctx, 4, 3u);
+        setRegU32(*ctx, 5, kMaskedDmacHandlerPc);
+        setRegU32(*ctx, 6, 0u);
+        setRegU32(*ctx, 7, 0u);
+        setRegU32(*ctx, 29, kMaskedDmacThreadSp);
+        AddDmacHandler(rdram, ctx, runtime);
+        scheduler.setIrqCauseEnabled(true, 3u, false);
+        scheduler.dispatchIrq(true, 3u);
+        g_dispatchTrace.push_back(1);
+        scheduler.setIrqCauseEnabled(true, 3u, true);
+        g_dispatchTrace.push_back(2);
+        ctx->pc = kMaskedDmacResumePc;
+    }
+
+    void schedulerMaskedDmacResume(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_dispatchTrace.push_back(4);
         ctx->pc = 0u;
         runtime->requestStop();
     }
@@ -465,6 +502,30 @@ void register_ps2_runtime_interrupt_tests()
                      "the dispatcher should run wait, IRQ frame, then the resumed base context in exact order");
             t.Equals(g_lastIntcArg.load(std::memory_order_relaxed), 0xCAFEu,
                      "the IRQ frame should receive its registered argument");
+        });
+
+        tc.Run("DMAC completion raised while its cause is disabled is delivered on EnableDmac", [](TestCase &t)
+        {
+            TestEnv env;
+            env.runtime.registerFunction(kMaskedDmacWaitPc, schedulerMaskedDmacWait);
+            env.runtime.registerFunction(kMaskedDmacResumePc, schedulerMaskedDmacResume);
+            env.runtime.registerFunction(kMaskedDmacHandlerPc, schedulerMaskedDmacHandler);
+
+            g_dispatchTrace.clear();
+            g_lastIntcArg.store(0u, std::memory_order_relaxed);
+            g_handlerSp = 0u;
+            R5900Context mainContext{};
+            mainContext.pc = kMaskedDmacWaitPc;
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+            env.runtime.eeScheduler().run();
+
+            const std::vector<int> expected{1, 2, 3, 4};
+            t.IsTrue(g_dispatchTrace == expected,
+                     "a masked DMAC completion should wait for EnableDmac and then run its handler once");
+            t.Equals(g_lastIntcArg.load(std::memory_order_relaxed), 3u,
+                     "the deferred DMAC handler should receive its channel as the cause");
+            t.IsTrue(g_handlerSp != 0u && (g_handlerSp > kMaskedDmacThreadSp || g_handlerSp < kMaskedDmacThreadSp - 0x10000u),
+                     "a handler added by AddDmacHandler must not run on the registering thread's live stack");
         });
 
         tc.Run("iSignalSema defers selection until IRQ return", [](TestCase &t)

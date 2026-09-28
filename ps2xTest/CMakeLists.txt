@@ -47,6 +47,7 @@ add_library(ps2_test_lib STATIC
     src/r5900_decoder_tests.cpp
     src/elf_analyzer_tests.cpp
     src/pad_input_tests.cpp
+    src/net_rt_tests.cpp
     src/ps2_runtime_io_tests.cpp
     src/ps2_runtime_kernel_tests.cpp
     src/ps2_runtime_interrupt_tests.cpp
@@ -54,6 +55,8 @@ add_library(ps2_test_lib STATIC
     src/ps2_vu1_tests.cpp
     src/ps2_vu_tests.cpp
     src/ps2_gs_tests.cpp
+    src/ps2_spu2_tests.cpp
+    src/ps2_save_import_tests.cpp
     src/ps2_iop_tests.cpp
     src/ps2_sif_rpc_tests.cpp
     src/ps2_sif_dma_tests.cpp

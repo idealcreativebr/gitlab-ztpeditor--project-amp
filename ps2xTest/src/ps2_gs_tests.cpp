@@ -9,13 +9,19 @@
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "runtime/gs/ps2_gs_psmt4.h"
 #include "runtime/gs/ps2_gs_psmt8.h"
+#include "runtime/gs/ps2_gs_psmct16.h"
+#include "runtime/gs/gs_block_rect.h"
+#include "runtime/gs/gs_cpu_backend.h"
 #include "Stubs/Helpers/Support.h"
 #include "Stubs/GS.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -350,11 +356,10 @@ namespace
         return readReferencePSMCT32Pixel(vram, frameBaseToBlock(fbp), fbw, x, y);
     }
 
-    void expectGuestHeapReusable(TestCase &t, PS2Runtime &runtime, const char *message)
+    void expectRuntimeArenaReusable(TestCase &t, PS2Runtime &runtime, const char *message)
     {
-        const uint32_t expectedBase = runtime.guestHeapBase();
-        const uint32_t probe = runtime.guestMalloc(16u, 16u);
-        t.Equals(probe, expectedBase, message);
+        const uint32_t probe = runtime.runtimeGuestMalloc(16u, 16u);
+        t.Equals(probe, PS2_RUNTIME_ARENA_BASE, message);
         runtime.guestFree(probe);
     }
 
@@ -402,6 +407,7 @@ namespace
         gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_POINT));
         gs.writeRegister(GS_REG_RGBAQ, rgbaq);
         gs.writeRegister(GS_REG_XYZ2, static_cast<uint64_t>(kSourceDepth) << 32);
+        gs.flush(); // the backend batches; make the draw visible
 
         return {
             gs.ReadVram(framePsm, kFrameBlock, 1u, 0u, 0u),
@@ -414,6 +420,126 @@ void register_ps2_gs_tests()
 {
     MiniTest::Case("PS2GS", [](TestCase &tc)
     {
+        tc.Run("gsblocks::rectBlocks matches the GS memory model's addressing", [](TestCase &t)
+        {
+            // AMPLITUDE_RECOMP.md 4 #170: the GPU backend skips a render-target readback when a
+            // texture's blocks and the target's drawn blocks do not intersect, so the block sets
+            // must be exact. Every pixel of each rectangle through the real swizzle -> its block.
+            struct Fmt
+            {
+                uint8_t psm;
+                uint32_t blockBytes; // address units per block (T4 addresses are in nibbles)
+                uint32_t (*addr)(uint32_t, uint32_t, uint32_t, uint32_t);
+            };
+            const Fmt fmts[] = {{GS_PSM_CT32, 256u, GSPSMCT32::addrPSMCT32},
+                                {GS_PSM_CT16, 256u, GSPSMCT16::addrPSMCT16},
+                                {GS_PSM_T8, 256u, GSPSMT8::addrPSMT8},
+                                {GS_PSM_T4, 512u, GSPSMT4::addrPSMT4}};
+            uint32_t seed = 12345u;
+            auto next = [&seed](uint32_t n) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % n; };
+            int cases = 0, mismatches = 0;
+            std::vector<uint32_t> got, want;
+            for (const Fmt &f : fmts)
+            {
+                for (int i = 0; i < 400; ++i)
+                {
+                    // Include the game's case: a 4-bit texture 24 blocks into a page (7896).
+                    const uint32_t base = (i == 0) ? 7896u : next(16384u);
+                    const uint32_t bw64 = (f.psm == GS_PSM_T4 || f.psm == GS_PSM_T8) ? 2u * (1u + next(4u)) : 1u + next(10u);
+                    const uint32_t x0 = next(bw64 * 64u), y0 = next(200u);
+                    const uint32_t x1 = std::min(bw64 * 64u, x0 + 1u + next(128u)), y1 = y0 + 1u + next(128u);
+                    if (!gsblocks::rectBlocks(base, bw64, f.psm, x0, y0, x1, y1, got, 1u << 20))
+                        continue;
+                    want.clear();
+                    for (uint32_t y = y0; y < y1; ++y)
+                        for (uint32_t x = x0; x < x1; ++x)
+                            want.push_back((f.addr(base, bw64, x, y) / f.blockBytes) % gsblocks::kBlocksInMemory);
+                    std::sort(want.begin(), want.end());
+                    want.erase(std::unique(want.begin(), want.end()), want.end());
+                    ++cases;
+                    if (got != want)
+                        ++mismatches;
+                }
+            }
+            t.IsTrue(cases > 1500, "most random rectangles should be covered");
+            t.Equals(mismatches, 0, "rectBlocks block sets must equal the swizzled addresses' blocks");
+
+            // The Elektro Kore case itself: target fbp 246 (CT32, fbw 1) drew 16x16; the 4-bit 64x64
+            // texture at block 7896 must not intersect it, while one at the target's own base must.
+            std::vector<uint32_t> tex, drawn;
+            t.IsTrue(gsblocks::rectBlocks(7896u, 2u, GS_PSM_T4, 0u, 0u, 64u, 64u, tex), "texture blocks");
+            t.IsTrue(gsblocks::rectBlocks(246u * 32u, 1u, GS_PSM_CT32, 0u, 0u, 16u, 16u, drawn), "target blocks");
+            t.IsFalse(gsblocks::sortedIntersect(tex, drawn), "neighbouring blocks: no readback needed");
+            t.IsTrue(gsblocks::rectBlocks(7872u, 2u, GS_PSM_T4, 0u, 0u, 64u, 64u, tex), "texture at the target");
+            t.IsTrue(gsblocks::sortedIntersect(tex, drawn), "reading the target's own blocks still needs it");
+        });
+
+        tc.Run("GSCpuBackend::ClutReadRect covers exactly the CLUT entries DecodeTexture reads", [](TestCase &t)
+        {
+            // Session 20: the GPU backend's CLUT readback check used the whole 16x16 palette for
+            // every palettised texture. Synthesized keeps a 4-bit palette in block 9599, one block
+            // before its CT16 effect target fbp 300 - a readback every frame. The rectangle must
+            // hold every entry the decode reads (poison outside it never shows) and be the 8x2 of
+            // hardware for a 4-bit CLUT.
+            std::vector<uint8_t> vram(4u * 1024u * 1024u, 0u);
+            GSCpuBackend cpu;
+            cpu.InitializeWithoutWorkers(vram.data(), static_cast<uint32_t>(vram.size()));
+            struct Case
+            {
+                uint8_t psm, csa;
+                uint32_t x0, y0, x1, y1;
+            };
+            const Case cases[] = {{GS_PSM_T4, 0u, 0u, 0u, 8u, 2u}, {GS_PSM_T4, 1u, 8u, 0u, 16u, 2u},
+                                  {GS_PSM_T4, 2u, 0u, 2u, 8u, 4u}, {GS_PSM_T4, 15u, 8u, 14u, 16u, 16u},
+                                  {GS_PSM_T8, 0u, 0u, 0u, 16u, 16u}};
+            constexpr uint32_t kCbp = 9599u, kTbp = 4096u, kInside = 0x11223344u, kPoison = 0x55667788u;
+            for (const Case &c : cases)
+            {
+                GSDrawState st{};
+                st.context.tex0.psm = c.psm;
+                st.context.tex0.tbp0 = kTbp;
+                st.context.tex0.tbw = 2u;
+                st.context.tex0.tw = 4u; // 16 wide
+                st.context.tex0.th = 4u; // 16 high
+                st.context.tex0.tcc = 1u;
+                st.context.tex0.cbp = kCbp;
+                st.context.tex0.cpsm = GS_PSM_CT32;
+                st.context.tex0.csa = c.csa;
+                uint32_t bw = 0u, x0 = 0u, y0 = 0u, x1 = 0u, y1 = 0u;
+                t.IsTrue(GSCpuBackend::ClutReadRect(st, bw, x0, y0, x1, y1), "palettised texture has a CLUT rect");
+                t.Equals(bw, 1u, "CLUT buffer width");
+                t.Equals(x0, c.x0, "rect x0");
+                t.Equals(y0, c.y0, "rect y0");
+                t.Equals(x1, c.x1, "rect x1");
+                t.Equals(y1, c.y1, "rect y1");
+                for (uint32_t y = 0; y < 16u; ++y)
+                    for (uint32_t x = 0; x < 16u; ++x)
+                        cpu.WriteVram(GS_PSM_CT32, kCbp, 1u, x, y,
+                                      (x >= x0 && x < x1 && y >= y0 && y < y1) ? kInside : kPoison);
+                const uint32_t count = c.psm == GS_PSM_T4 ? 16u : 256u;
+                for (uint32_t i = 0; i < 256u; ++i)
+                    cpu.WriteVram(c.psm, kTbp, 2u, i % 16u, i / 16u, i % count);
+                std::vector<uint32_t> out(256u, 0u);
+                cpu.DecodeTexture(st, 16u, 16u, out.data());
+                int wrong = 0;
+                for (uint32_t texel : out)
+                    wrong += texel != kInside ? 1 : 0;
+                t.Equals(wrong, 0, "every decoded texel comes from inside the CLUT rect");
+            }
+            GSDrawState direct{};
+            direct.context.tex0.psm = GS_PSM_CT32;
+            uint32_t bw = 0u, x0 = 0u, y0 = 0u, x1 = 0u, y1 = 0u;
+            t.IsFalse(GSCpuBackend::ClutReadRect(direct, bw, x0, y0, x1, y1), "direct colour has no CLUT");
+
+            // The Synthesized case: block 9599's 8x2 misses fbp 300's drawn blocks; 16x16 hits them.
+            std::vector<uint32_t> clut, drawn;
+            t.IsTrue(gsblocks::rectBlocks(300u * 32u, 2u, GS_PSM_CT16, 0u, 0u, 128u, 128u, drawn), "target blocks");
+            t.IsTrue(gsblocks::rectBlocks(kCbp, 1u, GS_PSM_CT32, 0u, 0u, 8u, 2u, clut), "4-bit CLUT blocks");
+            t.IsFalse(gsblocks::sortedIntersect(clut, drawn), "a 4-bit CLUT in block 9599: no readback");
+            t.IsTrue(gsblocks::rectBlocks(kCbp, 1u, GS_PSM_CT32, 0u, 0u, 16u, 16u, clut), "8-bit CLUT blocks");
+            t.IsTrue(gsblocks::sortedIntersect(clut, drawn), "a 256-entry CLUT there does reach the target");
+        });
+
         tc.Run("GS CSR/IMR support coherent 64-bit and 32-bit access", [](TestCase &t)
         {
             PS2Memory mem;
@@ -765,9 +891,13 @@ void register_ps2_gs_tests()
 
             // ABC is rejected by XYZ3. D must then draw BCD, not stale ABC.
             gs.writeRegister(GS_REG_XYZ2, xyz(0u, 0u));
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_XYZ2, xyz(6u, 0u));
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_XYZ3, xyz(0u, 6u));
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_XYZ2, xyz(6u, 6u));
+            gs.flush(); // the backend batches; make the draw visible
 
             t.Equals(readReferencePSMCT32Pixel(vram, 0u, 1u, 1u, 1u), 0u,
                      "XYZ3 should suppress the completed ABC triangle");
@@ -802,6 +932,7 @@ void register_ps2_gs_tests()
                 gs.writeRegister(GS_REG_RGBAQ, kWhite);
                 gs.writeRegister(GS_REG_FOG, static_cast<uint64_t>(fog) << 56);
                 gs.writeRegister(GS_REG_XYZ2, 0ull);
+                gs.flush(); // the backend batches; make the draw visible
 
                 return readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             };
@@ -844,6 +975,7 @@ void register_ps2_gs_tests()
                 // PRMODE's set bit supplies the effective fog enable.
                 gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_POINT));
                 gs.writeRegister(GS_REG_XYZ2, 0ull);
+                gs.flush(); // the backend batches; make the draw visible
 
                 return readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             };
@@ -873,6 +1005,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_PABE, 0ull);
             gs.writeRegister(GS_REG_RGBAQ, 0x01000000ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
 
             uint32_t blendedPixel = 0u;
             std::memcpy(&blendedPixel, vram.data(), sizeof(blendedPixel));
@@ -885,6 +1018,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_PABE, 1ull);
             gs.writeRegister(GS_REG_RGBAQ, 0x01000000ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
 
             uint32_t pabeBypassedPixel = 0u;
             std::memcpy(&pabeBypassedPixel, vram.data(), sizeof(pabeBypassedPixel));
@@ -897,6 +1031,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_PABE, 1ull);
             gs.writeRegister(GS_REG_RGBAQ, 0x80000000ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
 
             uint32_t highAlphaPixel = 0u;
             std::memcpy(&highAlphaPixel, vram.data(), sizeof(highAlphaPixel));
@@ -919,6 +1054,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_FBA_1, 0ull);
             gs.writeRegister(GS_REG_RGBAQ, 0x01112233ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
 
             uint32_t pixelWithoutFba = 0u;
             std::memcpy(&pixelWithoutFba, vram.data(), sizeof(pixelWithoutFba));
@@ -931,6 +1067,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_FBA_1, 1ull);
             gs.writeRegister(GS_REG_RGBAQ, 0x01112233ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
 
             uint32_t pixelWithFba = 0u;
             std::memcpy(&pixelWithFba, vram.data(), sizeof(pixelWithFba));
@@ -990,6 +1127,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_PRIM, kPointPrim);
             gs.writeRegister(GS_REG_RGBAQ, kSourceColor);
             gs.writeRegister(GS_REG_XYZ2, kPointXyz);
+            gs.flush(); // the backend batches; make the draw visible
 
             gs.writeRegister(GS_REG_FRAME_2, kFrame2);
             gs.writeRegister(GS_REG_ZBUF_2, kZbuf2);
@@ -1001,8 +1139,10 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
             gs.writeRegister(GS_REG_UV, kUvRow1);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_UV, kUvRow1);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
 
             const uint32_t dstPixel = readReferenceFramePSMCT32Pixel(vram, 150u, 1u, 0u, 0u);
             t.Equals(dstPixel, static_cast<uint32_t>(kSourceColor),
@@ -1072,8 +1212,10 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
             gs.writeRegister(GS_REG_UV, kUv0);
             gs.writeRegister(GS_REG_XYZ2, kXyz0);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_UV, kUv1);
             gs.writeRegister(GS_REG_XYZ2, kXyz1);
+            gs.flush(); // the backend batches; make the draw visible
 
             for (uint32_t y = 0u; y < 4u; ++y)
             {
@@ -1144,8 +1286,10 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
             gs.writeRegister(GS_REG_UV, kUv0);
             gs.writeRegister(GS_REG_XYZ2, kXyz0);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_UV, kUv1);
             gs.writeRegister(GS_REG_XYZ2, kXyz1);
+            gs.flush(); // the backend batches; make the draw visible
 
             GSFrameReg preferredSource{};
             uint32_t preferredDestFbp = 0u;
@@ -1163,6 +1307,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_POINT) | (1ull << 9));
             gs.writeRegister(GS_REG_RGBAQ, 0xFFFFFFFFull);
             gs.writeRegister(GS_REG_XYZ2, kXyz0);
+            gs.flush(); // the backend batches; make the draw visible
 
             t.IsFalse(gs.getPreferredDisplaySource(preferredSource, preferredDestFbp),
                       "non-copy primitives that touch the display target should invalidate the preferred presentation source");
@@ -1244,8 +1389,10 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
             gs.writeRegister(GS_REG_UV, kUv0);
             gs.writeRegister(GS_REG_XYZ2, kXyz0);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_UV, kUv1);
             gs.writeRegister(GS_REG_XYZ2, kXyz1);
+            gs.flush(); // the backend batches; make the draw visible
 
             gs.latchHostPresentationFrame();
 
@@ -1433,8 +1580,10 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
             gs.writeRegister(GS_REG_UV, kUv0);
             gs.writeRegister(GS_REG_XYZ2, kXyz0);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_UV, kUv1);
             gs.writeRegister(GS_REG_XYZ2, kXyz1);
+            gs.flush(); // the backend batches; make the draw visible
 
             gs.latchHostPresentationFrame();
 
@@ -1681,7 +1830,7 @@ void register_ps2_gs_tests()
                      "single-circuit presentation should normalize the last row alpha");
         });
 
-        tc.Run("latched host presentation line-doubles interlaced field output", [](TestCase &t)
+        tc.Run("latched host presentation weaves interlaced field output", [](TestCase &t)
         {
             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
             GSRegisters regs{};
@@ -1732,12 +1881,17 @@ void register_ps2_gs_tests()
             const uint32_t row2 = pixelAtRow(2u);
             const uint32_t row3 = pixelAtRow(3u);
 
-            t.Equals(row0, row1,
-                     "field presentation should duplicate the active field into the next scanline");
-            t.Equals(row2, row3,
-                     "field presentation should duplicate later field scanlines as well");
-            t.IsTrue(row0 != row2,
-                     "field presentation should still preserve different source content across field rows");
+            // This test used to require row0 == row1 and row2 == row3 - it pinned down the
+            // line-doubling that made the whole picture alternate up and down by a scanline every
+            // vsync and discarded half the vertical resolution. On hardware the two fields land on
+            // physically different CRT scanlines and interleave; a progressive host cannot offset
+            // by half a line, so the faithful presentation is to weave and show every line.
+            t.Equals(row0, kLine0, "weaved field presentation keeps source line 0 in row 0");
+            t.Equals(row1, kLine1, "weaved field presentation keeps source line 1 in row 1");
+            t.Equals(row2, kLine2, "weaved field presentation keeps source line 2 in row 2");
+            t.Equals(row3, kLine3, "weaved field presentation keeps source line 3 in row 3");
+            t.IsTrue(row0 != row1 && row2 != row3,
+                     "weaving must not duplicate a field into its neighbouring scanline");
         });
 
         tc.Run("GIF PACKED A+D writes DISPFB1 and DISPLAY1 privileged registers", [](TestCase &t)
@@ -1942,10 +2096,13 @@ void register_ps2_gs_tests()
                 const float tVal = (static_cast<float>(sample.y) + 0.25f) / 512.0f;
                 gs.writeRegister(GS_REG_ST, packSt(s, tVal));
                 gs.writeRegister(GS_REG_XYZ2, 0ull);
+                gs.flush(); // the backend batches; make the draw visible
                 gs.writeRegister(GS_REG_ST, packSt(s, tVal));
                 gs.writeRegister(GS_REG_XYZ2, (64ull << 0) | (0ull << 16));
+                gs.flush(); // the backend batches; make the draw visible
                 gs.writeRegister(GS_REG_ST, packSt(s, tVal));
                 gs.writeRegister(GS_REG_XYZ2, (0ull << 0) | (64ull << 16));
+                gs.flush(); // the backend batches; make the draw visible
 
                 const uint32_t pixel = readReferencePSMCT32Pixel(vram, 0u, 1u, 1u, 1u);
                 t.Equals(pixel, sample.color,
@@ -1982,6 +2139,100 @@ void register_ps2_gs_tests()
                      "PSMT8 lower-right interior block should follow Veronica's page permutation");
             t.Equals(GSPSMT8::addrPSMT8(kBaseBlock, kWidth, 127u, 63u), 8191u,
                      "PSMT8 final texel in a 128x64 page should land at the final byte");
+        });
+
+        tc.Run("GIF image upload of indexed textures round-trips through VRAM", [](TestCase &t)
+        {
+            // The front end draws almost everything from PSMT8/PSMT4 textures uploaded this way,
+            // so every texel the upload writes must read back where sampling looks for it.
+            struct Case
+            {
+                const char *name;
+                uint32_t psm;
+                uint32_t width;
+                uint32_t height;
+                uint32_t bytesPerRow;
+                uint32_t dbw;
+                uint32_t dbp;
+            };
+            // The last four mirror what Amplitude's front end actually uploads, including bases
+            // that are not page aligned.
+            const Case cases[] = {
+                {"PSMT8 64x64 block 0", GS_PSM_T8, 64u, 64u, 64u, 1u, 0u},
+                {"PSMT4 64x64 block 0", GS_PSM_T4, 64u, 64u, 32u, 1u, 0u},
+                {"PSMT8 512x512 dbw=8", GS_PSM_T8, 512u, 512u, 512u, 8u, 6752u},
+                {"PSMT4 256x256 dbw=4", GS_PSM_T4, 256u, 256u, 128u, 4u, 6752u},
+                {"PSMT8 64x64 dbw=2", GS_PSM_T8, 64u, 64u, 64u, 2u, 6736u},
+                {"PSMT4 16x16 unaligned base", GS_PSM_T4, 16u, 16u, 8u, 2u, 6725u},
+            };
+
+            for (const Case &c : cases)
+            {
+                std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+                GS gs;
+                gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+
+                std::vector<uint8_t> source(static_cast<size_t>(c.bytesPerRow) * c.height, 0u);
+                for (uint32_t y = 0; y < c.height; ++y)
+                {
+                    for (uint32_t x = 0; x < c.width; ++x)
+                    {
+                        const uint32_t texel = (x * 7u + y * 13u) & ((c.psm == GS_PSM_T4) ? 0xFu : 0xFFu);
+                        if (c.psm == GS_PSM_T4)
+                        {
+                            uint8_t &byte = source[static_cast<size_t>(y) * c.bytesPerRow + x / 2u];
+                            byte = static_cast<uint8_t>((x & 1u) ? ((byte & 0x0Fu) | (texel << 4)) : ((byte & 0xF0u) | texel));
+                        }
+                        else
+                        {
+                            source[static_cast<size_t>(y) * c.bytesPerRow + x] = static_cast<uint8_t>(texel);
+                        }
+                    }
+                }
+
+                const uint64_t bitblt =
+                    (static_cast<uint64_t>(c.dbp) << 32) |    // DBP (block)
+                    (static_cast<uint64_t>(c.dbw) << 48) |    // DBW in 64-texel units
+                    (static_cast<uint64_t>(c.psm) << 56);     // DPSM
+                gs.writeRegister(GS_REG_BITBLTBUF, bitblt);
+                gs.writeRegister(GS_REG_TRXPOS, 0ull);
+                gs.writeRegister(GS_REG_TRXREG, static_cast<uint64_t>(c.width) | (static_cast<uint64_t>(c.height) << 32));
+                gs.writeRegister(GS_REG_TRXDIR, 0ull);
+
+                const uint32_t qwords = static_cast<uint32_t>(source.size() / 16u);
+                std::vector<uint8_t> packet;
+                appendU64(packet, makeGifTag(qwords, GIF_FMT_IMAGE, 0u, true));
+                appendU64(packet, 0ull);
+                packet.insert(packet.end(), source.begin(), source.end());
+                gs.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+
+                uint32_t mismatches = 0;
+                uint32_t firstX = 0, firstY = 0, firstGot = 0, firstWant = 0;
+                for (uint32_t y = 0; y < c.height; ++y)
+                {
+                    for (uint32_t x = 0; x < c.width; ++x)
+                    {
+                        const uint32_t want = (x * 7u + y * 13u) & ((c.psm == GS_PSM_T4) ? 0xFu : 0xFFu);
+                        const uint32_t got = gs.ReadVram(c.psm, c.dbp, c.dbw, x, y);
+                        if (got != want)
+                        {
+                            if (mismatches == 0)
+                            {
+                                firstX = x;
+                                firstY = y;
+                                firstGot = got;
+                                firstWant = want;
+                            }
+                            ++mismatches;
+                        }
+                    }
+                }
+                t.Equals(mismatches, 0u,
+                         std::string(c.name) + " upload should read back exactly; first bad texel (" +
+                             std::to_string(firstX) + "," + std::to_string(firstY) + ") got " +
+                             std::to_string(firstGot) + " want " + std::to_string(firstWant) + ", " +
+                             std::to_string(mismatches) + " texels wrong");
+            }
         });
 
         tc.Run("GIF REGLIST with odd register count consumes 128-bit padding before next tag", [](TestCase &t)
@@ -2642,8 +2893,10 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
 
             uint32_t pixel = 0u;
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
@@ -2724,8 +2977,10 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
 
             uint32_t pixel = 0u;
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
@@ -2785,8 +3040,10 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
 
             uint32_t pixel = 0u;
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
@@ -2846,8 +3103,10 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
 
             uint32_t pixel = 0u;
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
@@ -2905,8 +3164,10 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x3F80000080808080ull);
             gs.writeRegister(GS_REG_ST, packSt(1.0f / 1024.0f, 0.0f));
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_ST, packSt(1.0f / 1024.0f, 0.0f));
             gs.writeRegister(GS_REG_XYZ2, (16ull << 0) | (16ull << 16));
+            gs.flush(); // the backend batches; make the draw visible
 
             const uint32_t sampled = gs.ReadVram(GS_PSM_CT32, 0u, 1u, 0u, 0u);
             t.Equals(sampled, kExpectedColor,
@@ -2984,8 +3245,10 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, (16ull << 0) | (16ull << 16));
+            gs.flush(); // the backend batches; make the draw visible
 
             uint32_t pixel = 0u;
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
@@ -3048,8 +3311,10 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, (16ull << 0) | (16ull << 16));
+            gs.flush(); // the backend batches; make the draw visible
 
             uint32_t pixel = 0u;
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
@@ -3118,13 +3383,17 @@ void register_ps2_gs_tests()
 
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, (16ull << 0) | (16ull << 16));
+            gs.flush(); // the backend batches; make the draw visible
 
             gs.writeRegister(GS_REG_UV, (16ull << 0));
             gs.writeRegister(GS_REG_XYZ2, (16ull << 0));
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_UV, (16ull << 0));
             gs.writeRegister(GS_REG_XYZ2, (32ull << 0) | (16ull << 16));
+            gs.flush(); // the backend batches; make the draw visible
 
             const uint32_t redPixel = readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             const uint32_t blackPixel = readReferencePSMCT32Pixel(vram, 0u, 1u, 1u, 0u);
@@ -3188,8 +3457,10 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x44808080ull);
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, (16ull << 0) | (16ull << 16));
+            gs.flush(); // the backend batches; make the draw visible
 
             const uint32_t pixel = readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             t.Equals(pixel, kExpectedPixel,
@@ -3250,8 +3521,10 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x20808080ull);
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, (16ull << 0) | (16ull << 16));
+            gs.flush(); // the backend batches; make the draw visible
 
             const uint32_t pixel = readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             t.Equals(pixel, kExpectedPixel,
@@ -3312,8 +3585,10 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x20808080ull);
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, (16ull << 0) | (16ull << 16));
+            gs.flush(); // the backend batches; make the draw visible
 
             const uint32_t pixel = readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             t.Equals(pixel, kExpectedPixel,
@@ -3388,10 +3663,13 @@ void register_ps2_gs_tests()
                 gs.writeRegister(GS_REG_RGBAQ, kRgbaq);
                 gs.writeRegister(GS_REG_ST, packSt(0.0f, 0.0f));
                 gs.writeRegister(GS_REG_XYZ2, 0ull);
+                gs.flush(); // the backend batches; make the draw visible
                 gs.writeRegister(GS_REG_ST, packSt(1.0f, 0.0f));
                 gs.writeRegister(GS_REG_XYZ2, (64ull << 0) | (0ull << 16));
+                gs.flush(); // the backend batches; make the draw visible
                 gs.writeRegister(GS_REG_ST, packSt(0.0f, 0.0f));
                 gs.writeRegister(GS_REG_XYZ2, (0ull << 0) | (64ull << 16));
+                gs.flush(); // the backend batches; make the draw visible
 
                 return readReferencePSMCT32Pixel(vram, 0u, 1u, 1u, 1u);
             };
@@ -3469,10 +3747,13 @@ void register_ps2_gs_tests()
                     (static_cast<uint64_t>(fixedV) << 16);
                 gs.writeRegister(GS_REG_UV, uv);
                 gs.writeRegister(GS_REG_XYZ2, 0ull);
+                gs.flush(); // the backend batches; make the draw visible
                 gs.writeRegister(GS_REG_UV, uv);
                 gs.writeRegister(GS_REG_XYZ2, 32ull);
+                gs.flush(); // the backend batches; make the draw visible
                 gs.writeRegister(GS_REG_UV, uv);
                 gs.writeRegister(GS_REG_XYZ2, (32ull << 16));
+                gs.flush(); // the backend batches; make the draw visible
 
                 return readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             };
@@ -3555,12 +3836,15 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_ST, packSt(0.0f, 0.0f));
             gs.writeRegister(GS_REG_RGBAQ, packRgbaq(1.0f));
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_ST, packSt(2.0f, 0.0f));
             gs.writeRegister(GS_REG_RGBAQ, packRgbaq(2.0f));
             gs.writeRegister(GS_REG_XYZ2, 64ull);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_ST, packSt(0.0f, 0.0f));
             gs.writeRegister(GS_REG_RGBAQ, packRgbaq(1.0f));
             gs.writeRegister(GS_REG_XYZ2, (64ull << 16));
+            gs.flush(); // the backend batches; make the draw visible
 
             const uint32_t pixel =
                 readReferencePSMCT32Pixel(vram, 0u, 1u, 1u, 1u);
@@ -3760,9 +4044,13 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_PRIM, kPrim);
             gs.writeRegister(GS_REG_RGBAQ, kRgbaq);
             gs.writeRegister(GS_REG_XYZF2, makeXyzf(102u, 102u));
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_XYZF2, makeXyzf(420u, 102u));
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_XYZF2, makeXyzf(420u, 420u));
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_XYZF2, makeXyzf(102u, 420u));
+            gs.flush(); // the backend batches; make the draw visible
 
             bool sawFilledRow = false;
             for (uint32_t y = 6u; y <= 26u; ++y)
@@ -3807,6 +4095,105 @@ void register_ps2_gs_tests()
                      "triangle fan quad should light at least one framebuffer row");
         });
 
+        tc.Run("GS triangle rows cover exactly the interior of long thin and off-screen triangles", [](TestCase &t)
+        {
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+
+            constexpr uint32_t kSize = 64u;
+            constexpr uint64_t kFrame = (1ull << 16) | (static_cast<uint64_t>(GS_PSM_CT32) << 24);
+            constexpr uint64_t kScissor = (0ull << 0) | (63ull << 16) | (0ull << 32) | (63ull << 48);
+            constexpr uint64_t kRgbaq = 0xFFull | (0xFFull << 8) | (0xFFull << 16) | (0x80ull << 24) | (0x3F800000ull << 32);
+            gs.writeRegister(GS_REG_FRAME_1, kFrame);
+            gs.writeRegister(GS_REG_ZBUF_1, 1ull << 32);
+            gs.writeRegister(GS_REG_SCISSOR_1, kScissor);
+            gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+            gs.writeRegister(GS_REG_TEST_1, 0x30000ull);
+
+            struct Tri
+            {
+                double x[3];
+                double y[3];
+            };
+            std::vector<Tri> tris = {
+                {{0.0, 4000.0, 4000.0}, {0.0, 30.0, 31.0}},     // shallow sliver across the whole scissor
+                {{10.0, 12.0, 13.0}, {0.0, 4000.0, 4000.0}},    // steep sliver
+                {{0.0, 4000.0, 0.0}, {20.0, 21.0, 40.0}},       // nearly horizontal long edge
+                {{2000.0, 0.0, 4000.0}, {0.0, 2000.0, 4000.0}}, // every vertex far outside
+                {{63.5, 0.25, 30.0}, {0.5, 63.75, 2000.0}},
+            };
+            uint32_t seed = 0x1234567u;
+            auto next = [&seed](double range)
+            {
+                seed = seed * 1664525u + 1013904223u;
+                return std::floor(static_cast<double>(seed >> 8) / static_cast<double>(1u << 24) * range * 16.0) / 16.0;
+            };
+            for (int i = 0; i < 300; ++i)
+            {
+                const double range = (i % 3 == 0) ? 80.0 : 4000.0;
+                tris.push_back({{next(range), next(range), next(range)}, {next(range), next(range), next(range)}});
+            }
+
+            uint64_t interiorPixels = 0u;
+            bool failed = false;
+            for (size_t index = 0; index < tris.size() && !failed; ++index)
+            {
+                const Tri &tri = tris[index];
+                std::fill(vram.begin(), vram.begin() + kSize * kSize * 4u, 0u); // frame page 0 holds the 64x64 target
+                gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_TRIANGLE));
+                gs.writeRegister(GS_REG_RGBAQ, kRgbaq);
+                for (int v = 0; v < 3; ++v)
+                {
+                    const uint64_t x = static_cast<uint64_t>(tri.x[v] * 16.0);
+                    const uint64_t y = static_cast<uint64_t>(tri.y[v] * 16.0);
+                    gs.writeRegister(GS_REG_XYZF2, x | (y << 16));
+                    gs.flush(); // the backend batches; make the draw visible
+                }
+
+                const double area = (tri.x[1] - tri.x[0]) * (tri.y[2] - tri.y[0]) - (tri.y[1] - tri.y[0]) * (tri.x[2] - tri.x[0]);
+                if (std::fabs(area) < 1.0)
+                    continue;
+                for (uint32_t py = 0; py < kSize && !failed; ++py)
+                {
+                    for (uint32_t px = 0; px < kSize; ++px)
+                    {
+                        // Signed distance, in pixels, from the pixel centre to each edge (positive inside).
+                        double minDistance = 1.0e30;
+                        for (int e = 0; e < 3; ++e)
+                        {
+                            const int a = e;
+                            const int b = (e + 1) % 3;
+                            const double ex = tri.x[b] - tri.x[a];
+                            const double ey = tri.y[b] - tri.y[a];
+                            const double cross = ex * ((py + 0.5) - tri.y[a]) - ey * ((px + 0.5) - tri.x[a]);
+                            const double distance = (area > 0.0 ? cross : -cross) / std::sqrt(ex * ex + ey * ey);
+                            minDistance = std::min(minDistance, distance);
+                        }
+                        const uint32_t pixel = gs.ReadVram(GS_PSM_CT32, 0u, 1u, px, py);
+                        const bool drawn = (pixel & 0x00FFFFFFu) != 0u;
+                        if (minDistance > 0.05 && !drawn)
+                        {
+                            t.Fail("triangle " + std::to_string(index) + " left interior pixel (" + std::to_string(px) + "," +
+                                   std::to_string(py) + ") unpainted");
+                            failed = true;
+                            break;
+                        }
+                        if (minDistance < -0.05 && drawn)
+                        {
+                            t.Fail("triangle " + std::to_string(index) + " painted exterior pixel (" + std::to_string(px) + "," +
+                                   std::to_string(py) + ")");
+                            failed = true;
+                            break;
+                        }
+                        if (minDistance > 0.05)
+                            ++interiorPixels;
+                    }
+                }
+            }
+            t.IsTrue(interiorPixels > 10000u, "the triangle set should cover a meaningful number of interior pixels");
+        });
+
         tc.Run("sceGsExecLoadImage and sceGsExecStoreImage roundtrip and free guest packets", [](TestCase &t)
         {
             PS2Runtime runtime;
@@ -3834,22 +4221,22 @@ void register_ps2_gs_tests()
             t.Equals(static_cast<int32_t>(getRegU32Test(loadCtx, 2)), 0,
                      "sceGsExecLoadImage should succeed for a simple CT32 upload");
             uint64_t loadTag = 0u;
-            std::memcpy(&loadTag, rdram + runtime.guestHeapBase(), sizeof(loadTag));
+            std::memcpy(&loadTag, rdram + PS2_RUNTIME_ARENA_BASE, sizeof(loadTag));
             t.Equals(loadTag, 0x1000000000008004ull,
                      "sceGsExecLoadImage should populate the packed A+D GIF tag in guest RAM");
             uint64_t loadReg1 = 0u;
             uint64_t loadReg2 = 0u;
             uint64_t loadReg3 = 0u;
             uint64_t loadReg4 = 0u;
-            std::memcpy(&loadReg1, rdram + runtime.guestHeapBase() + 24u, sizeof(loadReg1));
-            std::memcpy(&loadReg2, rdram + runtime.guestHeapBase() + 40u, sizeof(loadReg2));
-            std::memcpy(&loadReg3, rdram + runtime.guestHeapBase() + 56u, sizeof(loadReg3));
-            std::memcpy(&loadReg4, rdram + runtime.guestHeapBase() + 72u, sizeof(loadReg4));
+            std::memcpy(&loadReg1, rdram + PS2_RUNTIME_ARENA_BASE + 24u, sizeof(loadReg1));
+            std::memcpy(&loadReg2, rdram + PS2_RUNTIME_ARENA_BASE + 40u, sizeof(loadReg2));
+            std::memcpy(&loadReg3, rdram + PS2_RUNTIME_ARENA_BASE + 56u, sizeof(loadReg3));
+            std::memcpy(&loadReg4, rdram + PS2_RUNTIME_ARENA_BASE + 72u, sizeof(loadReg4));
             t.Equals(loadReg1, 0x50ull, "sceGsExecLoadImage should encode BITBLTBUF as A+D register 0x50");
             t.Equals(loadReg2, 0x51ull, "sceGsExecLoadImage should encode TRXPOS as A+D register 0x51");
             t.Equals(loadReg3, 0x52ull, "sceGsExecLoadImage should encode TRXREG as A+D register 0x52");
             t.Equals(loadReg4, 0x53ull, "sceGsExecLoadImage should encode TRXDIR as A+D register 0x53");
-            expectGuestHeapReusable(t, runtime,
+            expectRuntimeArenaReusable(t, runtime,
                                     "sceGsExecLoadImage should free its temporary GIF packet");
 
             R5900Context storeCtx{};
@@ -3859,22 +4246,22 @@ void register_ps2_gs_tests()
             t.Equals(static_cast<int32_t>(getRegU32Test(storeCtx, 2)), 0,
                      "sceGsExecStoreImage should succeed for a matching CT32 readback");
             uint64_t storeTag = 0u;
-            std::memcpy(&storeTag, rdram + runtime.guestHeapBase(), sizeof(storeTag));
+            std::memcpy(&storeTag, rdram + PS2_RUNTIME_ARENA_BASE, sizeof(storeTag));
             t.Equals(storeTag, 0x1000000000008004ull,
                      "sceGsExecStoreImage should populate the packed A+D GIF tag in guest RAM");
             uint64_t storeReg1 = 0u;
             uint64_t storeReg2 = 0u;
             uint64_t storeReg3 = 0u;
             uint64_t storeReg4 = 0u;
-            std::memcpy(&storeReg1, rdram + runtime.guestHeapBase() + 24u, sizeof(storeReg1));
-            std::memcpy(&storeReg2, rdram + runtime.guestHeapBase() + 40u, sizeof(storeReg2));
-            std::memcpy(&storeReg3, rdram + runtime.guestHeapBase() + 56u, sizeof(storeReg3));
-            std::memcpy(&storeReg4, rdram + runtime.guestHeapBase() + 72u, sizeof(storeReg4));
+            std::memcpy(&storeReg1, rdram + PS2_RUNTIME_ARENA_BASE + 24u, sizeof(storeReg1));
+            std::memcpy(&storeReg2, rdram + PS2_RUNTIME_ARENA_BASE + 40u, sizeof(storeReg2));
+            std::memcpy(&storeReg3, rdram + PS2_RUNTIME_ARENA_BASE + 56u, sizeof(storeReg3));
+            std::memcpy(&storeReg4, rdram + PS2_RUNTIME_ARENA_BASE + 72u, sizeof(storeReg4));
             t.Equals(storeReg1, 0x50ull, "sceGsExecStoreImage should encode BITBLTBUF as A+D register 0x50");
             t.Equals(storeReg2, 0x51ull, "sceGsExecStoreImage should encode TRXPOS as A+D register 0x51");
             t.Equals(storeReg3, 0x52ull, "sceGsExecStoreImage should encode TRXREG as A+D register 0x52");
             t.Equals(storeReg4, 0x53ull, "sceGsExecStoreImage should encode TRXDIR as A+D register 0x53");
-            expectGuestHeapReusable(t, runtime,
+            expectRuntimeArenaReusable(t, runtime,
                                     "sceGsExecStoreImage should free its temporary GIF packet");
 
             bool roundtripOk = true;
@@ -3978,6 +4365,45 @@ void register_ps2_gs_tests()
                       "TRXDIR payload must encode dir=0 (host-to-local)");
         });
 
+        tc.Run("sceGsSetDefDispEnv fills every field like libgraph", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+
+            R5900Context reset{};
+            setRegU32(reset, 4, 0u); // mode: reset
+            setRegU32(reset, 5, 1u); // interlaced
+            setRegU32(reset, 6, 2u); // NTSC
+            setRegU32(reset, 7, 0u); // field mode flag off
+            ps2_stubs::sceGsResetGraph(rdram.data(), &reset, &runtime);
+
+            // Amplitude's movie player passes an uninitialized stack struct.
+            constexpr uint32_t kEnvAddr = 0x00007000u;
+            std::memset(rdram.data() + kEnvAddr, 0xAA, 40u);
+            R5900Context ctx{};
+            setRegU32(ctx, 4, kEnvAddr);
+            setRegU32(ctx, 5, 0u);   // PSMCT32
+            setRegU32(ctx, 6, 640u);
+            setRegU32(ctx, 7, 448u);
+            setRegU32(ctx, 8, 0u);   // dx
+            setRegU32(ctx, 9, 0u);   // dy
+            ps2_stubs::sceGsSetDefDispEnv(rdram.data(), &ctx, &runtime);
+
+            std::array<uint64_t, 5> env{};
+            std::memcpy(env.data(), rdram.data() + kEnvAddr, sizeof(env));
+            t.Equals(env[0], 0x66ull, "PMODE should enable read circuit 2 with fixed alpha");
+            t.Equals(env[1], 1ull, "SMODE2 should be interlaced with FFMD off");
+            t.Equals(env[2], 0x1400ull, "DISPFB should be 10 blocks wide, PSMCT32");
+            const uint64_t display = env[3];
+            t.Equals(display & 0xFFFull, 636ull, "DX should use the NTSC origin");
+            t.Equals((display >> 12) & 0x7FFull, 50ull, "DY should use the interlaced NTSC origin");
+            t.Equals((display >> 23) & 0xFull, 3ull, "MAGH should be 4x for a 640-wide frame");
+            t.Equals((display >> 32) & 0xFFFull, 2559ull, "DW should be the magnified width");
+            t.Equals((display >> 44) & 0x7FFull, 447ull, "DH should be the frame height");
+            t.Equals(env[4], 0ull, "BGCOLOR should be cleared");
+        });
+
         tc.Run("sceGsResetGraph frees its temporary GIF packet", [](TestCase &t)
         {
             PS2Runtime runtime;
@@ -3993,7 +4419,7 @@ void register_ps2_gs_tests()
 
             t.Equals(static_cast<int32_t>(getRegU32Test(ctx, 2)), 0,
                      "sceGsResetGraph should succeed in reset mode");
-            expectGuestHeapReusable(t, runtime,
+            expectRuntimeArenaReusable(t, runtime,
                                     "sceGsResetGraph should free its temporary GIF packet");
         });
 
@@ -4056,7 +4482,8 @@ void register_ps2_gs_tests()
                      "VSync callback should receive a positive tick value");
             t.Equals(g_gsSyncCallbackGp.load(std::memory_order_acquire), kGsCallbackGp,
                      "callback invocation should preserve the registered GP");
-            t.IsTrue(g_gsSyncCallbackSp.load(std::memory_order_acquire) >= 0x01F00000u,
+            t.IsTrue(g_gsSyncCallbackSp.load(std::memory_order_acquire) >= PS2_RUNTIME_CALLBACK_STACK_FLOOR &&
+                         g_gsSyncCallbackSp.load(std::memory_order_acquire) < PS2_RUNTIME_CALLBACK_STACK_TOP,
                      "callback invocation should use the reserved async stack pool");
             t.IsTrue(g_gsSyncCallbackSp.load(std::memory_order_acquire) != kGsCallbackCallerSp,
                      "callback invocation must not reuse the caller stack");
@@ -4382,8 +4809,10 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
 
             uint32_t pixelHL = 0u;
             std::memcpy(&pixelHL, vram.data(), sizeof(pixelHL));
@@ -4404,8 +4833,10 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_TEX0_1, kTex0HH);
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.flush(); // the backend batches; make the draw visible
 
             uint32_t pixelHH = 0u;
             std::memcpy(&pixelHH, vram.data(), sizeof(pixelHH));

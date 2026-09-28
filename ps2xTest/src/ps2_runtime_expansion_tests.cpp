@@ -11,6 +11,7 @@
 #include "runtime/ee_scheduler.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "ps2_runtime_macros.h"
+#include "ps2_fpu_host.h"
 #include "Stubs/MPEG.h"
 #include "Stubs/CD.h"
 #include "Stubs/Audio.h"
@@ -18,6 +19,7 @@
 #include "Stubs/VU.h"
 
 #include <atomic>
+#include <cfenv>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -179,6 +181,7 @@ namespace
     std::atomic<uint32_t> gMpegStreamCallbackDataAddr{0u};
     std::atomic<uint32_t> gMpegStreamCallbackLen{0u};
     std::atomic<uint32_t> gMpegStreamCallbackUserData{0u};
+    std::array<uint8_t, 16> gMpegStreamCallbackBytes{}; // the first bytes at dataAddr, read in the callback
     constexpr uint32_t kMpegCallbackStopPc = 0x00124FF0u;
     std::atomic<int32_t> gMpegWaitResult{-999};
     std::atomic<uint32_t> gMpegWaitStage{0u};
@@ -304,7 +307,12 @@ namespace
         gMpegStreamCallbackDataAddr.store(dataAddr, std::memory_order_release);
         gMpegStreamCallbackLen.store(len, std::memory_order_release);
         gMpegStreamCallbackUserData.store(::getRegU32(ctx, 6), std::memory_order_release);
+        gMpegStreamCallbackBytes.fill(0u);
+        if (dataAddr != 0u && len != 0u)
+            std::memcpy(gMpegStreamCallbackBytes.data(), rdram + dataAddr,
+                        std::min<size_t>(len, gMpegStreamCallbackBytes.size()));
         gMpegStreamCallbackCount.fetch_add(1u, std::memory_order_acq_rel);
+        SET_GPR_U32(ctx, 2, 1u); // accepted, as the game's PCM callback returns
         ctx->pc = 0u;
         runtime->requestStop();
     }
@@ -315,6 +323,106 @@ void register_ps2_runtime_expansion_tests()
 {
     MiniTest::Case("PS2RuntimeExpansion", [](TestCase &tc)
     {
+        tc.Run("R5900 CVT.W.S truncates toward zero and saturates out of range", [](TestCase &t)
+        {
+            // The EE FPU has one rounding mode, toward zero. Round-to-nearest here made Amplitude's
+            // note track snap to the next bar halfway through each bar's last beat
+            // (AMPLITUDE_RECOMP.md 4 #136). Runs under whatever PS2X_FPU_CVT_ROUND says, so only
+            // assert the hardware behaviour when the A/B switch is not forcing the old one.
+            if (g_ps2FpuCvtRound)
+                return;
+            t.Equals(Ps2FpuCvtWS(2.7f, 0u), 2, "positive fraction truncates");
+            t.Equals(Ps2FpuCvtWS(3.5f, 0u), 3, "exactly .5 truncates, does not round up");
+            t.Equals(Ps2FpuCvtWS(-2.7f, 0u), -2, "negative fraction truncates toward zero");
+            t.Equals(Ps2FpuCvtWS(-0.5f, 0u), 0, "small negative truncates to zero");
+            t.Equals(Ps2FpuCvtWS(1.0e10f, 0u), 0x7FFFFFFF, "large positive saturates");
+            t.Equals(Ps2FpuCvtWS(-1.0e10f, 0u), static_cast<int32_t>(0x80000000u), "large negative saturates");
+            t.Equals(Ps2FpuCvtWS(2147483648.0f, 0u), 0x7FFFFFFF, "2^31 saturates");
+        });
+
+        tc.Run("R5900 DIV.S/SQRT.S/RSQRT.S give FLT_MAX and |x| instead of Inf/NaN", [](TestCase &t)
+        {
+            // AMPLITUDE_RECOMP.md 4 #168, following PCSX2's interpreter (FPU.cpp).
+            const auto bits = [](float f) { return Ps2FpuBits(f); };
+            uint32_t fcr31 = 0u;
+            t.Equals(bits(Ps2FpuDivS(3.0f, 0.0f, fcr31)), 0x7F7FFFFFu, "x/+0 = +FLT_MAX");
+            t.Equals(fcr31, 0x00010020u, "x/0 sets D|SD");
+            fcr31 = 0u;
+            t.Equals(bits(Ps2FpuDivS(3.0f, -0.0f, fcr31)), 0xFF7FFFFFu, "x/-0 = -FLT_MAX (sign fs^ft)");
+            t.Equals(bits(Ps2FpuDivS(-3.0f, -0.0f, fcr31)), 0x7F7FFFFFu, "-x/-0 = +FLT_MAX");
+            fcr31 = 0u;
+            t.Equals(bits(Ps2FpuDivS(0.0f, 0.0f, fcr31)), 0x7F7FFFFFu, "0/0 = +FLT_MAX, not NaN");
+            t.Equals(fcr31, 0x00020040u, "0/0 sets I|SI");
+            fcr31 = 0u;
+            t.Equals(bits(Ps2FpuDivS(1.0f, Ps2FpuFloat(0x00000001u), fcr31)), 0x7F7FFFFFu,
+                     "a denormal divisor counts as zero");
+            t.Equals(Ps2FpuDivS(6.0f, 2.0f, fcr31), 3.0f, "ordinary division");
+
+            fcr31 = 0u;
+            t.Equals(Ps2FpuSqrtS(-4.0f, fcr31), 2.0f, "SQRT of a negative takes |x|");
+            t.Equals(fcr31, 0x00020040u, "SQRT of a negative sets I|SI");
+            t.Equals(bits(Ps2FpuSqrtS(-0.0f, fcr31)), 0x80000000u, "SQRT(-0) = -0");
+            t.Equals(bits(Ps2FpuSqrtS(Ps2FpuFloat(0x80000001u), fcr31)), 0x80000000u, "SQRT(-denormal) = -0");
+            t.Equals(Ps2FpuSqrtS(9.0f, fcr31), 3.0f, "ordinary square root");
+
+            fcr31 = 0u;
+            t.Equals(bits(Ps2FpuRsqrtS(1.0f, 0.0f, fcr31)), 0x7F7FFFFFu, "RSQRT by +0 = +FLT_MAX");
+            t.Equals(bits(Ps2FpuRsqrtS(1.0f, -0.0f, fcr31)), 0xFF7FFFFFu, "RSQRT by -0 = -FLT_MAX (sign of ft)");
+            t.Equals(Ps2FpuRsqrtS(6.0f, -4.0f, fcr31), 3.0f, "RSQRT of a negative uses |ft|");
+            t.Equals(Ps2FpuRsqrtS(6.0f, 4.0f, fcr31), 3.0f, "RSQRT = fs / sqrt(ft)");
+        });
+
+        tc.Run("COP2 VDIV/VSQRT/VRSQRT helpers follow the VU's rules", [](TestCase &t)
+        {
+            // Mirrors ps2_vu1_lower_inline.h's DIV/SQRT/RSQRT (4 #168).
+            if (!Ps2Cop2PS2FloatEnabled())
+                return;
+            const float fmax = 3.4028234663852886e+38f;
+            t.Equals(Ps2Cop2DivQ(2.0f, 0.0f), fmax, "VDIV x/+0 = +FLT_MAX");
+            t.Equals(Ps2Cop2DivQ(2.0f, -0.0f), -fmax, "VDIV x/-0 = -FLT_MAX");
+            t.Equals(Ps2Cop2DivQ(0.0f, 0.0f), fmax, "VDIV 0/0 = +FLT_MAX");
+            t.Equals(Ps2Cop2DivQ(1.0f, Ps2FpuFloat(0x00000001u)), fmax, "VDIV by a denormal = FLT_MAX");
+            t.Equals(Ps2Cop2DivQ(Ps2FpuFloat(0x7F800000u), 1.0f), fmax, "an Inf operand reads as FLT_MAX");
+            t.Equals(Ps2Cop2DivQ(fmax, 0.5f), fmax, "an overflowing quotient saturates");
+            t.Equals(Ps2Cop2SqrtQ(-9.0f), 3.0f, "VSQRT takes |ft|");
+            t.Equals(Ps2Cop2Rsqrt(6.0f, 4.0f), 3.0f, "VRSQRT = fs / sqrt(ft), FS not assumed 1");
+            t.Equals(Ps2Cop2Rsqrt(6.0f, -4.0f), 3.0f, "VRSQRT of a negative uses |ft|");
+            t.Equals(Ps2Cop2Rsqrt(-1.0f, 0.0f), -fmax, "VRSQRT by 0 = FLT_MAX with fs's sign");
+        });
+
+        tc.Run("EE float mode: round toward zero, FTZ, DAZ, and the host scope undoes it", [](TestCase &t)
+        {
+            if (ps2FpuGuestModeBits() == 0u)
+                return; // PS2X_FPU_MXCSR=0
+            const unsigned int saved = _mm_getcsr();
+            ps2FpuApplyGuestMode();
+            t.Equals(_mm_getcsr() & 0xE040u, 0xE040u, "guest mode sets RZ + FTZ + DAZ");
+            t.Equals(_mm_getcsr() & 0x1F80u, saved & 0x1F80u, "exception masks untouched");
+            volatile float big = 3.0e38f, two = 2.0f, tiny = 1.0e-30f, small = 1.0e-10f, one = 1.0f, three = 3.0f;
+            volatile float denormal = Ps2FpuFloat(0x00000100u);
+            t.Equals(Ps2FpuBits(big * two), 0x7F7FFFFFu, "overflow saturates to FLT_MAX (RZ), not Inf");
+            t.Equals(Ps2FpuBits(tiny * small), 0u, "an underflow flushes to zero (FTZ)");
+            t.Equals(Ps2FpuBits(denormal + 0.0f), 0u, "a denormal input reads as zero (DAZ)");
+            t.Equals(Ps2FpuBits(one / three), 0x3EAAAAAAu, "1/3 rounds toward zero (nearest is ...AB)");
+            {
+                Ps2HostFpuScope host;
+                t.Equals(_mm_getcsr() & 0xE040u, 0u, "host scope: round to nearest, no FTZ/DAZ");
+                t.Equals(Ps2FpuBits(one / three), 0x3EAAAAABu, "1/3 rounds to nearest inside the scope");
+            }
+            t.Equals(_mm_getcsr() & 0xE040u, 0xE040u, "the scope restores the guest mode");
+            // The VU run brackets itself with fegetround/fesetround (ps2_vu1_core.cpp). That must
+            // read MXCSR and touch only RC - otherwise every VU0 call would put the EE back on
+            // round-to-nearest or drop FTZ/DAZ.
+            t.Equals(std::fegetround(), FE_TOWARDZERO, "fegetround sees the guest mode");
+            {
+                const int previous = std::fegetround();
+                std::fesetround(FE_TOWARDZERO);
+                std::fesetround(previous);
+            }
+            t.Equals(_mm_getcsr() & 0xE040u, 0xE040u, "a VU-style fesetround bracket keeps RZ + FTZ + DAZ");
+            _mm_setcsr(saved);
+        });
+
         tc.Run("differential decoder/codegen gpr-write contract for MULT and DIV families", [](TestCase &t)
         {
             R5900Decoder decoder;
@@ -634,8 +742,10 @@ void register_ps2_runtime_expansion_tests()
                      "registered audio stream callback should be invoked");
             t.Equals(gMpegStreamCallbackType.load(std::memory_order_acquire), 2u,
                      "audio callback data should report PCM stream type");
-            t.Equals(gMpegStreamCallbackDataAddr.load(std::memory_order_acquire), kAudioPacketAddr + 9u,
-                     "audio callback data should point at PES payload");
+            // Audio callbacks get a private copy of the payload (4 #154): libmpeg calls them inside the
+            // demux while the packet is still in the ring, ours run later.
+            t.IsTrue(std::memcmp(gMpegStreamCallbackBytes.data(), audioPayload.data(), audioPayload.size()) == 0,
+                     "audio callback data should hold the PES payload");
             t.Equals(gMpegStreamCallbackLen.load(std::memory_order_acquire),
                      static_cast<uint32_t>(audioPayload.size()),
                      "audio callback data should report PES payload length");
@@ -906,12 +1016,17 @@ void register_ps2_runtime_expansion_tests()
             R5900Context ctx{};
             ctx.pc = 0x0010B470u;
 
+            // IPU_CTRL's RST bit is write-only (session 16's IPU, 4 #155): preset decode
+            // parameters and check that the init's reset clears them.
+            runtime.memory().write32(0x10002010u, 0x00F00000u);
+            t.Equals(runtime.memory().read32(0x10002010u), 0x00F00000u,
+                     "IPU_CTRL should hold decode parameters before the init");
             ps2_stubs::sceIpuInit(rdram.data(), &ctx, &runtime);
 
             t.IsFalse(runtime.isStopRequested(),
                       "sceIpuInit should tolerate the missing optional SetD4 helper");
-            t.Equals(runtime.memory().read32(0x10002010u), 0x40000000u,
-                     "sceIpuInit should still program IPU_CTRL");
+            t.Equals(runtime.memory().read32(0x10002010u), 0u,
+                     "sceIpuInit should still reset the IPU through IPU_CTRL");
             t.Equals(runtime.memory().read32(0x10002000u), 0u,
                      "sceIpuInit should leave IPU_CMD reset after initialization");
         });
@@ -927,6 +1042,10 @@ void register_ps2_runtime_expansion_tests()
             gIpuSetD4Argument.store(0u, std::memory_order_release);
             gIpuInitResult.store(-999, std::memory_order_release);
 
+            runtime.memory().write32(0x10002010u, 0x00F00000u);
+            t.Equals(runtime.memory().read32(0x10002010u), 0x00F00000u,
+                     "IPU_CTRL should hold decode parameters before the init");
+
             R5900Context context{};
             context.pc = kIpuInitMainPc;
             runtime.eeScheduler().reset(rdram.data(), context);
@@ -938,8 +1057,8 @@ void register_ps2_runtime_expansion_tests()
                      "the invocation should receive the SetD4 enable argument");
             t.Equals(gIpuInitResult.load(std::memory_order_acquire), 0,
                      "the HLE completion should resume the preserved base context with success");
-            t.Equals(runtime.memory().read32(0x10002010u), 0x40000000u,
-                     "IPU initialization should finish only after the guest invocation completes");
+            t.Equals(runtime.memory().read32(0x10002010u), 0u,
+                     "IPU initialization should finish (the reset) only after the guest invocation completes");
         });
 
         tc.Run("sprintf consumes EE varargs from a2 a3 t0 and preserves width formatting", [](TestCase &t)
@@ -1269,7 +1388,9 @@ void register_ps2_runtime_expansion_tests()
             // With XYOFFSET=(1,1), vertex at (2,2) draws to pixel (1,1).
             const uint64_t xyz = (32ull) | (32ull << 16) | (0ull << 32);
             gs.writeRegister(GS_REG_XYZ2, xyz);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_XYZ2, xyz);
+            gs.flush(); // the backend batches; make the draw visible
 
             const uint32_t insideOff = frameOffsetBytes(1u, 1u, 1u);
             t.Equals(vram[insideOff + 0u], static_cast<uint8_t>(200u), "inside draw should write R");
@@ -1283,7 +1404,9 @@ void register_ps2_runtime_expansion_tests()
             const uint64_t scissorOutside = (3ull) | (4ull << 16) | (3ull << 32) | (4ull << 48);
             gs.writeRegister(GS_REG_SCISSOR_1, scissorOutside);
             gs.writeRegister(GS_REG_XYZ2, xyz);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_XYZ2, xyz);
+            gs.flush(); // the backend batches; make the draw visible
 
             bool anyWrite = false;
             for (size_t i = 0; i < 1024u; ++i)
@@ -1332,7 +1455,9 @@ void register_ps2_runtime_expansion_tests()
 
             const uint64_t xyz = (16ull) | (16ull << 16) | (0ull << 32); // pixel (1,1)
             gs.writeRegister(GS_REG_XYZ2, xyz);
+            gs.flush(); // the backend batches; make the draw visible
             gs.writeRegister(GS_REG_XYZ2, xyz);
+            gs.flush(); // the backend batches; make the draw visible
 
             // ((200 - 40) * 64 >> 7) + 40 = 120
             t.Equals(vram[pxOff + 0u], static_cast<uint8_t>(120u), "alpha blend should update R with FIX factor");

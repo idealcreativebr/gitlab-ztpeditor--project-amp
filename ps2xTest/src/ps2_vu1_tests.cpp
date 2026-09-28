@@ -4,6 +4,7 @@
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_vu1.h"
+#include "vu/ps2_vu1_recomp.h"
 
 #include <cmath>
 #include <cstdint>
@@ -656,6 +657,31 @@ void register_ps2_vu1_tests()
 
             vu1.resume(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE, fx.gs, &fx.mem, 0u, 0u, 8u);
             t.Equals(vu1.state().q, 5.0f, "WAITQ should expose SQRT after its seven-cycle latency");
+        });
+
+        tc.Run("an upper write to VF00 is discarded, not seen by the lower of the same pair", [](TestCase &t)
+        {
+            // Amplitude's point-light routine, pair 0x03F8 of overlay 0x0360 (session 16):
+            //   SUBx.w VF00, VF27, VF12x  |  RSQRT Q, VF00w, VF12x
+            // The SUB exists for its sign flag only; the RSQRT is 1/sqrt(dist^2) with VF00.w = 1.
+            // The interpreter used to write the SUB result into VF00 and restore it after the pair,
+            // so the RSQRT's numerator became range^2 - dist^2 and lights saturated.
+            Vu1Fixture fx;
+            t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
+
+            const uint32_t subxW = makeVuUpper(0x04u, 0x1u, 12u, 27u, 0u);                  // SUBx.w VF00, VF27, VF12x
+            const uint32_t rsqrt = makeVuLowerSpecial(0x3Au, 0u, 12u, 0u, 0x3u);             // RSQRT Q, VF00w, VF12x
+            writeVuInstructionPair(fx.code, 0u, rsqrt, subxW);
+            writeVuInstructionPair(fx.code, 8u, makeVuLowerSpecial(0x3Bu, 0u), kVuUpperNop); // WAITQ
+
+            VU1Interpreter vu1;
+            vu1.state().vf[12][0] = 4.0f;   // dist^2
+            vu1.state().vf[27][3] = 100.0f; // range^2
+
+            vu1.execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE, fx.gs, &fx.mem, 0u, 0u, 0u, 16u);
+            t.Equals(vu1.state().q, 0.5f, "RSQRT must read VF00.w = 1.0 (hardware), not the SUB result (48)");
+            t.Equals(vu1.state().vf[0][3], 1.0f, "VF00.w stays 1.0");
+            t.Equals(vu1.state().vf[0][0], 0.0f, "VF00.x stays 0.0");
         });
 
         tc.Run("FDIV resource serializes back-to-back scalar operations", [](TestCase &t)
@@ -1311,6 +1337,123 @@ void register_ps2_vu1_tests()
                      "XGKICK resource stalls should consume VU cycles");
         });
 
+        // Session 18: native overlays sync PATH1 before a store only when the store can land in
+        // the part of the in-flight packet PATH1 has not copied (VU1RecompAccess::kickHit).
+        tc.Run("XGKICK store guard covers exactly the packet PATH1 has still to read", [](TestCase &t)
+        {
+            Vu1Fixture f;
+            t.IsTrue(f.initialize(), "fixture");
+            f.mem.setGifPacketCallback([](const uint8_t *, uint32_t) {});
+            // Packet at qword 10: PACKED nloop=2 nreg=1 (tag + 2 qwords), then IMAGE nloop=3 EOP
+            // (tag + 3 qwords) - qwords 10..16.
+            const uint64_t first = makeGifTag(2u, GIF_FMT_PACKED, 1u, false);
+            const uint64_t second = makeGifTag(3u, GIF_FMT_IMAGE, 0u, true);
+            std::memcpy(f.data + 10u * 16u, &first, sizeof(first));
+            std::memcpy(f.data + 13u * 16u, &second, sizeof(second));
+            writeVuInstructionPair(f.code, 0u, makeVuLowerSpecial(0x6Cu, 1u), kVuUpperNop);
+
+            VU1Interpreter vu1;
+            vu1.state().vi[1] = 10;
+            vu1.execute(f.code, PS2_VU1_CODE_SIZE, f.data, PS2_VU1_DATA_SIZE, f.gs, &f.mem, 0u, 0u, 0u, 1u);
+            t.IsTrue(VU1RecompAccess::kicking(vu1), "one cycle in, the packet is still in flight");
+            t.IsTrue(VU1RecompAccess::kickHit(vu1, 20u * 16u), "an unknown guard makes every store sync");
+            VU1RecompAccess::kickGuardUpdate(vu1);
+            t.IsFalse(VU1RecompAccess::kickHit(vu1, 9u * 16u), "before the packet");
+            t.IsFalse(VU1RecompAccess::kickHit(vu1, 10u * 16u), "the tag PATH1 already copied");
+            t.IsTrue(VU1RecompAccess::kickHit(vu1, 12u * 16u), "data not copied yet");
+            t.IsTrue(VU1RecompAccess::kickHit(vu1, 13u * 16u), "the second tag");
+            t.IsTrue(VU1RecompAccess::kickHit(vu1, 16u * 16u), "the last qword");
+            t.IsFalse(VU1RecompAccess::kickHit(vu1, 17u * 16u), "after the packet");
+
+            // A store that rewrites the unread tag re-sizes the packet; the re-walk must see it.
+            const uint64_t longer = makeGifTag(8u, GIF_FMT_IMAGE, 0u, true);
+            std::memcpy(f.data + 13u * 16u, &longer, sizeof(longer));
+            VU1RecompAccess::kickGuardUpdate(vu1);
+            t.IsTrue(VU1RecompAccess::kickHit(vu1, 21u * 16u), "the rewritten tag reaches qword 21");
+            t.IsFalse(VU1RecompAccess::kickHit(vu1, 22u * 16u), "and no further");
+
+            VU1RecompAccess::drain(vu1);
+            t.IsFalse(VU1RecompAccess::kicking(vu1), "drained");
+            t.IsFalse(VU1RecompAccess::kickHit(vu1, 12u * 16u), "no kick, no guard");
+        });
+
+        tc.Run("XGKICK over an unfinished packet delivers it whole, then starts the next", [](TestCase &t)
+        {
+            // startXgkick's drain of a packet still in flight: one call with the loop's credit.
+            Vu1Fixture f;
+            t.IsTrue(f.initialize(), "fixture");
+            std::vector<std::vector<uint8_t>> captured;
+            f.mem.setGifPacketCallback([&](const uint8_t *p, uint32_t n) { captured.emplace_back(p, p + n); });
+            const uint64_t big = makeGifTag(40u, GIF_FMT_IMAGE, 0u, true);
+            const uint64_t small = makeGifTag(1u, GIF_FMT_IMAGE, 0u, true);
+            std::memcpy(f.data, &big, sizeof(big));
+            for (uint32_t i = 16u; i < 41u * 16u; ++i)
+                f.data[i] = static_cast<uint8_t>(i * 7u);
+            std::memcpy(f.data + 100u * 16u, &small, sizeof(small));
+            std::memset(f.data + 101u * 16u, 0x5A, 16u);
+            writeVuInstructionPair(f.code, 0u, makeVuLowerSpecial(0x6Cu, 1u), kVuUpperNop);
+
+            VU1Interpreter vu1;
+            vu1.state().vi[1] = 0;
+            vu1.execute(f.code, PS2_VU1_CODE_SIZE, f.data, PS2_VU1_DATA_SIZE, f.gs, &f.mem, 0u, 0u, 0u, 1u);
+            t.IsTrue(captured.empty() && VU1RecompAccess::kicking(vu1), "the 41-qword packet is in flight");
+            VU1RecompAccess::kick(vu1, 100u);
+            t.Equals(captured.size(), static_cast<size_t>(1u), "the first packet was finished, not dropped");
+            if (!captured.empty())
+                t.IsTrue(captured[0].size() == 41u * 16u && std::memcmp(captured[0].data(), f.data, 41u * 16u) == 0,
+                         "all of it, as it stood in VU memory");
+            VU1RecompAccess::drain(vu1);
+            t.Equals(captured.size(), static_cast<size_t>(2u), "then the second");
+            if (captured.size() == 2u)
+                t.IsTrue(captured[1].size() == 32u && captured[1][16] == 0x5Au, "from its own address");
+        });
+
+        tc.Run("native Q queueing lands exactly what queueQ and a sync would", [](TestCase &t)
+        {
+            // VUN_QUEUE_Q / VUN_COMMIT_Q (session 18) against the interpreter's own path.
+            const float inputs[] = {0.25f, -3.0f, std::numeric_limits<float>::infinity(), 1.0e-40f};
+            for (float value : inputs)
+            {
+                for (uint32_t di : {0u, 0x10u, 0x20u})
+                {
+                    VU1Interpreter viaQueue;
+                    VU1Interpreter viaNative;
+                    viaQueue.state().status = 0x0C3u;
+                    viaNative.state().status = 0x0C3u;
+
+                    VU1RecompAccess::queueQ(viaQueue, value, 7u, di);
+                    VU1RecompAccess::syncTo(viaQueue, 7u);
+
+                    uint32_t bits = 0u;
+                    std::memcpy(&bits, &value, sizeof(bits));
+                    const uint32_t e = (bits >> 23) & 0xFFu;
+                    if (e == 0u)
+                        bits &= 0x80000000u;
+                    else if (e == 0xFFu)
+                        bits = (bits & 0x80000000u) | 0x7F7FFFFFu;
+                    float normalized = 0.0f;
+                    std::memcpy(&normalized, &bits, sizeof(normalized));
+                    VU1RecompAccess::setFdiv(viaNative, normalized, 7u, di);
+                    t.IsFalse(VU1RecompAccess::fdivOnlyDue(viaNative, 6u), "not due before its cycle");
+                    t.IsTrue(VU1RecompAccess::fdivOnlyDue(viaNative, 7u), "due at its cycle");
+                    const uint32_t landed = VU1RecompAccess::commitFdiv(viaNative);
+                    uint32_t base = viaNative.state().status & 0xFF0u;
+                    base = (base & 0xFCFu) | landed | (landed << 6);
+                    const uint32_t nativeStatus = (viaNative.state().status & 0xFu) | (base & 0xFF0u);
+
+                    uint32_t qa = 0u, qb = 0u;
+                    const float q1 = viaQueue.state().q, q2 = viaNative.state().q;
+                    std::memcpy(&qa, &q1, sizeof(qa));
+                    std::memcpy(&qb, &q2, sizeof(qb));
+                    t.Equals(qb, qa, "same Q bits");
+                    t.Equals(nativeStatus, viaQueue.state().status, "same status");
+                    t.IsFalse(VU1RecompAccess::fdivDue(viaNative, 100u), "entry consumed");
+                    t.Equals(VU1RecompAccess::readyMin(viaNative), VU1RecompAccess::readyMin(viaQueue),
+                             "nothing left pending on either side");
+                }
+            }
+        });
+
         tc.Run("synthetic Code Veronica text packet preserves black-frame PATH1 data", [](TestCase &t)
         {
             PS2Memory mem;
@@ -1711,6 +1854,74 @@ void register_ps2_vu1_tests()
                      "reserved opcode should retain the diagnostic PC");
             t.Equals(vu1.state().vi[1], 0,
                      "instruction following a reserved opcode must not execute");
+        });
+
+        tc.Run("PS2 float operand normalisation is exact across every exponent class", [](TestCase &t)
+        {
+            // execUpper normalises VS, VT and ACC four lanes at a time with SSE2 rather than one
+            // lane at a time, because it does it twelve times per instruction before it has even
+            // looked at the opcode. The recompiler's verify mode cannot check this - it compares
+            // the interpreter against recompiled code, and both go through the same execUpper - so
+            // the rule is checked here directly. A denormal flushes to its sign bit and an
+            // infinity or NaN clamps to +-FLT_MAX; everything else passes through untouched.
+            const auto expected = [](uint32_t bits)
+            {
+                const uint32_t exponent = (bits >> 23) & 0xFFu;
+                if (exponent == 0u)
+                    return bits & 0x80000000u;
+                if (exponent == 0xFFu)
+                    return (bits & 0x80000000u) | 0x7F7FFFFFu;
+                return bits;
+            };
+
+            std::vector<uint32_t> patterns;
+            for (uint32_t exponent = 0; exponent <= 0xFFu; ++exponent)
+            {
+                for (uint32_t mantissa : {0u, 1u, 0x400000u, 0x7FFFFFu})
+                {
+                    patterns.push_back((exponent << 23) | mantissa);
+                    patterns.push_back(0x80000000u | (exponent << 23) | mantissa);
+                }
+            }
+            uint32_t seed = 0x1234567u;
+            for (int i = 0; i < 4096; ++i)
+            {
+                seed = seed * 1664525u + 1013904223u;
+                patterns.push_back(seed);
+            }
+            while (patterns.size() % 4u != 0u)
+                patterns.push_back(0u);
+
+            Vu1Fixture fx;
+            t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
+            // MAX of a register with itself returns that operand untouched, and MAX writes
+            // through applyDest rather than applyFmacDest - so this observes the operand
+            // normalisation alone, with no FMAC result rule layered on top of it. Comparing bit
+            // patterns rather than floats keeps -0.0 distinct from +0.0.
+            writeVuInstructionPair(fx.code, 0u, 0u, makeVuUpper(0x2Bu, 0xFu, 1u, 1u, 2u));
+
+            size_t bad = 0;
+            for (size_t base = 0; base + 4u <= patterns.size(); base += 4u)
+            {
+                VU1Interpreter vu1;
+                for (int lane = 0; lane < 4; ++lane)
+                {
+                    float value = 0.0f;
+                    std::memcpy(&value, &patterns[base + lane], sizeof(value));
+                    vu1.state().vf[1][lane] = value;
+                }
+                vu1.execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE,
+                            fx.gs, &fx.mem, 0u, 0u, 0u, 8u);
+                for (int lane = 0; lane < 4; ++lane)
+                {
+                    uint32_t got = 0;
+                    std::memcpy(&got, &vu1.state().vf[2][lane], sizeof(got));
+                    if (got != expected(patterns[base + lane]))
+                        ++bad;
+                }
+            }
+            t.Equals(bad, static_cast<size_t>(0),
+                     "every exponent class must normalise the same way through the SIMD path");
         });
     });
 }

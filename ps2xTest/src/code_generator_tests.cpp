@@ -1,8 +1,11 @@
 #include "MiniTest.h"
 #include "ps2recomp/code_generator.h"
+#include "ps2recomp/Emitters/control_flow_emitter.h"
+#include "ps2recomp/r5900_decoder.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/ps2_recompiler.h"
 #include "ps2recomp/types.h"
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <regex>
@@ -285,6 +288,57 @@ void register_code_generator_tests()
                  "constant RDRAM SW should not go through WRITE32 address classification");
     });
 
+    tc.Run("configured MMIO entry keeps the traced LUI/ORI address", [](TestCase &t) {
+        Function func;
+        func.name = "mmio_config_address";
+        func.start = 0x211430;
+        func.end = 0x211444;
+        func.isRecompiled = true;
+
+        // Amplitude 0x211430: lui v0; lui a0; ori v0,0xD010; ori a0,0x9030; lw a3,0(v0).
+        // Its analyzer-generated [mmio] table recorded 0x10000000 for the lw (LUI half only).
+        std::vector<Instruction> instructions;
+        instructions.push_back(makeLui(0x211430, 2, 0x1000));
+        instructions.push_back(makeLui(0x211434, 4, 0x1000));
+        instructions.push_back(makeOri(0x211438, 2, 2, 0xD010));
+        instructions.push_back(makeOri(0x21143C, 4, 4, 0x9030));
+        Instruction lw = makeLw(0x211440, 7, 2, 0x0000);
+        lw.isMmio = true;
+        lw.mmioAddress = 0x10000000u;
+        instructions.push_back(lw);
+
+        CodeGenerator gen({}, {});
+        std::string generated = gen.generateFunction(func, instructions, false);
+        printGeneratedCode("configured MMIO entry keeps the traced LUI/ORI address", generated);
+
+        t.IsTrue(generated.find("runtime->Load32(rdram, ctx, 0x1000D010u)") != std::string::npos,
+                 "the load should use the traced SPR0 MADR address");
+        t.IsTrue(generated.find("0x10000000u)") == std::string::npos,
+                 "the configured LUI-only address should not be emitted");
+    });
+
+    tc.Run("LWU zero-extends the loaded word to 64 bits", [](TestCase &t) {
+        Function func;
+        func.name = "lwu_zero_extend";
+        func.start = 0x2000;
+        func.end = 0x2004;
+        func.isRecompiled = true;
+
+        std::vector<Instruction> instructions;
+        instructions.push_back(makeIType(0x2000, OPCODE_LWU, 18, 4, 0x0000));
+
+        CodeGenerator gen({}, {});
+        std::string generated = gen.generateFunction(func, instructions, false);
+        printGeneratedCode("LWU zero-extends the loaded word to 64 bits", generated);
+
+        // Amplitude's 1024-bit bignum code compares lwu results with 64-bit sltu; sign-extending
+        // words >= 0x80000000 made its modular reduction loop forever.
+        t.IsTrue(generated.find("SET_GPR_U64(ctx, 4, (uint64_t)READ32(ADD32(GPR_U32(ctx, 18), 0)));") != std::string::npos,
+                 "LWU should store a zero-extended 64-bit value");
+        t.IsTrue(generated.find("SET_GPR_U32(ctx, 4,") == std::string::npos,
+                 "LWU should not use the sign-extending 32-bit setter");
+    });
+
     tc.Run("known GIF DMA MMIO sequence emits native kick helper", [](TestCase &t) {
         Function func;
         func.name = "gif_dma_kick";
@@ -565,6 +619,62 @@ void register_code_generator_tests()
                  "unresolved JALR fallback targets should still emit labels in the owner");
         t.IsFalse(analysis.jumpTableTargets.contains(0x3204u),
                   "unresolved JALR should not pretend it has a resolved local jump table");
+    });
+
+    tc.Run("jalr_indirect_fallback = false keeps a JALR function's labels sparse", [](TestCase &t) {
+        Function func;
+        func.name = "jalr_no_fallback";
+        func.start = 0x3200;
+        func.end = 0x3220;
+        func.isRecompiled = true;
+        func.isStub = false;
+
+        std::vector<Instruction> instructions{
+            makeNop(0x3200),
+            makeJalr(0x3204, 25, 31),
+            makeNop(0x3208),
+            makeNop(0x320C),
+            makeNop(0x3210),
+        };
+
+        CodeGenerator gen({}, {});
+        gen.setJalrIndirectFallback(false);
+        CodeGenerator::AnalysisResult analysis = gen.collectInternalBranchTargets(func, instructions);
+
+        t.IsTrue(analysis.indirectFallbackEntryPoints.empty(),
+                 "a JALR alone should not promote fallback entries when the option is off");
+        t.IsFalse(analysis.entryPoints.contains(0x3210u),
+                  "an ordinary instruction after the call should not get a label");
+        t.IsTrue(analysis.resumeEntryPoints.contains(0x320Cu),
+                 "the call's return pc (+8) must still be a resume entry");
+        t.IsTrue(analysis.entryPoints.contains(0x320Cu),
+                 "and still be emitted as a label");
+    });
+
+    tc.Run("jalr_indirect_fallback = false still promotes for an unresolved JR", [](TestCase &t) {
+        Function func;
+        func.name = "jr_still_falls_back";
+        func.start = 0x3300;
+        func.end = 0x3320;
+        func.isRecompiled = true;
+        func.isStub = false;
+
+        std::vector<Instruction> instructions{
+            makeNop(0x3300),
+            makeJr(0x3304, 8),
+            makeNop(0x3308),
+            makeJalr(0x330C, 25, 31),
+            makeNop(0x3310),
+            makeNop(0x3314),
+            makeNop(0x3318),
+        };
+
+        CodeGenerator gen({}, {});
+        gen.setJalrIndirectFallback(false);
+        CodeGenerator::AnalysisResult analysis = gen.collectInternalBranchTargets(func, instructions);
+
+        t.IsTrue(analysis.indirectFallbackEntryPoints.contains(0x3318u),
+                 "an unresolved JR (not a call) must still make every instruction an entry");
     });
 
     tc.Run("syscall marks the following instruction as a resume entry", [](TestCase &t) {
@@ -864,6 +974,29 @@ void register_code_generator_tests()
             t.IsTrue(mtc0Code.find("Unhandled COP0") == std::string::npos, "MTC0 should not hit unhandled COP0 path");
         });
 
+        tc.Run("COP0 Count goes through the runtime clock", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+
+            Instruction mfc0{};
+            mfc0.opcode = OPCODE_COP0;
+            mfc0.rs = COP0_MF;
+            mfc0.rt = 2;
+            mfc0.rd = COP0_REG_COUNT;
+            const std::string readCode = gen.translateInstruction(mfc0);
+            // Amplitude's master clock reads Count every frame; a frozen field kept its UI time at zero.
+            t.IsTrue(readCode.find("SET_GPR_S32(ctx, 2, (int32_t)runtime->readCop0Count(ctx));") != std::string::npos,
+                     "MFC0 Count should read the runtime's EE clock");
+
+            Instruction mtc0{};
+            mtc0.opcode = OPCODE_COP0;
+            mtc0.rs = COP0_MT;
+            mtc0.rt = 7;
+            mtc0.rd = COP0_REG_COUNT;
+            const std::string writeCode = gen.translateInstruction(mtc0);
+            t.IsTrue(writeCode.find("runtime->writeCop0Count(ctx, GPR_U32(ctx, 7));") != std::string::npos,
+                     "MTC0 Count should rebase the runtime clock");
+        });
+
         tc.Run("FCR access uses CFC1/CTC1", [](TestCase &t) {
             CodeGenerator gen({}, {});
 
@@ -890,6 +1023,137 @@ void register_code_generator_tests()
             t.IsTrue(ctc1Code.find("ctx->fcr31 = GPR_U32(ctx, 4) & 0x0183FFFF") != std::string::npos,
                      "CTC1 FCR31 should mask and write fcr31");
             t.IsTrue(ctc1Code.find("ignored") == std::string::npos, "CTC1 FCR31 should not be ignored");
+        });
+
+        tc.Run("spin-wait loops are detected and nothing else is", [](TestCase &t) {
+            // Amplitude's vsync wait (0x211348): lw $v0,-0x2F8($a0); slt $v0,$v0,$v1; nop x3;
+            // bnez $v0 back; nop. Every pass recomputes $v0 from memory and invariant registers, so
+            // only an interrupt changing that word can end it (AMPLITUDE_RECOMP.md 4 #157).
+            R5900Decoder decoder;
+            auto decodeAll = [&](uint32_t base, std::initializer_list<uint32_t> words)
+            {
+                std::vector<Instruction> out;
+                uint32_t address = base;
+                for (uint32_t word : words)
+                {
+                    out.push_back(decoder.decodeInstruction(address, word, false));
+                    address += 4u;
+                }
+                return out;
+            };
+            const std::vector<Instruction> vsyncWait = decodeAll(0x211348u, {
+                0x8C82FD08u, // lw   $v0, -0x2F8($a0)
+                0x0043102Au, // slt  $v0, $v0, $v1
+                0x00000000u, 0x00000000u, 0x00000000u,
+                0x1440FFFAu, // bnez $v0, 0x211348
+                0x00000000u});
+            t.IsTrue(isSpinWaitLoop(vsyncWait, 0x211348u, 0x21135Cu), "the vsync wait is a spin-wait");
+            t.IsTrue(findSpinWaitBranches(vsyncWait).count(0x21135Cu) == 1u, "findSpinWaitBranches reports it");
+
+            // A list walk: lw $v0, 0($v0); bnez $v0 back - $v0 carries from pass to pass.
+            const std::vector<Instruction> listWalk = decodeAll(0x1000u, {
+                0x8C420000u, // lw   $v0, 0($v0)
+                0x1440FFFEu, // bnez $v0, 0x1000
+                0x00000000u});
+            t.IsFalse(isSpinWaitLoop(listWalk, 0x1000u, 0x1004u), "a list walk is not a spin-wait");
+
+            // A store in the body changes memory itself.
+            const std::vector<Instruction> withStore = decodeAll(0x2000u, {
+                0x8C820000u, // lw   $v0, 0($a0)
+                0xACA00000u, // sw   $zero, 0($a1)
+                0x1440FFFDu, // bnez $v0, 0x2000
+                0x00000000u});
+            t.IsFalse(isSpinWaitLoop(withStore, 0x2000u, 0x2008u), "a loop that stores is not a spin-wait");
+
+            // A counter: addiu $a0,$a0,1 feeds the next pass.
+            const std::vector<Instruction> counter = decodeAll(0x3000u, {
+                0x8C820000u, // lw    $v0, 0($a0)
+                0x24840001u, // addiu $a0, $a0, 1
+                0x1440FFFDu, // bnez  $v0, 0x3000
+                0x00000000u});
+            t.IsFalse(isSpinWaitLoop(counter, 0x3000u, 0x3008u), "a loop with a counter is not a spin-wait");
+
+            CodeGenerator gen({}, {});
+            Function func{};
+            func.name = "vsync_wait";
+            func.start = 0x211348u;
+            func.end = 0x211364u;
+            func.isRecompiled = true;
+            const std::string generated = gen.generateFunction(func, vsyncWait, false);
+            printGeneratedCode("spin-wait", generated);
+            t.IsTrue(generated.find("runtime->eeSpinCheckpoint()") != std::string::npos,
+                     "the spin-wait's back edge calls eeSpinCheckpoint");
+        });
+
+        tc.Run("R5900 SQRT.S and RSQRT.S read their operand from FT, not FS", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+
+            // Amplitude's 0x460C0004 at 0x22A20C: `sqrt.s $f0, $f12`, encoded with FT=12 and FS=0.
+            // GCC's inline sqrtf leaves FS as 0, so reading FS took the square root of $f0 - the
+            // note-hit beam was normalised by |dz| instead of its length and blew up across the
+            // screen (AMPLITUDE_RECOMP.md 4 #135).
+            Instruction sqrtS{};
+            sqrtS.opcode = OPCODE_COP1;
+            sqrtS.rs = COP1_S;
+            sqrtS.rt = 12; // ft
+            sqrtS.rd = 0;  // fs
+            sqrtS.sa = 0;  // fd
+            sqrtS.function = COP1_S_SQRT;
+            const std::string sqrtCode = gen.translateInstruction(sqrtS);
+            printGeneratedCode("R5900 SQRT.S", sqrtCode);
+            t.IsTrue(sqrtCode.find("ctx->f[0] = FPU_SQRT_S(ctx->f[12])") != std::string::npos,
+                     "SQRT.S should compute fd = sqrt(ft)");
+            t.IsTrue(sqrtCode.find("FPU_SQRT_S(ctx->f[0])") == std::string::npos,
+                     "SQRT.S must not take its operand from FS");
+
+            // RSQRT.S is fd = fs / sqrt(ft) on the R5900.
+            Instruction rsqrtS{};
+            rsqrtS.opcode = OPCODE_COP1;
+            rsqrtS.rs = COP1_S;
+            rsqrtS.rt = 7; // ft
+            rsqrtS.rd = 5; // fs
+            rsqrtS.sa = 3; // fd
+            rsqrtS.function = COP1_S_RSQRT;
+            const std::string rsqrtCode = gen.translateInstruction(rsqrtS);
+            printGeneratedCode("R5900 RSQRT.S", rsqrtCode);
+            t.IsTrue(rsqrtCode.find("ctx->f[3] = FPU_RSQRT_S(ctx->f[5], ctx->f[7])") != std::string::npos,
+                     "RSQRT.S should compute fd = fs / sqrt(ft) through the R5900 helper");
+        });
+
+        tc.Run("R5900 DIV.S and COP2 VDIV/VSQRT/VRSQRT call the PS2-semantics helpers", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+
+            // DIV.S used to emit IEEE x/0 = +-Inf inline (AMPLITUDE_RECOMP.md 4 #168).
+            Instruction divS{};
+            divS.opcode = OPCODE_COP1;
+            divS.rs = COP1_S;
+            divS.rt = 2; // ft
+            divS.rd = 1; // fs
+            divS.sa = 0; // fd
+            divS.function = COP1_S_DIV;
+            const std::string divCode = gen.translateInstruction(divS);
+            printGeneratedCode("R5900 DIV.S", divCode);
+            t.IsTrue(divCode.find("ctx->f[0] = FPU_DIV_S(ctx->f[1], ctx->f[2])") != std::string::npos,
+                     "DIV.S should compute fd = fs / ft through FPU_DIV_S");
+            t.IsTrue(divCode.find("INFINITY") == std::string::npos, "DIV.S must not produce an infinity");
+
+            // VRSQRT Q, vf3.y, vf5.x: the old form ignored FS and returned 0 for ft <= 0.
+            Instruction vrsqrt{};
+            vrsqrt.rd = 3; // fs
+            vrsqrt.rt = 5; // ft
+            vrsqrt.vectorInfo.fsf = 1;
+            vrsqrt.vectorInfo.ftf = 0;
+            const std::string rsqrtCode = gen.translateVU_VRSQRT(vrsqrt);
+            printGeneratedCode("COP2 VRSQRT", rsqrtCode);
+            t.IsTrue(rsqrtCode.find("ctx->vu0_vf[3], ctx->vu0_vf[3], _MM_SHUFFLE(0,0,0,1)") != std::string::npos,
+                     "VRSQRT should read fs.fsf");
+            t.IsTrue(rsqrtCode.find("Ps2Cop2Rsqrt(fs, ft)") != std::string::npos, "VRSQRT should call Ps2Cop2Rsqrt");
+
+            Instruction vdiv = vrsqrt;
+            const std::string divQ = gen.translateVU_VDIV(vdiv);
+            t.IsTrue(divQ.find("Ps2Cop2DivQ(fs, ft)") != std::string::npos, "VDIV should call Ps2Cop2DivQ");
+            const std::string sqrtQ = gen.translateVU_VSQRT(vdiv);
+            t.IsTrue(sqrtQ.find("Ps2Cop2SqrtQ(ft)") != std::string::npos, "VSQRT should call Ps2Cop2SqrtQ");
         });
 
         tc.Run("VU CFC2/CTC2 access VI registers directly", [](TestCase& t)
@@ -1211,6 +1475,46 @@ void register_code_generator_tests()
             t.IsTrue(out.find("ctx->vu0_vf[27]") == std::string::npos, "S1 must not use rs(format) as register index");
         });
 
+        tc.Run("VU0 writes to VF00 are discarded", [](TestCase &t) {
+            // VF00 is hardwired to (0, 0, 0, 1). Games use "vaddw.x vf00, vfS, vfTw" purely to set
+            // the MAC flags, and clear memory with "sqc2 $vf0"; writing the register would corrupt
+            // the constant for everything that reads it afterwards.
+            Instruction inst{};
+            inst.opcode = OPCODE_COP2;
+            inst.rs = COP2_CO | 0x8;
+            inst.rt = 3;
+            inst.rd = 3;
+            inst.sa = 0; // destination VF00
+            inst.function = VU0_S1_VADD;
+            inst.vectorInfo.vectorField = 0x8;
+
+            CodeGenerator gen({}, {});
+            const std::string out = gen.translateInstruction(inst);
+            t.IsTrue(out.find("ctx->vu0_vf[0] =") == std::string::npos,
+                     "an arithmetic write to VF00 must not be emitted");
+
+            Instruction load{};
+            load.opcode = OPCODE_LDC2; // lqc2
+            load.rs = 4;
+            load.rt = 0; // into VF00
+            load.simmediate = 0;
+            const std::string loadOut = gen.translateInstruction(load);
+            t.IsTrue(loadOut.find("ctx->vu0_vf[0] =") == std::string::npos,
+                     "lqc2 into VF00 must not be emitted");
+
+            Instruction keep{};
+            keep.opcode = OPCODE_COP2;
+            keep.rs = COP2_CO | 0x8;
+            keep.rt = 3;
+            keep.rd = 3;
+            keep.sa = 2; // an ordinary destination still writes
+            keep.function = VU0_S1_VADD;
+            keep.vectorInfo.vectorField = 0x8;
+            const std::string keepOut = gen.translateInstruction(keep);
+            t.IsTrue(keepOut.find("ctx->vu0_vf[2] =") != std::string::npos,
+                     "writes to other VF registers are unaffected");
+        });
+
         tc.Run("VU0 S1 q/i forms keep mask and use sa as destination", [](TestCase &t) {
             Instruction inst{};
             inst.opcode = OPCODE_COP2;
@@ -1334,6 +1638,33 @@ void register_code_generator_tests()
             t.IsTrue(out.find("ctx->vi[14]") != std::string::npos, "S2 VLQI base VI should come from rd");
             t.IsTrue(out.find("ctx->vu0_vf[6]") != std::string::npos, "S2 VLQI destination VF should come from rt");
             t.IsTrue(out.find("ctx->vi[20]") == std::string::npos, "S2 VLQI must not use rs(format) as VI index");
+        });
+
+        tc.Run("a [patches] hook is called right after its instruction", [](TestCase &t) {
+            // Session 18: runtime-switchable patches (Amplitude's widescreen camera hook).
+            Function func;
+            func.name = "hook_test";
+            func.start = 0xA100;
+            func.end = 0xA10C;
+            func.isRecompiled = true;
+            func.isStub = false;
+
+            CodeGenerator gen({}, {});
+            gen.setPostInstructionHooks({{0xA104u, "ps2HookTest"}});
+            const std::string generated = gen.generateFunction(
+                func, {makeAddiu(0xA100, 8, 0, 1), makeSw(0xA104, 8, 16, 0x160), makeNop(0xA108)}, false);
+            printGeneratedCode("a [patches] hook is called right after its instruction", generated);
+
+            const size_t store = generated.find("ctx->pc = 0xa104u;");
+            const size_t hook = generated.find("ps2HookTest(rdram, ctx, runtime);");
+            const size_t next = generated.find("ctx->pc = 0xa108u;");
+            t.IsTrue(store != std::string::npos && hook != std::string::npos && next != std::string::npos,
+                     "the hooked instruction, the hook call and the next instruction are all emitted");
+            t.IsTrue(store < hook && hook < next, "the hook runs after its instruction and before the next");
+            t.IsTrue(generated.find("void ps2HookTest(uint8_t *, R5900Context *, PS2Runtime *);") != std::string::npos,
+                     "the hook is declared where it is called (no generated-header change)");
+            t.IsTrue(generated.find("ps2HookTest", hook + 1u) == std::string::npos,
+                     "only the configured instruction is hooked");
         });
 
         tc.Run("JAL to known function emits call and check", [](TestCase &t) {
@@ -1553,6 +1884,41 @@ void register_code_generator_tests()
                      "backward internal branch should no longer emit an unconditional cooperative-yield call");
             t.IsTrue(generated.find("goto label_1104;") != std::string::npos,
                      "backward internal branch should still re-enter the in-function label when it keeps the current slice");
+        });
+
+        tc.Run("sign-test branches compare the full 64-bit register", [](TestCase &t) {
+            // libgcc's __adddf3 tests a 64-bit fraction difference with bgez; checking only the low
+            // word flipped the sign whenever bit 31 was set (Amplitude's clock went negative).
+            const std::array<std::pair<uint32_t, uint32_t>, 4> branches = {{
+                {OPCODE_REGIMM, REGIMM_BGEZ},
+                {OPCODE_REGIMM, REGIMM_BLTZ},
+                {OPCODE_BLEZ, 0u},
+                {OPCODE_BGTZ, 0u},
+            }};
+            for (const auto &[opcode, regimm] : branches)
+            {
+                Function func;
+                func.name = "sign_branch";
+                func.start = 0x1300;
+                func.end = 0x130C;
+                func.isRecompiled = true;
+
+                Instruction br{};
+                br.address = 0x1300;
+                br.opcode = opcode;
+                br.rs = 16;
+                br.rt = regimm;
+                br.simmediate = 1;
+                br.isBranch = true;
+                br.hasDelaySlot = true;
+
+                CodeGenerator gen({}, {});
+                const std::string generated = gen.generateFunction(func, {br, makeNop(0x1304), makeNop(0x1308)}, false);
+                t.IsTrue(generated.find("GPR_S64(ctx, 16)") != std::string::npos,
+                         "sign-test branch should read the 64-bit register");
+                t.IsTrue(generated.find("GPR_S32(ctx, 16)") == std::string::npos,
+                         "sign-test branch should not truncate the register to 32 bits");
+            }
         });
 
         tc.Run("branch-likely places delay slot only in taken path", [](TestCase &t) {

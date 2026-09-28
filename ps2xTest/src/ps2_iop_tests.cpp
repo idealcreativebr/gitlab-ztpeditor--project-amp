@@ -1,5 +1,6 @@
 #include "MiniTest.h"
 #include "ps2x/iop/iop_subsystem.h"
+#include "ps2x/iop/host_usbkb.h"
 
 #include <algorithm>
 #include <array>
@@ -405,6 +406,63 @@ void register_ps2_iop_tests()
                         "Fatal Frame profile should expose SDRDRV");
         });
 
+        tc.Run("Amplitude's USB keyboard service answers libusbkb like USBKB.IRX", [](TestCase &t)
+        {
+            // AMPLITUDE_RECOMP.md 4 #169: server 0x80000211, functions edit the request in place.
+            FakeIopHost host;
+            ps2x::iop::IopSubsystem subsystem(host);
+            std::string error;
+            t.IsTrue(subsystem.configure({"SCUS_972.58", 0u, 0u}, &error), "Amplitude profile should configure");
+            t.IsNotNull(findService(subsystem.debugSnapshot(), "USBKB"), "Amplitude profile should register USBKB");
+
+            constexpr uint32_t kSend = 0x1000u, kRecv = 0x2000u;
+            auto call = [&](uint32_t function, uint8_t keyboard, uint8_t arg, uint32_t recvSize) {
+                uint8_t send[16] = {keyboard, arg};
+                host.writeGuest(kSend, send, sizeof(send));
+                host.zeroGuest(kRecv, 256u);
+                ps2x::iop::RpcRequest request{};
+                request.sid = 0x80000211u;
+                request.function = function;
+                request.send.address = kSend;
+                request.send.size = 16u;
+                request.receive.address = kRecv;
+                request.receive.size = recvSize;
+                const ps2x::iop::RpcResult result = subsystem.handleRpc(request);
+                t.IsTrue(result.handled, "USBKB should handle its RPCs");
+                std::array<uint8_t, 16> reply{};
+                host.readGuest(kRecv, reply.data(), reply.size());
+                return reply;
+            };
+
+            auto info = call(1u, 0u, 0u, 144u);
+            t.Equals(info[0], uint8_t{2}, "GetInfo: two keyboards supported");
+            t.Equals(info[1], uint8_t{1}, "GetInfo: one connected");
+            t.Equals(info[2], uint8_t{1}, "GetInfo: keyboard 0 connected");
+            t.Equals(info[3], uint8_t{0}, "GetInfo: keyboard 1 not connected");
+
+            call(6u, 0u, 0u, 16u); // ClearRbuf: nothing left over from other tests
+            auto empty = call(2u, 0u, 0u, 80u);
+            t.Equals(empty[1], uint8_t{0}, "Read with nothing queued reports length 0");
+
+            const uint8_t shiftH[8] = {0x02, 0x00, 0x0B, 0, 0, 0, 0, 0};
+            ps2x::usbkb::pushReport(shiftH);
+            call(5u, 0u, 1u, 16u); // SetLEDMode: auto
+            ps2x::usbkb::setHostLocks(0x02u); // Caps Lock on at the PC
+            auto read = call(2u, 0u, 0u, 80u);
+            t.Equals(read[1], uint8_t{8}, "Read returns the queued 8-byte report");
+            t.Equals(read[2], uint8_t{0x02}, "report byte 0 = modifiers");
+            t.Equals(read[4], uint8_t{0x0B}, "report byte 2 = the key usage");
+            t.Equals(read[0], uint8_t{0x02}, "auto LED mode follows the PC's Caps Lock");
+            t.Equals(call(2u, 0u, 0u, 80u)[1], uint8_t{0}, "the report is consumed once");
+
+            t.Equals(call(2u, 1u, 0u, 80u)[1], uint8_t{0xFF}, "keyboard 1 is not connected");
+
+            ps2x::usbkb::pushReport(shiftH);
+            call(6u, 0u, 0u, 16u);
+            t.Equals(call(2u, 0u, 0u, 80u)[1], uint8_t{0}, "ClearRbuf drops queued reports");
+            ps2x::usbkb::setHostLocks(0u);
+        });
+
         tc.Run("two subsystem instances isolate profile state and reset deterministically", [](TestCase &t)
         {
             FakeIopHost hostA;
@@ -501,6 +559,67 @@ void register_ps2_iop_tests()
                      "the update after PlayStream should report no active records");
             t.Equals(host.readWord(kReceiveAddress + 4u), 2u,
                      "empty response counter should return to the base offset");
+        });
+
+        tc.Run("Amplitude synth acknowledges init, sample uploads and batched commands", [](TestCase &t)
+        {
+            FakeIopHost host;
+            ps2x::iop::IopSubsystem subsystem(host);
+            std::string error;
+            t.IsTrue(subsystem.configure({"SCUS_972.58", 0u, 0u}, &error), "Amplitude profile should configure");
+            t.Equals(subsystem.debugSnapshot().activeProfile, std::string("amplitude-us"),
+                     "Amplitude ELF should select its built-in profile");
+
+            constexpr uint32_t kSynthSid = 0x75433178u;
+            constexpr uint32_t kSendAddress = 0x0800u;
+            constexpr uint32_t kSampleStatus = 0x2000u;
+            constexpr uint32_t kInitStatus = 0x2040u;
+            constexpr uint32_t kBusy = 1u;
+            (void)host.writeGuest(kSampleStatus, &kBusy, sizeof(kBusy));
+            (void)host.writeGuest(kInitStatus, &kBusy, sizeof(kBusy));
+
+            // 'd' init: {sample status, init status, flag}
+            const std::array<uint32_t, 3> init = {kSampleStatus, kInitStatus, 0u};
+            (void)host.writeGuest(kSendAddress, init.data(), sizeof(init));
+            ps2x::iop::RpcRequest request{};
+            request.sid = kSynthSid;
+            request.function = 'd';
+            request.send = {kSendAddress, 12u};
+            t.IsTrue(subsystem.handleRpc(request).handled, "synth init should be handled");
+            t.Equals(host.readWord(kInitStatus), 0u, "init should acknowledge the init status block");
+            t.Equals(host.readWord(kSampleStatus), kBusy, "init should leave the sample status alone");
+
+            // 'q' batch holding one 'i' sample upload: {u32 cmd, u32 len, 8-byte header + 4 data bytes}
+            const std::array<uint32_t, 5> batch = {'i', 12u, 0u, 0u, 0xDEADBEEFu};
+            (void)host.writeGuest(kSendAddress, batch.data(), sizeof(batch));
+            request.function = 'q';
+            request.send = {kSendAddress, sizeof(batch)};
+            t.IsTrue(subsystem.handleRpc(request).handled, "synth batch should be handled");
+            t.Equals(host.readWord(kSampleStatus), 0u, "a batched sample upload should acknowledge the sample status block");
+
+            // 'n' MIDI events: a note-on leaves the effect status busy, an effect-type CC on bus 1 acknowledges it.
+            (void)host.writeGuest(kInitStatus, &kBusy, sizeof(kBusy));
+            const std::array<uint32_t, 2> noteOn = {0x00403C91u, 0u};
+            (void)host.writeGuest(kSendAddress, noteOn.data(), sizeof(noteOn));
+            request.function = 'n';
+            request.send = {kSendAddress, sizeof(noteOn)};
+            (void)subsystem.handleRpc(request);
+            t.Equals(host.readWord(kInitStatus), kBusy, "note events should not acknowledge the effect status");
+
+            const std::array<uint32_t, 2> effectType = {0x00034BB1u, 0u};
+            (void)host.writeGuest(kSendAddress, effectType.data(), sizeof(effectType));
+            request.send = {kSendAddress, sizeof(effectType)};
+            (void)subsystem.handleRpc(request);
+            t.Equals(host.readWord(kInitStatus), 0u, "an effect-type control change should acknowledge the effect status");
+
+            const ps2x::iop::DebugSnapshot snapshot = subsystem.debugSnapshot();
+            const ps2x::iop::DebugService *service = findService(snapshot, "Harmonix synth/softFX");
+            t.IsNotNull(service, "Amplitude profile should expose the Harmonix synth service");
+            if (service)
+            {
+                t.Equals(metricValue(*service, "synth_i"), 1ull, "the batch should dispatch its inner command");
+                t.Equals(metricValue(*service, "acknowledgements"), 3ull, "init, upload and the effect change should each acknowledge once");
+            }
         });
 
         tc.Run("TSNDDRV uses profile checksum bindings without writing invalid ports", [](TestCase &t)
