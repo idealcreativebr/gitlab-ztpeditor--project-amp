@@ -57,10 +57,12 @@ VS 2026**.
    Git will now list `ps2xRuntime/src/runner/register_functions.cpp` as modified. That is expected:
    it is generated code, and it must not be committed.
 
-5. Apply the project's hand edits to the generated code:
+5. Apply the project's hand edits to the generated code, then run the configure command again so
+   CMake picks up the ~13,000 generated files (it lists them when it configures):
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File Amplitude\apply_runner_patches.ps1
+   cmake -S . -B out\build -G "Visual Studio 18 2026" -A x64
    ```
 
 6. Build the game and the tests, then run the tests:
