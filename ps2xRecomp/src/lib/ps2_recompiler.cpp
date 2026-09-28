@@ -916,6 +916,8 @@ namespace ps2recomp
             m_codeGenerator->setBootstrapInfo(m_bootstrapInfo);
             m_codeGenerator->setConfiguredJumpTables(m_config.jumpTables);
             m_codeGenerator->setEmitInstructionComments(true);
+            m_codeGenerator->setPostInstructionHooks(m_config.postInstructionHooks);
+            m_codeGenerator->setJalrIndirectFallback(m_config.jalrIndirectFallback);
 
             fs::create_directories(m_config.outputPath);
 
@@ -1835,6 +1837,12 @@ namespace ps2recomp
             return best;
         };
 
+        std::unordered_set<uint32_t> allFunctionStarts; // stubbed and skipped ones included
+        for (const auto &function : m_functions)
+        {
+            allFunctionStarts.insert(function.start);
+        }
+
         for (const auto &function : m_functions)
         {
             if (!function.isRecompiled || function.isStub || function.isSkipped)
@@ -1867,6 +1875,14 @@ namespace ps2recomp
 
             for (uint32_t target : analysisResult.externalEntryPoints)
             {
+                // A function's own start is never another function's mid-function entry. With the
+                // inner function stubbed, findContainingFunction skips it and an overlapping outer
+                // function (Amplitude: sub_2F7F3C spans 0x2F7F3C-0x2F8EF8 over a dozen small ones)
+                // claimed its start - and the function table then sent calls to the wrong function.
+                if (allFunctionStarts.contains(target))
+                {
+                    continue;
+                }
                 const Function *owner = findContainingFunction(target);
                 if (!owner)
                 {
@@ -1881,6 +1897,84 @@ namespace ps2recomp
                 auto &targets = m_resumeEntryTargetsByOwner[owner->start];
                 targets.push_back(target);
             }
+        }
+
+        if (!m_config.jalrIndirectFallback)
+        {
+            // Without the JALR fallback, a function no longer gets a label on every instruction, and
+            // those labels were also what made a code POINTER into the middle of a known function
+            // work - a callback table entry, a thunk's second entry, a mis-split function whose map
+            // start is a few instructions early (Amplitude: 0x22C988 is sub_22C980 + 8, reached
+            // through a table at 0x40BB9C). So register every address that is taken: 32-bit words in
+            // data sections and lui+addiu/ori pairs in code that point at a decoded instruction
+            // inside a function other than its start. Extra entries only cost a label each.
+            uint32_t textLo = 0xFFFFFFFFu, textHi = 0u;
+            for (const auto &section : m_sections)
+            {
+                if (section.isCode && section.size != 0u)
+                {
+                    textLo = std::min(textLo, section.address);
+                    textHi = std::max(textHi, section.address + section.size);
+                }
+            }
+            std::unordered_map<uint32_t, std::unordered_set<uint32_t>> instructionSets;
+            size_t addressTaken = 0u;
+            auto addTaken = [&](uint32_t value)
+            {
+                if (value < textLo || value >= textHi || (value & 3u) != 0u || allFunctionStarts.contains(value))
+                    return;
+                const Function *owner = findContainingFunction(value);
+                if (!owner || owner->start == value || !owner->isRecompiled || owner->isStub || owner->isSkipped)
+                    return;
+                auto decodedIt = m_decodedFunctions.find(owner->start);
+                if (decodedIt == m_decodedFunctions.end())
+                    return;
+                auto setIt = instructionSets.find(owner->start);
+                if (setIt == instructionSets.end())
+                {
+                    std::unordered_set<uint32_t> addresses;
+                    for (const auto &inst : decodedIt->second)
+                        addresses.insert(inst.address);
+                    setIt = instructionSets.emplace(owner->start, std::move(addresses)).first;
+                }
+                if (!setIt->second.contains(value))
+                    return;
+                m_resumeEntryTargetsByOwner[owner->start].push_back(value);
+                ++addressTaken;
+            };
+            for (const auto &section : m_sections)
+            {
+                if (section.data == nullptr || section.isBSS || section.size < 4u)
+                    continue;
+                if (!section.isCode)
+                {
+                    for (uint32_t offset = 0; offset + 4u <= section.size; offset += 4u)
+                    {
+                        uint32_t word = 0;
+                        std::memcpy(&word, section.data + offset, sizeof(word));
+                        addTaken(word);
+                    }
+                    continue;
+                }
+                uint32_t luiValue[32] = {};
+                bool luiValid[32] = {};
+                for (uint32_t offset = 0; offset + 4u <= section.size; offset += 4u)
+                {
+                    uint32_t word = 0;
+                    std::memcpy(&word, section.data + offset, sizeof(word));
+                    const uint32_t op = word >> 26, rs = (word >> 21) & 31u, rt = (word >> 16) & 31u, imm = word & 0xFFFFu;
+                    if (op == 0x0Fu) // lui
+                    {
+                        luiValue[rt] = imm << 16;
+                        luiValid[rt] = true;
+                    }
+                    else if (op == 0x09u && luiValid[rs]) // addiu
+                        addTaken(luiValue[rs] + static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(imm))));
+                    else if (op == 0x0Du && luiValid[rs]) // ori
+                        addTaken(luiValue[rs] | imm);
+                }
+            }
+            std::cout << "Address-taken mid-function entries: " << addressTaken << std::endl;
         }
 
         size_t totalTargets = 0u;

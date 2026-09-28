@@ -8,10 +8,16 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace ps2recomp
 {
+    // True when the backward edge branchPc -> target closes a spin-wait loop (see the definition).
+    bool isSpinWaitLoop(const std::vector<Instruction> &instructions, uint32_t target, uint32_t branchPc);
+    // Every such branch in one function's decoded instructions.
+    std::unordered_set<uint32_t> findSpinWaitBranches(const std::vector<Instruction> &instructions);
+
     class ControlFlowEmitter
     {
     public:

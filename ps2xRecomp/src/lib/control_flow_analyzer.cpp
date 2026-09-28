@@ -195,6 +195,8 @@ namespace ps2recomp
                 if (jrInst->function == SPECIAL_JALR)
                 {
                     queueResumeEntryTarget(jrInst->address + 8u);
+                    if (!m_jalrIndirectFallback)
+                        continue; // a call: returns to +8, targets another function's start
                 }
 
                 bool foundTable = false;

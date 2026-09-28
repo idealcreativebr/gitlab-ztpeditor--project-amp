@@ -54,6 +54,11 @@ namespace ps2recomp
         void setConfiguredJumpTables(const std::vector<JumpTable> &jumpTables);
         void setResumeEntryTargets(const std::unordered_map<uint32_t, std::vector<uint32_t>> &resumeTargetsByOwner);
         void setEmitInstructionComments(bool emitInstructionComments);
+        // [patches] hooks: a runtime function called right after the instruction at an address
+        // (e.g. a widescreen camera patch that must be switchable at run time).
+        void setPostInstructionHooks(const std::unordered_map<uint32_t, std::string> &hooks);
+        // [general] jalr_indirect_fallback (default true): see ControlFlowAnalyzer::setJalrIndirectFallback.
+        void setJalrIndirectFallback(bool enabled) { m_jalrIndirectFallback = enabled; }
         void setReporter(RecompilerReporter *reporter);
 
         AnalysisResult collectInternalBranchTargets(const Function &function,
@@ -69,6 +74,8 @@ namespace ps2recomp
         const std::vector<Section>& m_sections;
         BootstrapInfo m_bootstrapInfo;
         bool m_emitInstructionComments = true;
+        std::unordered_map<uint32_t, std::string> m_postInstructionHooks;
+        bool m_jalrIndirectFallback = true;
         RecompilerReporter *m_reporter = nullptr;
         std::string m_currentFunctionName;
 

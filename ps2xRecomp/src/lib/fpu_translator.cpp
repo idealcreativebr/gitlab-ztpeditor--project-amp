@@ -53,12 +53,18 @@ namespace ps2recomp
             case COP1_S_MUL:
                 return fmt::format("ctx->f[{}] = FPU_MUL_S(ctx->f[{}], ctx->f[{}]);", fd, fs, ft);
             case COP1_S_DIV:
-                return fmt::format("if (ctx->f[{}] == 0.0f) {{ ctx->fcr31 |= 0x100000; /* DZ flag */ "
-                                   "ctx->f[{}] = copysignf(INFINITY, ctx->f[{}] * 0.0f); }} "
-                                   "else ctx->f[{}] = ctx->f[{}] / ctx->f[{}];",
-                                   ft, fd, fs, fd, fs, ft);
+                // R5900: a zero (or denormal) divisor gives +-FLT_MAX with the sign of fs^ft and
+                // sets D|SD (I|SI for 0/0) - there are no infinities. Was IEEE +-Inf with fs's sign
+                // and a MIPS-generic flag bit (AMPLITUDE_RECOMP.md 4 #168).
+                return fmt::format("ctx->f[{}] = FPU_DIV_S(ctx->f[{}], ctx->f[{}]);", fd, fs, ft);
             case COP1_S_SQRT:
-                return fmt::format("ctx->f[{}] = FPU_SQRT_S(ctx->f[{}]);", fd, fs);
+                // The R5900 encodes SQRT.S as `fd = sqrt(ft)` - the operand is in the FT field,
+                // not FS as on standard MIPS. GCC's inline sqrtf leaves FS as 0 and puts the
+                // argument in $f12, so reading FS took the square root of whatever $f0 held.
+                // In Amplitude that normalised the note-hit beam by |dz| instead of its length,
+                // which is the user-reported green "vertex explosion" (AMPLITUDE_RECOMP.md 4 #135).
+                // FPU_SQRT_S takes |ft| (no NaN on the R5900) and sets I for a negative (4 #168).
+                return fmt::format("ctx->f[{}] = FPU_SQRT_S(ctx->f[{}]);", fd, ft);
             case COP1_S_ABS:
                 return fmt::format("ctx->f[{}] = FPU_ABS_S(ctx->f[{}]);", fd, fs);
             case COP1_S_MOV:
@@ -76,7 +82,10 @@ namespace ps2recomp
             case COP1_S_CVT_W:
                 return fmt::format("{{ int32_t tmp = FPU_CVT_W_S(ctx->f[{}]); std::memcpy(&ctx->f[{}], &tmp, sizeof(tmp)); }}", fs, fd);
             case COP1_S_RSQRT:
-                return fmt::format("ctx->f[{}] = 1.0f / sqrtf(ctx->f[{}]);", fd, fs);
+                // R5900 RSQRT.S is `fd = fs / sqrt(ft)`, not `1 / sqrt(fs)` - same FT-field
+                // convention as SQRT.S above.
+                // Zero ft gives +-FLT_MAX, negative ft uses |ft| (4 #168).
+                return fmt::format("ctx->f[{}] = FPU_RSQRT_S(ctx->f[{}], ctx->f[{}]);", fd, fs, ft);
             case COP1_S_ADDA:
                 return fmt::format("FPU_SET_ACC(ctx, FPU_ADD_S(ctx->f[{}], ctx->f[{}]));", fs, ft);
             case COP1_S_SUBA:

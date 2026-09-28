@@ -1,4 +1,5 @@
 #include "ps2recomp/Emitters/function_emitter.h"
+#include "ps2recomp/Emitters/control_flow_emitter.h"
 #include "ps2recomp/code_generator.h"
 #include "ps2recomp/gif_dma_kick_analyzer.h"
 #include "ps2recomp/instructions.h"
@@ -55,6 +56,7 @@ namespace ps2recomp
         }
 
         CodeGenerator::AnalysisResult analysisResult = cg.collectInternalBranchTargets(function, instructions);
+        analysisResult.spinWaitBranches = findSpinWaitBranches(instructions);
         std::vector<uint32_t> resumeTargets(analysisResult.resumeEntryPoints.begin(),
                                             analysisResult.resumeEntryPoints.end());
         auto resumeIt = cg.m_resumeEntryTargetsByOwner.find(function.start);
@@ -206,9 +208,23 @@ namespace ps2recomp
                     ss << "    " << cg.translateInstruction(inst, memoryHint);
                     if (inst.isMmio)
                     {
-                        ss << " // MMIO: 0x" << std::hex << inst.mmioAddress << std::dec;
+                        if (memoryHint.hasAddress && memoryHint.address != inst.mmioAddress && cg.m_reporter)
+                        {
+                            std::ostringstream msg;
+                            msg << "configured MMIO address 0x" << std::hex << inst.mmioAddress
+                                << " disagrees with the traced address 0x" << memoryHint.address << "; using the traced address";
+                            cg.m_reporter->warningAt("mmio", function.name, inst.address, msg.str());
+                        }
+                        ss << " // MMIO";
                     }
                     ss << "\n";
+                    const auto hookIt = cg.m_postInstructionHooks.find(inst.address);
+                    if (hookIt != cg.m_postInstructionHooks.end())
+                    {
+                        // [patches] hooks: declared at block scope, so no generated header changes.
+                        ss << "    { void " << hookIt->second << "(uint8_t *, R5900Context *, PS2Runtime *); "
+                           << hookIt->second << "(rdram, ctx, runtime); } // hook\n";
+                    }
 
                     updateConstantRegisters(inst, constantRegisters);
                 }

@@ -184,8 +184,11 @@ namespace ps2recomp
         bool patchSyscalls = false;
         bool patchCop0 = true;
         bool patchCache = true;
+        // Unresolved JALR -> every instruction becomes a labelled entry (conservative default).
+        bool jalrIndirectFallback = true;
         std::vector<std::string> skipFunctions;
         std::unordered_map<uint32_t, std::string> patches;
+        std::unordered_map<uint32_t, std::string> postInstructionHooks; // [patches] hooks
         std::vector<std::string> stubImplementations;
         std::unordered_map<uint32_t, uint32_t> mmioByInstructionAddress;
         std::vector<JumpTable> jumpTables;

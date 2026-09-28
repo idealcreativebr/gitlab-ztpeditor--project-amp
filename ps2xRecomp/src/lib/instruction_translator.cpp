@@ -69,14 +69,11 @@ namespace ps2recomp
 
     MemoryAccessHint InstructionTranslator::effectiveMemoryHintFor(const Instruction &inst, const MemoryAccessHint &memoryHint) const
     {
-        MemoryAccessHint effectiveMemoryHint = memoryHint;
-        if (inst.isMmio)
-        {
-            effectiveMemoryHint.hasAddress = true;
-            effectiveMemoryHint.address = inst.mmioAddress;
-        }
-
-        return effectiveMemoryHint;
+        // A configured [mmio] entry only routes the access through runtime Load/Store. Its address is not
+        // trusted: analyzer-generated tables have recorded just the LUI half of LUI/ORI address pairs.
+        // The address comes from constant tracking when it resolves, otherwise from base + offset at runtime.
+        (void)inst;
+        return memoryHint;
     }
 
     std::string InstructionTranslator::translateMemoryRead(const Instruction &inst,
@@ -194,7 +191,8 @@ namespace ps2recomp
         case OPCODE_LHU:
             return fmt::format("SET_GPR_U32(ctx, {}, (uint16_t){});", inst.rt, genRead(16, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
         case OPCODE_LWU:
-            return fmt::format("SET_GPR_U32(ctx, {}, {});", inst.rt, genRead(32, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
+            // Zero-extends to 64 bits; SET_GPR_U32 would sign-extend like LW.
+            return fmt::format("SET_GPR_U64(ctx, {}, (uint64_t){});", inst.rt, genRead(32, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
         case OPCODE_SB:
             return genWrite(8, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("(uint8_t)GPR_U32(ctx, {})", inst.rt)) + ";";
         case OPCODE_SH:
@@ -217,9 +215,17 @@ namespace ps2recomp
                 inst.rt,
                 genWrite(32, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), "bits"));
         case OPCODE_LDC2:
-            return fmt::format("ctx->vu0_vf[{}] = _mm_castsi128_ps({});", inst.rt, genRead(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
+            // LQC2 into VF00 is discarded: the register is hardwired to (0, 0, 0, 1).
+            // LQC2/SQC2 are treated as interlocking: they end a running micro subroutine
+            // (R5900Context::vu0_micro_busy), which is what executing it at the VCALLMS models.
+            if (inst.rt == 0)
+            {
+                return fmt::format("ctx->vu0_micro_busy = 0u; // lqc2 $vf0 - discarded, VF00 is read-only");
+            }
+            return fmt::format("ctx->vu0_micro_busy = 0u; ctx->vu0_vf[{}] = _mm_castsi128_ps({});", inst.rt, genRead(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
         case OPCODE_SDC2:
-            return genWrite(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("_mm_castps_si128(ctx->vu0_vf[{}])", inst.rt)) + ";";
+            return "ctx->vu0_micro_busy = 0u; " +
+                   genWrite(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("_mm_castps_si128(ctx->vu0_vf[{}])", inst.rt)) + ";";
         case OPCODE_DADDI:
             return fmt::format(
                 "{{ int64_t src = (int64_t)GPR_S64(ctx, {}); "

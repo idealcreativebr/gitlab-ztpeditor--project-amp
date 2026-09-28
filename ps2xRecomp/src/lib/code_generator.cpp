@@ -151,6 +151,11 @@ namespace ps2recomp
         }
     }
 
+    void CodeGenerator::setPostInstructionHooks(const std::unordered_map<uint32_t, std::string> &hooks)
+    {
+        m_postInstructionHooks = hooks;
+    }
+
     void CodeGenerator::setEmitInstructionComments(bool emitInstructionComments)
     {
         m_emitInstructionComments = emitInstructionComments;
@@ -260,13 +265,37 @@ namespace ps2recomp
 
     std::string CodeGenerator::translateVUInstruction(const Instruction &inst)
     {
-        return VuTranslator(*this).translate(inst);
+        std::string code = VuTranslator(*this).translate(inst);
+
+        // VF00 is hardwired to (0, 0, 0, 1) and discards writes. Games rely on that: forms like
+        // "vaddw.x vf00, vf03, vf03w" exist only to set the MAC flags, and "sqc2 $vf0, 0(rX)" is a
+        // common way to clear memory. Emitting the write would corrupt the constant for every later
+        // instruction that reads it, so drop the assignment and keep any side effects around it.
+        static const std::string vf00Write = "ctx->vu0_vf[0] = ";
+        for (size_t at = code.find(vf00Write); at != std::string::npos; at = code.find(vf00Write, at))
+        {
+            const size_t end = code.find(';', at);
+            if (end == std::string::npos)
+            {
+                break;
+            }
+            code.erase(at, end + 1 - at);
+        }
+
+        // A macro instruction waits for a running VU0 micro subroutine to finish, so after it
+        // non-interlocked transfers see live registers again (R5900Context::vu0_micro_busy).
+        if (inst.rs >= COP2_CO)
+        {
+            code = "ctx->vu0_micro_busy = 0u; " + code;
+        }
+        return code;
     }
 
     CodeGenerator::AnalysisResult CodeGenerator::collectInternalBranchTargets(
         const Function &function, const std::vector<Instruction> &instructions, const std::vector<Function> *allFunctions)
     {
         ControlFlowAnalyzer analyzer(m_sections, m_configJumpTableTargetsByAddress, m_reporter);
+        analyzer.setJalrIndirectFallback(m_jalrIndirectFallback);
         return analyzer.analyze(function, instructions, allFunctions);
     }
 

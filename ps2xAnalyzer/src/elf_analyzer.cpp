@@ -425,6 +425,7 @@ namespace ps2recomp
                     {
                         // Look for the LUI instruction that sets up the high bits
                         uint32_t baseAddr = 0;
+                        uint32_t luiAddr = 0;
                         for (int i = 1; i <= 5 && static_cast<int>(inst.address) - i * 4 >= static_cast<int>(func.start); i++)
                         {
                             uint32_t prevAddr = inst.address - i * 4;
@@ -438,6 +439,49 @@ namespace ps2recomp
                             if (OPCODE(prevInst) == OPCODE_LUI && RT(prevInst) == inst.rs)
                             {
                                 baseAddr = IMMEDIATE(prevInst) << 16;
+                                luiAddr = prevAddr;
+                                break;
+                            }
+                        }
+
+                        // Replay what happens to the register between the LUI and this access: the low bits
+                        // usually come from an ORI/ADDIU (e.g. lui v0,0x1000; lui a0,...; ori v0,v0,0xD010).
+                        // Anything else that writes the register, or any control flow, makes the address unknown.
+                        for (uint32_t addr = luiAddr + 4u; baseAddr != 0 && addr < inst.address; addr += 4u)
+                        {
+                            uint32_t between = 0;
+                            if (!tryReadWord(m_elfParser.get(), addr, between))
+                            {
+                                baseAddr = 0;
+                                break;
+                            }
+                            const uint32_t op = OPCODE(between);
+                            const bool controlFlow = op == OPCODE_J || op == OPCODE_JAL || op == OPCODE_REGIMM ||
+                                                     (op >= OPCODE_BEQ && op <= OPCODE_BGTZ) ||
+                                                     (op >= OPCODE_BEQL && op <= OPCODE_BGTZL) ||
+                                                     (op == OPCODE_SPECIAL && (FUNCTION(between) == SPECIAL_JR || FUNCTION(between) == SPECIAL_JALR));
+                            if (controlFlow)
+                            {
+                                baseAddr = 0;
+                                break;
+                            }
+                            const bool sameRegisterImmediate = RS(between) == inst.rs && RT(between) == inst.rs;
+                            if (op == OPCODE_ORI && sameRegisterImmediate)
+                            {
+                                baseAddr |= IMMEDIATE(between);
+                                continue;
+                            }
+                            if ((op == OPCODE_ADDIU || op == OPCODE_DADDIU) && sameRegisterImmediate)
+                            {
+                                baseAddr += static_cast<uint32_t>(SIMMEDIATE(between));
+                                continue;
+                            }
+                            const bool writesRt = op != OPCODE_SPECIAL && op != OPCODE_MMI && RT(between) == inst.rs &&
+                                                  !(op >= OPCODE_SB && op <= OPCODE_SW) && op != OPCODE_SD && op != OPCODE_SQ;
+                            const bool writesRd = (op == OPCODE_SPECIAL || op == OPCODE_MMI) && RD(between) == inst.rs;
+                            if (writesRt || writesRd)
+                            {
+                                baseAddr = 0;
                                 break;
                             }
                         }

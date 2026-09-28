@@ -12,6 +12,164 @@
 
 namespace ps2recomp
 {
+    namespace
+    {
+        constexpr uint64_t kHi = 1ull << 32;
+        constexpr uint64_t kLo = 1ull << 33;
+
+        struct SpinOperands
+        {
+            enum Kind { Nop, Load, Alu, Branch, Other } kind = Other;
+            uint64_t reads = 0;  // bit n = GPR n, plus kHi/kLo
+            uint64_t writes = 0;
+        };
+
+        uint64_t gprBit(uint32_t reg) { return reg == 0u ? 0u : (1ull << reg); }
+
+        // Only what a spin-wait may contain: loads, integer ALU ops, nops/SYNC and branches that do
+        // not link. Anything else - a store, call, syscall, MMI or coprocessor op - is Other.
+        SpinOperands spinOperands(const Instruction &inst)
+        {
+            const uint32_t w = inst.raw;
+            const uint32_t op = w >> 26, rs = (w >> 21) & 31u, rt = (w >> 16) & 31u, rd = (w >> 11) & 31u;
+            SpinOperands out;
+            if (w == 0u)
+            {
+                out.kind = SpinOperands::Nop;
+                return out;
+            }
+            switch (op)
+            {
+            case OPCODE_LB: case OPCODE_LH: case OPCODE_LW: case OPCODE_LBU: case OPCODE_LHU:
+            case OPCODE_LWU: case OPCODE_LD: case OPCODE_LQ:
+                out = {SpinOperands::Load, gprBit(rs), gprBit(rt)};
+                return out;
+            case OPCODE_ADDI: case OPCODE_ADDIU: case OPCODE_SLTI: case OPCODE_SLTIU: case OPCODE_ANDI:
+            case OPCODE_ORI: case OPCODE_XORI: case OPCODE_DADDI: case OPCODE_DADDIU:
+                out = {SpinOperands::Alu, gprBit(rs), gprBit(rt)};
+                return out;
+            case OPCODE_LUI:
+                out = {SpinOperands::Alu, 0u, gprBit(rt)};
+                return out;
+            case OPCODE_BEQ: case OPCODE_BNE: case OPCODE_BEQL: case OPCODE_BNEL:
+                out = {SpinOperands::Branch, gprBit(rs) | gprBit(rt), 0u};
+                return out;
+            case OPCODE_BLEZ: case OPCODE_BGTZ: case OPCODE_BLEZL: case OPCODE_BGTZL:
+                out = {SpinOperands::Branch, gprBit(rs), 0u};
+                return out;
+            case OPCODE_REGIMM:
+                if (rt == REGIMM_BLTZ || rt == REGIMM_BGEZ || rt == REGIMM_BLTZL || rt == REGIMM_BGEZL)
+                    out = {SpinOperands::Branch, gprBit(rs), 0u};
+                return out;
+            case OPCODE_SPECIAL:
+                switch (w & 0x3Fu)
+                {
+                case SPECIAL_SYNC:
+                    out.kind = SpinOperands::Nop;
+                    return out;
+                case SPECIAL_SLL: case SPECIAL_SRL: case SPECIAL_SRA: case SPECIAL_DSLL: case SPECIAL_DSRL:
+                case SPECIAL_DSRA: case SPECIAL_DSLL32: case SPECIAL_DSRL32: case SPECIAL_DSRA32:
+                    out = {SpinOperands::Alu, gprBit(rt), gprBit(rd)};
+                    return out;
+                case SPECIAL_MFHI:
+                    out = {SpinOperands::Alu, kHi, gprBit(rd)};
+                    return out;
+                case SPECIAL_MFLO:
+                    out = {SpinOperands::Alu, kLo, gprBit(rd)};
+                    return out;
+                case SPECIAL_MOVZ: case SPECIAL_MOVN: // keep rd when not taken, so rd is read too
+                    out = {SpinOperands::Alu, gprBit(rs) | gprBit(rt) | gprBit(rd), gprBit(rd)};
+                    return out;
+                case SPECIAL_SLLV: case SPECIAL_SRLV: case SPECIAL_SRAV: case SPECIAL_DSLLV: case SPECIAL_DSRLV:
+                case SPECIAL_DSRAV: case SPECIAL_ADD: case SPECIAL_ADDU: case SPECIAL_SUB: case SPECIAL_SUBU:
+                case SPECIAL_AND: case SPECIAL_OR: case SPECIAL_XOR: case SPECIAL_NOR: case SPECIAL_SLT:
+                case SPECIAL_SLTU: case SPECIAL_DADD: case SPECIAL_DADDU: case SPECIAL_DSUB: case SPECIAL_DSUBU:
+                    out = {SpinOperands::Alu, gprBit(rs) | gprBit(rt), gprBit(rd)};
+                    return out;
+                default:
+                    return out;
+                }
+            default:
+                return out;
+            }
+        }
+
+        uint32_t spinBranchTarget(const Instruction &inst)
+        {
+            return inst.address + 4u + (static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(inst.raw & 0xFFFFu))) << 2);
+        }
+    }
+
+    // A spin-wait (session 17): the loop body [target, branch + delay slot] is straight-line code
+    // whose other branches can only leave the loop, holding nothing but loads, integer ALU ops, nops
+    // and SYNC, with NO LOOP-CARRIED REGISTER - everything it reads before writing is never written
+    // in it. Each pass therefore recomputes the same values from the same inputs, and only a change
+    // to memory made outside the loop (an interrupt handler, DMA, another thread) can end it. That
+    // is what lets the runtime skip EE cycles through it instead of spinning them off one pass at a
+    // time. Amplitude has 36; the hot one is its vsync wait at 0x211348. List walks and counters
+    // fail the loop-carried test.
+    bool isSpinWaitLoop(const std::vector<Instruction> &instructions, uint32_t target, uint32_t branchPc)
+    {
+        if (target > branchPc || branchPc - target > 64u)
+            return false;
+        std::vector<const Instruction *> body;
+        for (const Instruction &inst : instructions)
+        {
+            if (inst.address >= target && inst.address <= branchPc + 4u)
+                body.push_back(&inst);
+        }
+        std::sort(body.begin(), body.end(), [](const Instruction *a, const Instruction *b)
+                  { return a->address < b->address; });
+        if (body.size() != (branchPc + 4u - target) / 4u + 1u)
+            return false;
+
+        std::vector<SpinOperands> ops;
+        uint64_t writtenAnywhere = 0u;
+        bool hasLoad = false;
+        for (const Instruction *inst : body)
+        {
+            const SpinOperands operands = spinOperands(*inst);
+            if (operands.kind == SpinOperands::Other)
+                return false;
+            if (operands.kind == SpinOperands::Branch && inst->address != branchPc)
+            {
+                if (inst->address == branchPc + 4u)
+                    return false; // a branch in the delay slot
+                const uint32_t exit = spinBranchTarget(*inst);
+                if (exit >= target && exit <= branchPc + 4u)
+                    return false; // control flow inside the body
+            }
+            hasLoad = hasLoad || operands.kind == SpinOperands::Load;
+            writtenAnywhere |= operands.writes;
+            ops.push_back(operands);
+        }
+        if (!hasLoad)
+            return false;
+
+        uint64_t written = 0u;
+        for (const SpinOperands &operands : ops)
+        {
+            if ((operands.reads & writtenAnywhere & ~written) != 0u)
+                return false; // loop-carried
+            written |= operands.writes;
+        }
+        return true;
+    }
+
+    std::unordered_set<uint32_t> findSpinWaitBranches(const std::vector<Instruction> &instructions)
+    {
+        std::unordered_set<uint32_t> branches;
+        for (const Instruction &inst : instructions)
+        {
+            if (spinOperands(inst).kind != SpinOperands::Branch)
+                continue;
+            const uint32_t target = spinBranchTarget(inst);
+            if (target <= inst.address && isSpinWaitLoop(instructions, target, inst.address))
+                branches.insert(inst.address);
+        }
+        return branches;
+    }
+
     ControlFlowEmitter::ControlFlowEmitter(CodeGenerator &generator,
                                            const Instruction &branchInst,
                                            const Instruction &delaySlot,
@@ -177,7 +335,8 @@ namespace ps2recomp
         m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, target);
         if (target <= sourcePc && !isCallLikeEdge())
         {
-            m_ss << fmt::format("{}if (runtime->eeCheckpointDue()) {{\n", indent);
+            const bool spin = m_analysisResult.spinWaitBranches.contains(sourcePc);
+            m_ss << fmt::format("{}if (runtime->{}()) {{\n", indent, spin ? "eeSpinCheckpoint" : "eeCheckpointDue");
             m_ss << fmt::format("{}    return;\n", indent);
             m_ss << fmt::format("{}}}\n", indent);
         }
@@ -406,10 +565,10 @@ namespace ps2recomp
             return fmt::format("GPR_U64(ctx, {}) != GPR_U64(ctx, {})", rsReg, rtReg);
         case OPCODE_BLEZ:
         case OPCODE_BLEZL:
-            return fmt::format("GPR_S32(ctx, {}) <= 0", rsReg);
+            return fmt::format("GPR_S64(ctx, {}) <= 0", rsReg);
         case OPCODE_BGTZ:
         case OPCODE_BGTZL:
-            return fmt::format("GPR_S32(ctx, {}) > 0", rsReg);
+            return fmt::format("GPR_S64(ctx, {}) > 0", rsReg);
         case OPCODE_REGIMM:
             switch (m_branchInst.rt)
             {
@@ -417,12 +576,12 @@ namespace ps2recomp
             case REGIMM_BLTZL:
             case REGIMM_BLTZAL:
             case REGIMM_BLTZALL:
-                return fmt::format("GPR_S32(ctx, {}) < 0", rsReg);
+                return fmt::format("GPR_S64(ctx, {}) < 0", rsReg);
             case REGIMM_BGEZ:
             case REGIMM_BGEZL:
             case REGIMM_BGEZAL:
             case REGIMM_BGEZALL:
-                return fmt::format("GPR_S32(ctx, {}) >= 0", rsReg);
+                return fmt::format("GPR_S64(ctx, {}) >= 0", rsReg);
             default:
                 return "false";
             }

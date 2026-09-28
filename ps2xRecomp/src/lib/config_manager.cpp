@@ -64,6 +64,8 @@ namespace ps2recomp
             config.patchSyscalls = toml::find_or<bool>(general, "patch_syscalls", config.patchSyscalls);
             config.patchCop0 = toml::find_or<bool>(general, "patch_cop0", config.patchCop0);
             config.patchCache = toml::find_or<bool>(general, "patch_cache", config.patchCache);
+            config.jalrIndirectFallback =
+                toml::find_or<bool>(general, "jalr_indirect_fallback", config.jalrIndirectFallback);
 
             if (general.contains("stubs") && general.at("stubs").is_array())
             {
@@ -122,6 +124,27 @@ namespace ps2recomp
                                 config.patches[address] = valueStream.str();
                             }
                         }
+                    }
+                }
+
+                // hooks = [{ address = 0x..., function = "name" }]: generated code calls
+                // `void name(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)` right after the
+                // instruction at `address` - a patch the runtime can switch on and off.
+                if (patches.contains("hooks") && patches.at("hooks").is_array())
+                {
+                    for (const auto &hook : toml::find(patches, "hooks").as_array())
+                    {
+                        if (!hook.contains("address") || !hook.contains("function"))
+                            continue;
+                        const auto &addressValue = hook.at("address");
+                        uint32_t address = 0;
+                        if (addressValue.is_string())
+                            address = std::stoul(toml::find<std::string>(hook, "address"), nullptr, 0);
+                        else if (addressValue.is_integer())
+                            address = static_cast<uint32_t>(toml::find<int64_t>(hook, "address"));
+                        else
+                            continue;
+                        config.postInstructionHooks[address] = toml::find<std::string>(hook, "function");
                     }
                 }
             }
