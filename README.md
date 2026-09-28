@@ -1,184 +1,83 @@
-> **About this fork: Project Amp.** This copy of PS2Recomp carries *Project Amp*, a native Windows
-> recompilation of Amplitude (PS2, 2003), plus the recompiler and runtime fixes it needed. See
-> [Amplitude/README.md](Amplitude/README.md) for what it is and how to build it from your own disc.
-> It contains no game data. The original PS2Recomp README follows.
+# Project Amp
 
----
+**Amplitude** (Harmonix, 2003) for PlayStation 2, running natively on Windows.
 
-## PS2Recomp: PlayStation 2 Static Recompiler (Experimental)
+Project Amp is a *static recompilation*: the game's PS2 program is translated into C++ ahead of
+time and compiled into a Windows application, alongside a runtime that stands in for the console's
+hardware (graphics, sound, video, controllers, memory card, disc, network). It is built with
+[PS2Recomp](https://github.com/ran-j/PS2Recomp), the PlayStation 2 static recompiler by ran-j and
+contributors.
 
-[![Discord](https://img.shields.io/badge/Discord-Join%20Server-5865F2?logo=discord&logoColor=white)](https://discord.gg/JQ8mawxUEf)
+> **You need your own copy of Amplitude (USA, SCUS-97258):** the disc in a DVD drive, or an `.iso`
+> made from it. This project contains no game data: no music, graphics, video, or game code.
 
-Also check our [WIKI](https://github.com/ran-j/PS2Recomp/wiki)
+## Features
 
+- **Play from your own disc or an ISO.** The first start plays like a console (Sony logo, intro
+  movie). After that, a launcher opens with the game already waiting at its title screen.
+- **Sharper picture:** internal resolution up to 8x, 16:9 widescreen, and windowed, borderless or
+  exclusive fullscreen modes.
+- **Smooth, responsive play:** VSync locked to your display (60 to 240 Hz, aware of G-SYNC/FreeSync
+  panels), and 1 kHz controller polling.
+- **The original sound:** the PS2's sound chip and Harmonix's synth are modelled register by
+  register, with reverb and effects. Levels and timing are checked against PCSX2.
+- **Online play** through the PS Rewired revival service.
+- **Controllers:** PlayStation, Xbox, Switch Pro and most others, with rumble and remapping. The PC
+  keyboard acts as the PS2's USB keyboard for typing names and chat.
+- **Bring your saves** from PCSX2 memory cards and from real-PS2 formats (MemCard PRO, SD2PSX, Open
+  PS2 Loader, `.psu`, `.max`, `.cbs`, `.sps`/`.xps`, `.psv`).
+- **A settings menu (F1)** for display, audio, controls, and the game's own cheats.
 
-This project statically recompiles PS2 ELF binaries into C++ and provides a runtime to execute the generated code.
+## Download and play
 
-### Modules
+Get the latest build from **[Releases](https://gitlab.com/ztpeditor/project-amp/-/releases)**:
 
-* `ps2xAnalyzer`: scans ELF/functions and writes TOML config (`stubs`, `skip`, instruction patches).
-* `ps2xRecomp`: reads TOML + ELF, decodes R5900 instructions, and generates C++ output.
-* `ps2xRuntime`: hosts memory, function registration, syscall dispatch, and hardware stubs.
-* `ps2xIOP`: portable, instance-owned IOP HLE services, game profiles, and the C plugin ABI.
+- `Project-Amp-<version>-Setup.exe`: an installer. Saves and settings go to `%APPDATA%\Project Amp`.
+- `Project-Amp-<version>.zip`: portable. Unzip anywhere; saves stay in its `userdata` folder.
 
-### Features
+**Requirements:** Windows 10 or 11 (64-bit), a graphics card with OpenGL 3.3, and your Amplitude
+(USA) disc or ISO. A controller is recommended.
 
-* Translates MIPS R5900 instructions to C++ code
-* PS2-specific MMI and VU0 macro support.
-* Single-file or multi-file output.
-* Configurable stubs, skips, and instruction patches.
-* Instruction-driven syscall handling.
+**First start:** pick your DVD drive or your `.iso`. **F1** opens the settings, **Alt+Enter**
+toggles fullscreen, and **Esc** quits (it asks first). The `README.txt` included with the download
+covers everything else, from save import to troubleshooting.
 
-### How It Works
-PS2Recomp works by:
+## Build from source
 
-* Parsing a PS2 ELF file to extract functions, symbols, and relocations
-* Decoding the MIPS R5900 instructions in each function
-* Translating those instructions to equivalent C++ code
-* Generating a runtime that can execute the recompiled code
+The build also needs your own disc: it reads the game's executable (`SCUS_972.58`) and generates
+the game code on your machine. You need Windows, Visual Studio 2026 with C++, CMake and Python 3.12.
+The first full build takes about 20 minutes.
 
-The translated code is very literal, with each MIPS instruction mapping to a C++ operation. For example, `addiu $r4, $r4, 0x20` becomes `ctx->r4 = ADD32(ctx->r4, 0X20);`.
+**Step-by-step guide: [Amplitude/README.md](Amplitude/README.md)**
 
-### Current Behavior
+## How it works
 
-* `stubs` entries generate wrappers that call known runtime syscall/stub handlers by name.
-* `stubs` also supports address bindings with `handler@0xADDRESS` for stripped games (for example `sceCdRead@0x00123456`).
-* Address bindings also support generic return handlers for triage: `ret0`, `ret1`, `reta0`.
-* Recompiler now tries relocation-symbol auto-binding at callsites (`J/JAL`) before raw address dispatch; when relocation symbol is known (for example `sceCdRead`), it can call runtime handlers without manual address mapping.
-* Recompiler discovers additional internal static entry targets and emits `entry_...` wrappers for those addresses.
-* For unresolved static `J/JAL` sites, generated code falls back to `runtime->lookupFunction(0x...)`.
-* `skip` entries are not recompiled and generate explicit `ps2_stubs::TODO_NAMED(...)` wrappers.
-* Recompiled `SYSCALL` now calls `runtime->handleSyscall(...)` with the encoded syscall immediate.
-* Runtime syscall dispatch tries encoded syscall ID first, then falls back to `$v1`.
+| Part | What it does |
+|---|---|
+| `ps2xRecomp` | Translates the game's main-CPU (MIPS R5900) code into C++: about 13,000 functions, generated from your disc |
+| `Amplitude/tools` | Translates the game's VU1 vector-unit microcode into native SIMD code, plus analysis tools |
+| `ps2xRuntime` | The runtime: GS graphics (CPU and GPU renderers), VIF/GIF, IPU video, the SPU2 sound chip and Harmonix synth, disc access, saves, settings, launcher |
+| `ps2xIOP` | The I/O processor's services: the synth, online networking, memory card, USB keyboard |
+| `Amplitude/` | This game's recompiler configuration, the hand edits to generated code (as patches), scripts and release packaging |
 
-### Requirements
+## Credits
 
-* CMake 3.20+
-* C++20 compiler (currently tested mainly with MSVC)
-* SSE4/AVX host support for some vector paths
+- **[PS2Recomp](https://github.com/ran-j/PS2Recomp)** by ran-j and contributors: the static
+  recompiler and runtime foundation this port is built on. Its original README is in
+  [PS2RECOMP_README.md](PS2RECOMP_README.md).
+- **References for how the PS2 behaves:** PCSX2, DuckStation (whose sound envelope code Project Amp
+  uses under GPL-3.0), Martin Korth's psx-spx documentation, mymc/mymcplus for the save formats,
+  and Near, nocash and Ryphecha for the sound interpolation formula.
+- **[PS Rewired](https://psrewired.com)**, the revival service that keeps Amplitude's online mode
+  alive.
+- **Libraries:** raylib, GLFW, SDL, Dear ImGui, rlImGui, FFmpeg and others. The full list with
+  licenses is in [Amplitude/release/THIRD_PARTY_NOTICES.txt](Amplitude/release/THIRD_PARTY_NOTICES.txt).
 
-### Build
+## License
 
-```bash
-git clone --recurse-submodules https://github.com/ran-j/PS2Recomp.git
-cd PS2Recomp
+Project Amp is free software under the GNU General Public License v3 (see [LICENSE](LICENSE)),
+like PS2Recomp.
 
-cmake -S . -B out/build
-cmake --build out/build --config Debug
-```
-
-### Usage
-
-Preferred workflow for retail or stripped games:
-
-1. Open the ELF in Ghidra.
-2. Run `ps2xRecomp/tools/ghidra/ExportPS2Functions.java`.
-3. Use the exported TOML and CSV map.
-4. Recompile with the exported TOML:
-
-```bash
-./ps2_recomp config.toml
-```
-
-Fallback workflow for quick local experiments or ELFs with debug symbol :
-
-```bash
-./ps2_analyzer your_game.elf config.toml
-```
-
-Use this only when you do not have a Ghidra project yet. The native analyzer is faster to start, but it is less accurate on stripped retail games and more likely to miss internal callable entry points.
-
-See the [Ghidra Workflow](ps2xAnalyzer/Readme.md#3-ghidra-integration-for-retail-and-stripped-games-preferred) for the recommended path.
-
-Then build generated output and link with `ps2xRuntime`.
-
-### Configuration
-
-Main fields in `config.toml`:
-
-* `general.input`: source ELF path.
-* `general.ghidra_output`: recommended function map CSV exported from Ghidra.
-* `general.output`: generated C++ output folder.
-* `general.single_file_output`: one combined cpp or one file per function.
-* `general.low_memory_mode`: reduce peak output-generation memory by avoiding retained disassembly strings and forcing serial output generation. Generated instruction comments are still emitted; disassembly text is produced while writing each output file instead of being kept in memory.
-* `general.output_worker_threads`: number of output-generation workers (clamped to nproc * 2). A positive value uses exactly that many workers. `0` uses `nproc - 1` when at least two hardware threads are available, otherwise serial output generation. `1` forces serial output generation.
-* `general.patch_syscalls`: apply configured patches to `SYSCALL` instructions (`false` recommended).
-* `general.patch_cop0`: apply configured patches to COP0 instructions.
-* `general.patch_cache`: apply configured patches to CACHE instructions.
-* `general.stubs`: names to force as stubs. Also accepts `handler@0xADDRESS` to bind a stripped function address directly to a runtime syscall/stub handler. Includes generic handlers `ret0`, `ret1`, `reta0`.
-* `general.skip`: names to force as skipped wrappers.
-* `patches.instructions`: raw instruction replacements by address.
-
-Address binding for stripped ELFs:
-
-* Use `handler@0xADDRESS` inside `general.stubs` to map a stripped function start directly to a runtime handler.
-* Example: `sceCdRead@0x00123456` binds function start `0x00123456` to `ps2_stubs::sceCdRead(...)`.
-* Generic temporary handlers are available: `ret0@0xADDR`, `ret1@0xADDR`, `reta0@0xADDR`.
-* Before manual binding, prefer recompilation from a Ghidra-exported TOML/CSV first. The extra boundaries and synthetic entry points are usually more important than manual early triage.
-* The address must be the function start in that exact ELF build.
-* Addresses are not portable across different games/regions/builds.
-* The handler name must exist in runtime call lists (`PS2_SYSCALL_LIST` or `PS2_STUB_LIST`).
-
-Example:
-
-```toml
-# stripped function binding by address:
-stubs = ["sceCdRead@0x00123456", "SifLoadModule@0x00127890"]
-# temporary return handlers:
-stubs = ["ret0@0x001D9410", "ret1@0x001D5BC8", "reta0@0x0024B7C0"]
-# mixed example:
-stubs = ["printf", "sceCdRead@0x00123456", "SifLoadModule@0x00127890"] 
-```
-
-### Runtime
-
-To execute the recompiled code.
-
-`ps2xRuntime` currently provides:
-
-* Guest memory model and function dispatch table.
-* Some syscall dispatcher with common kernel IDs.
-* Basic GS/VU/file/system stubs.
-* Foundation to expand and port your game.
-* `ps2xIOP` profile selection and optional `.dll`/`.so` discovery for game-specific IOP HLE.
-
-See [IOP HLE profiles and plugins](ps2xIOP/README.md) for the service boundary and external plugin workflow.
-
-### Game Override Hooks
-
-Game overrides are runtime-side, build-scoped patch modules.
-
-A game override is C++ code that runs during `loadELF` and can replace EE function bindings by address for one specific game build. IOP RPC/DMA behavior belongs in a `ps2xIOP` profile instead. This is separate from recompilation output and separate from global runtime stubs/syscalls.
-
-API:
-
-* Header: `ps2xRuntime/include/game_overrides.h`
-* Register macro: `PS2_REGISTER_GAME_OVERRIDE(name, elfName, entry, crc32, applyFn)`
-* Direct bind helper: `ps2_game_overrides::bindAddressHandler(runtime, addr, "handler")`
-
-Use Game Override modules when:
-
-* You need per-game/per-build routing or patches without polluting global behavior.
-* You need to bind many addresses, or install custom replacement logic for a specific title.
-
-#### Recommended Iteration Loop
-
-1. Run with minimal config and no aggressive skipping.
-2. Fix hard blockers first (`function not found`, syscall TODO, critical IO stubs).
-3. Use temporary return stubs only to classify call importance.
-4. Promote temporary fixes to real implementations.
-5. Move per-game hacks into game overrides keyed by ELF metadata.
-6. Re-test from cold boot after each batch.
-
-### Limitations
-
-* Graphics Synthesizer and other hardware components need external implementation
-* VU1 microcode is not complete.
-* Hardware emulation is partial and many paths are stubbed.
-
-###  Acknowledgments
-
-* Inspired by N64Recomp
-* Uses ELFIO for ELF parsing
-* Uses toml11 for TOML parsing
-* Uses fmt for string formatting
+*Amplitude* is © 2003 Sony Computer Entertainment America / Harmonix Music Systems. Project Amp is an
+unofficial fan project, not affiliated with or endorsed by Sony Interactive Entertainment or
+Harmonix. "PlayStation" and "PS2" are trademarks of Sony Interactive Entertainment Inc.

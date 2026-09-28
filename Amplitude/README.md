@@ -1,18 +1,10 @@
-# Project Amp
+# Building Project Amp from your own disc
 
-Project Amp runs **Amplitude** (Harmonix, 2003, PlayStation 2, USA `SCUS-97258`) natively on
-Windows. It is a *static recompilation* built on [PS2Recomp](https://github.com/ran-j/PS2Recomp):
-the game's MIPS code is translated to C++ ahead of time and compiled into a Windows program, and
-this repository adds everything the game needs around it. That covers graphics (CPU and GPU GS
-backends, internal resolution, widescreen), the Harmonix synth and a register-level SPU2 with
-reverb, VU1 recompilation, video playback, online play, disc/ISO and memory-card handling, save
-import, the launcher and the settings menus.
+This is the step-by-step build guide. For what Project Amp is, see the [front page](../README.md).
 
-## This repository contains no game data
-
-It holds no disc image, no game executable, no music and no code generated from the game. To build
-or play you need **your own copy of Amplitude (USA)**. The build reads the game's executable from
-your disc and generates the game code on your own machine.
+The repository holds no game data and no code generated from the game. The build reads the game's
+executable from **your own copy of Amplitude (USA, `SCUS-97258`)** and generates the game code on
+your machine.
 
 ## Requirements
 
@@ -94,24 +86,8 @@ Amplitude\make_release.ps1 -Zip              # Amplitude\dist\Project-Amp-<versi
 Amplitude\make_release.ps1 -Zip -Installer   # also a Setup.exe (needs Inno Setup 7)
 ```
 
-## Repository layout
+## Helper scripts
 
-| Folder | What it is |
-|---|---|
-| `ps2xRecomp/` | The recompiler (EE MIPS -> C++), with this project's fixes (spin-wait detection, hooks, FPU semantics, ...) |
-| `ps2xRuntime/` | The runtime: kernel and syscalls, GS (CPU and GPU backends), VU1 (interpreter and recompiled overlays), VIF/GIF, IPU/MPEG, SPU2 mixer and the Harmonix synth, disc, saves, settings, menus and the launcher |
-| `ps2xIOP/` | IOP services: synth/softFX, ezNet, USB keyboard, host networking |
-| `ps2xTest/` | Unit tests |
-| `Amplitude/` | The game's recompiler config (`amplitude_ida.toml`, the `amp_ida.csv` function map), the hand-edit patches, Python analysis tools, test and profiling scripts, and the release packaging |
-
-Many helper scripts in `Amplitude/` were written for the author's machine and contain its paths
-(for example `G:\Coding\PS2Recomp` or a Visual Studio Enterprise install). Adjust them before use.
-
-## License
-
-GPL-3.0, like PS2Recomp (see `LICENSE`). Third-party components and their licenses are listed in
-`Amplitude/release/THIRD_PARTY_NOTICES.txt` and `Amplitude/release/licenses/`. The SPU2 envelope
-follows DuckStation's (GPL-3.0).
-
-*Amplitude* is a trademark of its owners (Harmonix / Sony Interactive Entertainment). This project
-is not affiliated with or endorsed by them.
+Many helper scripts in `Amplitude/` (test runs, profiling, comparisons against PCSX2) were written
+for the author's machine and contain its paths (for example `G:\Coding\PS2Recomp` or a Visual Studio
+Enterprise install). Adjust them before use. `ps2x_tests` runs the unit tests (`ps2xTest/`).
