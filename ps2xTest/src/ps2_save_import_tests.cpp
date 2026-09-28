@@ -400,8 +400,8 @@ void register_ps2_save_import_tests()
         tc.Run("names Windows cannot store are refused", [](TestCase &t)
         {
             t.IsTrue(ps2save::isSafeName("BASCUS-97258freqs"), "save folder");
-            t.IsTrue(ps2save::isSafeName("fat`b0y.frq"), "a profile with a backtick");
-            t.IsTrue(ps2save::isSafeName("Quick Burna Vol.1.x"), "spaces and dots");
+            t.IsTrue(ps2save::isSafeName("rock`n.frq"), "a profile with a backtick");
+            t.IsTrue(ps2save::isSafeName("My Remix Vol.1.x"), "spaces and dots");
             t.IsFalse(ps2save::isSafeName(".."), "..");
             t.IsFalse(ps2save::isSafeName("a/b"), "separator");
             t.IsFalse(ps2save::isSafeName("..\\evil"), "backslash");

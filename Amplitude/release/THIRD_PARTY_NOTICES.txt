@@ -64,7 +64,7 @@ You may replace them with your own build of FFmpeg 7.1 (the same library version
 ACKNOWLEDGEMENTS
 ----------------
 The references for how the PlayStation 2 behaves and for the save formats; parts of Project
-Freq follow their implementations (all GPL-3.0-compatible):
+Amp follow their implementations (all GPL-3.0-compatible):
   PCSX2 (GPL-3.0-or-later) - the SPU2 mixer, reverb and envelope, the IPU, the FPU rules.
   DuckStation - the SPU envelope (above).
   Martin Korth's no$psx / psx-spx hardware documentation.
