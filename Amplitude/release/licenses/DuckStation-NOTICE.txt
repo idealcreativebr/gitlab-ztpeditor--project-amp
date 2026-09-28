@@ -1,0 +1,11 @@
+DuckStation - https://github.com/stenzek/duckstation
+SPDX-FileCopyrightText: 2019-2024 Connor McLaughlin <stenzek@gmail.com>
+SPDX-License-Identifier: (GPL-3.0 OR CC-BY-NC-ND-4.0)
+
+Project Amp's SPU2 envelope stepper (PS2AudioMixer::Envelope, ps2xRuntime/src/lib/ps2_audio_mixer.cpp)
+follows DuckStation's SPU::VolumeEnvelope::Reset/Tick in src/core/spu.cpp as published at commit
+aa955b8ae28314ae061613f0ddf13183a98aca03 (2023-12-23), when that file was licensed
+"GPL-3.0 OR CC-BY-NC-ND-4.0" and the DuckStation repository under the GNU GPL, version 3.
+
+Project Amp uses it under the GNU General Public License, version 3: see GPL-3.0.txt.
+(Later DuckStation releases are licensed CC-BY-NC-ND-4.0 only; nothing from them is used.)

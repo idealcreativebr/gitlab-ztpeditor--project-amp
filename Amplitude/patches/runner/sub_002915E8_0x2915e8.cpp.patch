@@ -1,0 +1,48 @@
+diff --git a/sub_002915E8_0x2915e8.cpp b/sub_002915E8_0x2915e8.cpp
+--- a/sub_002915E8_0x2915e8.cpp
++++ b/sub_002915E8_0x2915e8.cpp
+@@ -7,6 +7,14 @@
+ #include "ps2_syscalls.h"
+ #include "ps2_stubs.h"
+ 
++// TEMP probe (session 8), see [ctrlset] below.
++#include <cstdio>
++#include <cstdlib>
++static const bool s_ctrlsetOn = []() {
++    const char *value = std::getenv("PS2X_CTRLSET");
++    return value != nullptr && *value != '0' && *value != 0;
++}();
++
+ #ifdef PS2_FUNCTION_LOG_TRACKER
+ #include "ps2_log.h"
+ #endif
+@@ -20,6 +28,29 @@ void sub_002915E8_0x2915e8(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
+ 
+     ctx->pc = 0x2915e8u;
+ 
++    if (s_ctrlsetOn)
++    { // TEMP probe (session 8): who sets up this linear map, and with what?
++        // $ra alone does not discriminate - every configuration arrives through the same virtual in
++        // sub_1E4330 - so scan the guest stack for words that look like .text addresses. Those are
++        // the frames that led here, the same trick PS2X_MISSING_DUMP uses for a bad branch.
++        char frames[240];
++        unsigned int used = 0u;
++        const uint32_t sp = GPR_U32(ctx, 29) & 0x01FFFFFFu;
++        for (uint32_t offset = 0u; offset < 0x180u && used + 12u < sizeof(frames); offset += 4u)
++        {
++            const uint32_t word = READ32(sp + offset);
++            if (word >= 0x00100000u && word < 0x003AB970u && (word & 3u) == 0u)
++                used += (unsigned)std::snprintf(frames + used, sizeof(frames) - used, " %X", word);
++        }
++        frames[used] = 0;
++        std::fprintf(stderr, "[ctrlset] this=0x%08X y0=%g y1=%g x0=%g x1=%g ra=0x%08X stack=%s\n",
++                     (unsigned)(GPR_U32(ctx, 4) & 0x01FFFFFFu),
++                     (double)ctx->f[12], (double)ctx->f[13],
++                     (double)ctx->f[14], (double)ctx->f[15],
++                     (unsigned)GPR_U32(ctx, 31), frames);
++        std::fflush(stderr);
++    }
++
+     // 0x2915e8: 0x460e7881  sub.s       $f2, $f15, $f14
+     ctx->pc = 0x2915e8u;
+     ctx->f[2] = FPU_SUB_S(ctx->f[15], ctx->f[14]);

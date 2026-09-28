@@ -1,0 +1,60 @@
+diff --git a/sub_00237E00_0x237e00.cpp b/sub_00237E00_0x237e00.cpp
+--- a/sub_00237E00_0x237e00.cpp
++++ b/sub_00237E00_0x237e00.cpp
+@@ -7,6 +7,18 @@
+ #include "ps2_syscalls.h"
+ #include "ps2_stubs.h"
+ 
++// TEMP probe (session 8), see [resmiss] below.
++#include <cstdio>
++#include <cstdlib>
++#include <set>
++#include <string>
++static unsigned int s_resmissName = 0u;
++static std::set<std::string> s_resmissSeen;
++static bool s_resmissOn = []() {
++    const char *value = std::getenv("PS2X_RESMISS");
++    return value != nullptr && *value != '0' && *value != 0;
++}();
++
+ #ifdef PS2_FUNCTION_LOG_TRACKER
+ #include "ps2_log.h"
+ #endif
+@@ -27,6 +39,9 @@ void sub_00237E00_0x237e00(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
+ 
+     ctx->pc = 0x237e00u;
+ 
++    // TEMP probe (session 8): remember the name so the exit can report a miss.
++    s_resmissName = GPR_U32(ctx, 5) & 0x01FFFFFFu;
++
+     // 0x237e00: 0x27bdff80  addiu       $sp, $sp, -0x80
+     ctx->pc = 0x237e00u;
+     SET_GPR_S32(ctx, 29, (int32_t)ADD32(GPR_U32(ctx, 29), 4294967168));
+@@ -247,6 +262,27 @@ label_237e94:
+     // 0x237ea0: 0x7bb30040  lq          $s3, 0x40($sp)
+     ctx->pc = 0x237ea0u;
+     SET_GPR_VEC(ctx, 19, READ128(ADD32(GPR_U32(ctx, 29), 64)));
++
++    { // TEMP probe (session 8): a lookup that returned 0 means the resource was never loaded.
++        if (s_resmissOn && GPR_U32(ctx, 2) == 0u && s_resmissName != 0u)
++        {
++            char name[96];
++            unsigned int k = 0u;
++            for (; k + 1u < sizeof(name); ++k)
++            {
++                const char c = (char)READ8(s_resmissName + k);
++                name[k] = c;
++                if (!c)
++                    break;
++            }
++            name[sizeof(name) - 1] = 0;
++            if (s_resmissSeen.insert(std::string(name)).second)
++            {
++                std::fprintf(stderr, "[resmiss] %s\n", name);
++                std::fflush(stderr);
++            }
++        }
++    }
+     // 0x237ea4: 0xdfbf0030  ld          $ra, 0x30($sp)
+     ctx->pc = 0x237ea4u;
+     SET_GPR_U64(ctx, 31, READ64(ADD32(GPR_U32(ctx, 29), 48)));

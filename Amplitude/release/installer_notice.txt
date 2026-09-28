@@ -1,0 +1,12 @@
+Project Amp plays Amplitude for PlayStation 2 natively on Windows.
+
+You need your own copy of the game: Amplitude, North American release (SCUS-97258) - the disc in
+a DVD drive on this PC, or a disc image (.iso) made from it. Nothing from the game's disc comes
+with Project Amp; the first time it starts, it asks where the game is.
+
+Your saves from PCSX2 or a real PS2 can be brought over from the first screen ("Import saves").
+Saves and settings are kept in %APPDATA%\Project Amp, and are left in place if you uninstall.
+
+Project Amp is free software under the GNU General Public License, version 3. It is an
+unofficial fan project, not affiliated with or endorsed by Sony Interactive Entertainment or
+Harmonix. See THIRD_PARTY_NOTICES.txt for the licenses of everything it includes.

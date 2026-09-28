@@ -1,0 +1,54 @@
+diff --git a/sub_0018D200_0x18d200.cpp b/sub_0018D200_0x18d200.cpp
+--- a/sub_0018D200_0x18d200.cpp
++++ b/sub_0018D200_0x18d200.cpp
+@@ -7,6 +7,16 @@
+ #include "ps2_syscalls.h"
+ #include "ps2_stubs.h"
+ 
++// TEMP (session 8), see [attract] below.
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++static const float s_attractMs = []() {
++    const char *value = std::getenv("PS2X_ATTRACT_MS");
++    return (value != nullptr && *value != 0) ? (float)std::atof(value) : 0.0f;
++}();
++static bool s_attractSaid = false;
++
+ #ifdef PS2_FUNCTION_LOG_TRACKER
+ #include "ps2_log.h"
+ #endif
+@@ -207,6 +217,24 @@ label_18d28c:
+     ctx->pc = 0x18d28cu;
+     SET_GPR_S32(ctx, 4, (int32_t)READ32(ADD32(GPR_U32(ctx, 19), 3396)));
+ label_18d290:
++    if (s_attractMs > 0.0f)
++    { // TEMP (session 8): both config branches have written the delay to $sp+0 by here.
++        const uint32_t slot = GPR_U32(ctx, 29) & 0x01FFFFFFu;
++        uint32_t was = READ32(slot);
++        uint32_t now = 0u;
++        std::memcpy(&now, &s_attractMs, sizeof(now));
++        WRITE32(slot, now);
++        if (!s_attractSaid)
++        {
++            s_attractSaid = true;
++            float previous = 0.0f;
++            std::memcpy(&previous, &was, sizeof(previous));
++            std::fprintf(stderr, "[attract] idle delay %g ms -> %g ms\n",
++                         (double)previous, (double)s_attractMs);
++            std::fflush(stderr);
++        }
++    }
++
+     // 0x18d290: 0xc09bb26  jal         func_26EC98
+     ctx->pc = 0x18D290u;
+     SET_GPR_U32(ctx, 31, 0x18D298u);
+@@ -325,6 +353,8 @@ label_18d2e0:
+     ctx->branch_pc = 0x18D2FCu;
+     // 0x18d300: 0xe6400070  swc1        $f0, 0x70($s2) (Delay Slot)
+     { float f = ctx->f[0]; uint32_t bits; std::memcpy(&bits, &f, sizeof(bits)); WRITE32(ADD32(GPR_U32(ctx, 18), 112), bits); }
++    // [launcher] session 23 hand edit: the title screen ($s2) just armed its attract deadline.
++    { void ps2LauncherOnTitleEnter(uint8_t *, uint32_t); ps2LauncherOnTitleEnter(rdram, GPR_U32(ctx, 18)); }
+     ctx->in_delay_slot = false;
+     ctx->pc = 0x19E9D8u;
+     if (!runtime->dispatchGuestBranch(rdram, ctx, 0x19E9D8u, 0x18D2FCu, 0x18D304u, PS2Runtime::GuestBranchKind::DirectCall, "JAL")) {

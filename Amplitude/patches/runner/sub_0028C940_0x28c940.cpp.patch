@@ -1,0 +1,13 @@
+diff --git a/sub_0028C940_0x28c940.cpp b/sub_0028C940_0x28c940.cpp
+--- a/sub_0028C940_0x28c940.cpp
++++ b/sub_0028C940_0x28c940.cpp
+@@ -141,6 +141,9 @@ label_28c968:
+     }
+     ctx->pc = 0x28C9A4u;
+ label_28c9a4:
++    // [language] session 23 hand edit: a chosen language stands in for the config's system/language
++    // (the game then sets the console language and its file prefix from it, off_3B2238).
++    { uint32_t ps2GameLanguageOverride(); const uint32_t lang = ps2GameLanguageOverride(); if (lang != 0u) WRITE32(ADD32(GPR_U32(ctx, 29), 16), lang); }
+     // 0x28c9a4: 0x8fa50010  lw          $a1, 0x10($sp)
+     ctx->pc = 0x28c9a4u;
+     SET_GPR_S32(ctx, 5, (int32_t)READ32(ADD32(GPR_U32(ctx, 29), 16)));

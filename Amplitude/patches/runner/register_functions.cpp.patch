@@ -1,0 +1,12 @@
+diff --git a/register_functions.cpp b/register_functions.cpp
+--- a/register_functions.cpp
++++ b/register_functions.cpp
+@@ -1,5 +1,8 @@
+ #include "ps2_runtime.h"
+ #include "ps2_recompiled_functions.h"
++// Declared here because include/ps2_recompiled_functions.h predates it (changing that header
++// rebuilds every generated file). See AMPLITUDE_RECOMP.md 4 #155.
++void sub_3840E8_0x3840e8(uint8_t* rdram, R5900Context* ctx, PS2Runtime* runtime);
+ #include "ps2_stubs.h"
+ #include "ps2_recompiled_stubs.h"//this will give duplicated erros because runtime maybe has it define already, just delete the TODOS ones
+ #include "ps2_syscalls.h"

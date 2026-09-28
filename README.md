@@ -1,3 +1,10 @@
+> **About this fork: Project Amp.** This copy of PS2Recomp carries *Project Amp*, a native Windows
+> recompilation of Amplitude (PS2, 2003), plus the recompiler and runtime fixes it needed. See
+> [Amplitude/README.md](Amplitude/README.md) for what it is and how to build it from your own disc.
+> It contains no game data. The original PS2Recomp README follows.
+
+---
+
 ## PS2Recomp: PlayStation 2 Static Recompiler (Experimental)
 
 [![Discord](https://img.shields.io/badge/Discord-Join%20Server-5865F2?logo=discord&logoColor=white)](https://discord.gg/JQ8mawxUEf)

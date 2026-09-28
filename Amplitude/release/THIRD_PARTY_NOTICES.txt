@@ -1,0 +1,75 @@
+PROJECT AMP - LICENSES AND NOTICES
+==================================
+
+Project Amp is free software: you can redistribute it and/or modify it under the terms of the
+GNU General Public License, version 3 (licenses\GPL-3.0.txt). It comes WITHOUT ANY WARRANTY.
+
+It is built on PS2Recomp (https://github.com/ran-j/PS2Recomp) - the PlayStation 2 static
+recompiler and runtime by ran-j and contributors, GPL-3.0.
+
+The complete source code of this build of Project Amp: {SOURCE_URL}
+
+
+AMPLITUDE
+---------
+Amplitude (c) 2003 Sony Computer Entertainment America Inc. Developed by Harmonix Music Systems.
+Project Amp is an unofficial fan project. It is not affiliated with, endorsed or sponsored by
+Sony Interactive Entertainment or Harmonix. It contains none of the game's disc contents (music,
+video, graphics, data): you need your own copy of the game to play. The game's program is
+translated (statically recompiled) into ProjectAmp.exe; that code remains its owners' property.
+"PlayStation" and "PS2" are trademarks of Sony Interactive Entertainment Inc.
+
+
+COMPONENTS INCLUDED IN THIS PACKAGE
+-----------------------------------
+Each license text is in the licenses folder.
+
+In ProjectAmp.exe:
+  DuckStation (SPU envelope)  GPL-3.0 (of GPL-3.0 OR CC-BY-NC-ND-4.0)   DuckStation-NOTICE.txt
+    Connor McLaughlin; the envelope logic as published at commit aa955b8 (2023-12-23)
+  raylib 5.5                  zlib/libpng           raylib-LICENSE.txt
+    and the libraries raylib compiles in (stb, miniaudio, dr_libs, cgltf, qoi, qoa, par_shapes,
+    tinyobj_loader_c, vox_loader, m3d, sinfl/sdefl, msf_gif, jar_xm/jar_mod, glad)
+                                                    raylib-bundled-libraries.txt
+  GLFW 3.4                    zlib/libpng           GLFW-LICENSE.txt
+  SDL 2.32.10                 zlib                  SDL2-LICENSE.txt
+    HIDAPI (in SDL)           BSD-3-Clause          SDL2-hidapi-LICENSE-bsd.txt
+  Dear ImGui 1.92.7           MIT                   DearImGui-LICENSE.txt
+  rlImGui                     zlib                  rlImGui-LICENSE.txt
+
+As separate libraries (DLLs):
+  FFmpeg 7.1                  LGPL-2.1-or-later     LGPL-2.1.txt, FFmpeg-LICENSE.md
+    avcodec-61.dll, avutil-59.dll, swresample-5.dll, swscale-8.dll
+    libvpx 1.15.0 (in avcodec) BSD-3-Clause + patent grant   libvpx-LICENSE.txt, libvpx-PATENTS.txt
+    nv-codec-headers (in avcodec) MIT               nv-codec-headers-LICENSE.txt
+  libjxl 0.12.0               BSD-3-Clause + patent grant    libjxl-LICENSE.txt, libjxl-PATENTS.txt
+    jxl.dll, jxl_threads.dll, jxl_cms.dll
+    Highway 1.2.0 (in jxl)    BSD-3-Clause (or Apache-2.0)   highway-LICENSE-BSD3.txt
+    skcms (in jxl_cms)        BSD-3-Clause          skcms-LICENSE.txt
+  libwebp 1.4.0               BSD-3-Clause + patent grant    libwebp-COPYING.txt, libwebp-PATENTS.txt
+    libwebp.dll, libwebpmux.dll, libsharpyuv.dll
+  Brotli 1.0.9                MIT                   brotli-LICENSE.txt
+    brotlicommon.dll, brotlidec.dll, brotlienc.dll
+  zlib 1.3.1                  zlib                  zlib-LICENSE.txt
+    zlib1.dll
+  Microsoft Visual C++ runtime 14.50 - msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll -
+    redistributed under the Microsoft Visual Studio license terms for distributable code.
+
+FFmpeg: the FFmpeg libraries are unmodified, dynamically linked DLLs from the prebuilt package
+ffmpeg-n7.1-241205-lgpl-amd64-shared (https://github.com/System233/ffmpeg-msvc-prebuilt), built
+from the FFmpeg n7.1 source code: https://github.com/FFmpeg/FFmpeg/tree/n7.1 (https://ffmpeg.org).
+You may replace them with your own build of FFmpeg 7.1 (the same library versions).
+
+
+ACKNOWLEDGEMENTS
+----------------
+The references for how the PlayStation 2 behaves and for the save formats; parts of Project
+Freq follow their implementations (all GPL-3.0-compatible):
+  PCSX2 (GPL-3.0-or-later) - the SPU2 mixer, reverb and envelope, the IPU, the FPU rules.
+  DuckStation - the SPU envelope (above).
+  Martin Korth's no$psx / psx-spx hardware documentation.
+  mymc (Ross Ridge) and mymcplus (GPL-3.0) - the memory card and save file formats read by the
+    save import, and CodeBreaker's RC4 state.
+  Haruhiko Okumura - LZARI (1989), the compression in Action Replay MAX saves.
+  Near (byuu), nocash and Ryphecha - the SPU gaussian interpolation table's formula.
+  PS Rewired - the revival service Amplitude's online mode connects to.
