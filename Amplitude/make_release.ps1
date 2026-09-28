@@ -1,5 +1,6 @@
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.0.0",     # numbers only (the installer's version resource needs them)
+    [string]$Label = "",            # optional release label, e.g. RC2 -> Project-Amp-1.0.0-RC2.zip
     [string]$SourceUrl = "",        # where this build's complete source is published (GPL-3.0 requires it)
     [switch]$Zip,
     [switch]$Installer,
@@ -18,6 +19,8 @@ $vcvars = "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\B
 $iscc = "C:\Program Files\Inno Setup 7\ISCC.exe"
 $name = "Project-Amp"
 $dest = Join-Path $Out $name
+if ($Version -notmatch '^\d+(\.\d+){0,3}$') { throw "-Version must be numbers (e.g. 1.0.0); put RC2 and the like in -Label" }
+$fileVersion = if ($Label) { "$Version-$Label" } else { $Version }
 # A userdata folder here may hold someone's saves (the package is playable in place): kept, never packed.
 if (Test-Path $dest) { Get-ChildItem $dest | Where-Object Name -ne "userdata" | Remove-Item -Recurse -Force }
 New-Item -ItemType Directory -Force $dest | Out-Null
@@ -74,7 +77,7 @@ $files | Where-Object { $_.DirectoryName -eq $dest } | Sort-Object Name | ForEac
 if ($Zip) {
     # Entries written one by one with '/' names (PowerShell 5.1's Compress-Archive and .NET
     # Framework's ZipFile write '\'); the empty userdata folder as a directory entry.
-    $zipPath = Join-Path $Out "$name-$Version.zip"
+    $zipPath = Join-Path $Out "$name-$fileVersion.zip"
     if (Test-Path $zipPath) { Remove-Item $zipPath }
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     $archive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
@@ -91,10 +94,10 @@ if ($Zip) {
 
 if ($Installer) {
     Push-Location $release
-    & $iscc /Q "/DSourceDir=$dest" "/DAppVersion=$Version" "/DOutputDir=$Out" "ProjectAmp.iss"
+    & $iscc /Q "/DSourceDir=$dest" "/DAppVersion=$Version" "/DAppLabel=$Label" "/DOutputDir=$Out" "ProjectAmp.iss"
     $code = $LASTEXITCODE
     Pop-Location
     if ($code -ne 0) { throw "Inno Setup failed ($code)" }
-    $setup = Join-Path $Out "$name-$Version-Setup.exe"
+    $setup = Join-Path $Out "$name-$fileVersion-Setup.exe"
     "installer: $setup ({0:N1} MB)" -f ((Get-Item $setup).Length / 1MB)
 }

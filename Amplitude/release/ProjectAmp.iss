@@ -7,6 +7,18 @@
 #ifndef AppVersion
   #define AppVersion "1.0.0"
 #endif
+; An optional label (make_release.ps1 -Label RC2): shown in the version text and the file name;
+; the version resource keeps the plain numbers.
+#ifndef AppLabel
+  #define AppLabel ""
+#endif
+#if AppLabel == ""
+  #define DisplayVersion AppVersion
+  #define FileVersion AppVersion
+#else
+  #define DisplayVersion AppVersion + " " + AppLabel
+  #define FileVersion AppVersion + "-" + AppLabel
+#endif
 #ifndef SourceDir
   #define SourceDir "..\dist\Project-Amp"
 #endif
@@ -19,8 +31,8 @@
 [Setup]
 AppId={{6A7B12B6-B6A2-49F3-B152-BE6E9C19B281}
 AppName={#AppName}
-AppVersion={#AppVersion}
-AppVerName={#AppName} {#AppVersion}
+AppVersion={#DisplayVersion}
+AppVerName={#AppName} {#DisplayVersion}
 AppPublisher=Project Amp
 AppComments=Amplitude (PlayStation 2) recompiled for PC. Needs your own copy of the game.
 DefaultDirName={autopf}\{#AppName}
@@ -32,7 +44,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 OutputDir={#OutputDir}
-OutputBaseFilename=Project-Amp-{#AppVersion}-Setup
+OutputBaseFilename=Project-Amp-{#FileVersion}-Setup
 SetupIconFile=..\..\ps2xRuntime\resources\app.ico
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}
