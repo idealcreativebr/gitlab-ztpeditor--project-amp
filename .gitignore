@@ -21,5 +21,64 @@ ps2xRuntime/output
 ps2xRuntime/src/runner
 android/app/.cxx/
 android/local.properties
-android/.gradle/ 
+android/.gradle/
 .idea/
+
+# ---------------------------------------------------------------------------------------------
+# Project Amp (Amplitude). Only our own source is tracked: never game data (ISO, ELF, IRX, disc
+# files, saves, IDA databases) and never code generated from the game (src/runner above, VU below).
+# ---------------------------------------------------------------------------------------------
+
+# Local reference material, game images and tools that live beside the repo
+/Amplitude PAL/
+/Amplitude SAVES/
+/Amplitude_Prototype/
+/ARK_FORMAT/
+/ghidra_*/
+/mc0/
+/mc1/
+
+# VU1 microcode translated from the game (Amplitude/tools/vu_recomp.py, vu_native.py)
+ps2xRuntime/src/lib/vu/generated/
+
+# Editor/session backups kept beside sources
+*.bak
+*.bak2
+*.s[0-9]bak
+*.s[0-9][0-9]bak
+*.s[0-9][0-9]pre
+*.s[0-9][0-9][a-z]
+*.s7probes
+
+# Python
+__pycache__/
+*.pyc
+
+# Amplitude/ is allow-list only: scripts, tools, config, patches, release packaging, README.
+# Everything else in it (disc data, dumps, traces, logs, builds, the private dev notes) stays local.
+/Amplitude/*
+!/Amplitude/*.ps1
+!/Amplitude/*.py
+!/Amplitude/*.sh
+!/Amplitude/*.bat
+!/Amplitude/amplitude_ida.toml
+!/Amplitude/amp_ida.csv
+!/Amplitude/README.md
+!/Amplitude/patches/
+!/Amplitude/release/
+!/Amplitude/tools/
+/Amplitude/tools/mc0/
+/Amplitude/tools/mc1/
+/Amplitude/tools/**/*.exe
+/Amplitude/tools/**/*.dll
+/Amplitude/tools/**/*.obj
+/Amplitude/tools/**/*.lib
+/Amplitude/tools/**/*.exp
+/Amplitude/tools/**/*.bin
+!/Amplitude/iop/
+/Amplitude/iop/*
+!/Amplitude/iop/*.py
+!/Amplitude/iop/*.sh
+!/Amplitude/iop/scratch/
+/Amplitude/iop/scratch/*
+!/Amplitude/iop/scratch/*.py
