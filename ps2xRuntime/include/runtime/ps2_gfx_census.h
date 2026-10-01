@@ -103,6 +103,8 @@ namespace ps2xgfx
     bool vuInputCaptureEnabled();
     extern unsigned int g_path1Source;
     extern const unsigned char *g_scanVram;
+    extern const unsigned char *g_scanVu1Code; // the F11 snapshot's VU1 memory (session 29)
+    extern const unsigned char *g_scanVu1Data;
     // The GS vsync counter, so the clock trace can report ticks per vsync rather than per flip.
     extern const void *g_scanVsyncTick;
     void censusTick();
@@ -114,6 +116,8 @@ namespace ps2xgfx
     void gifDumpFlip();
     // Session 28, the player's bug snapshot (F11): from the next flip, the GS memory (4 MB, to
     // <base>.vram) and the GIF packets of `frames` frames (to <base>.gif, PS2X_GIF_DUMP's format).
+    // Session 29: also main RAM (<base>.ram), VU1 code + data (<base>.vu1) and the VIF1 packets of
+    // the same frames (<base>.vif1: [u32 size][data] records, size 0 = a flip).
     // Any thread; false if one is already running.
     bool gifSnapshotArm(const std::string &base, int frames);
 

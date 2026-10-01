@@ -2216,7 +2216,7 @@ void PS2DebugPanel::drawSettings()
         // One choice, so "16:9" cannot mean a stretched 4:3 picture by accident (the user's report):
         // the wide-view entries widen the 3D camera to the displayed aspect (more at the sides).
         static const char *kAspects[] = {"4:3 (original)", "16:9 widescreen - wider view", "16:9 stretched",
-                                         "Fill window - wider view", "Fill window - stretched"};
+                                         "Fill screen - wider view", "Fill screen - stretched"};
         using A = HostSettings::Aspect;
         int choice = 0;
         if (hs.aspect == A::Widescreen)
@@ -2231,7 +2231,7 @@ void PS2DebugPanel::drawSettings()
             changed = true;
         }
         if (hs.widescreenCamera)
-            ImGui::TextDisabled("The 3D view shows more at the sides; menus and HUD are stretched.");
+            ImGui::TextDisabled("The 3D view shows more at the sides; menus and HUD keep their shape.");
         {
             static const char *kFilters[] = {"Sharp (nearest)", "Bilinear", "Area"};
             int filter = std::clamp(hs.scaleFilter, 0, 2);

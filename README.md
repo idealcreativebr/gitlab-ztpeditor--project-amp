@@ -15,8 +15,9 @@ contributors.
 
 - **Play from your own disc or an ISO.** The first start plays like a console (Sony logo, intro
   movie). After that, a launcher opens with the game already waiting at its title screen.
-- **Sharper picture:** internal resolution up to 8x, 16:9 widescreen, and windowed, borderless or
-  exclusive fullscreen modes.
+- **Sharper picture:** internal resolution up to 8x, a wider view that fills any screen shape (16:9,
+  16:10, ultrawide) with the menus kept in shape, and windowed, borderless or exclusive fullscreen
+  modes.
 - **Smooth, responsive play:** VSync locked to your display (60 to 240 Hz, aware of G-SYNC/FreeSync
   panels), and 1 kHz controller polling.
 - **The original sound:** the PS2's sound chip and Harmonix's synth are modelled register by

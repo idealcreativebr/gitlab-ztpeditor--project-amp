@@ -19,14 +19,16 @@ struct HostSettings
     {
         Standard = 0,   // 4:3, as a TV showed it
         Widescreen = 1, // 16:9
-        Stretch = 2,    // fill the window
+        Stretch = 2,    // fill the window ("Fill screen" with widescreenCamera)
     };
 
     int internalScale = 0; // GS internal resolution: 0 = match the window, else 1..8 x native
-    Aspect aspect = Aspect::Standard;
+    // Session 29 (user): "Fill screen - wider view" is the default - right for any monitor shape.
+    Aspect aspect = Aspect::Stretch;
     // Widen the 3D camera to the displayed aspect - PCSX2's widescreen patch for this game, as a
-    // runtime hook (the projection's x scale times (4/3) / aspect). The 2D HUD is stretched.
-    bool widescreenCamera = false;
+    // runtime hook (the projection's x scale times (4/3) / aspect). Menus and the HUD come out
+    // narrower by the same factor, so they keep their shape (ps2_game_hooks.cpp).
+    bool widescreenCamera = true;
     WindowMode windowMode = WindowMode::Windowed;
     bool bilinear = true;   // filter the final image when it is scaled to the window
     // Session 28: how the final image is scaled to the window - 0 sharp (nearest), 1 bilinear,

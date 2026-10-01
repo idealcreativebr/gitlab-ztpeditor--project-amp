@@ -263,7 +263,8 @@ void hostSettingsSave()
     out << "# PS2Recomp host settings (F2 in the game window)\n"
         << "# internal_scale: 0 = match window, 1..8 = N x the PS2's resolution\n"
         << "internal_scale=" << s.internalScale << "\n"
-        << "# aspect: 0 = 4:3, 1 = 16:9, 2 = stretch to window\n"
+        << "# aspect: 0 = 4:3, 1 = 16:9, 2 = fill the window; widescreen_camera=1 widens the 3D view to it\n"
+        << "# (2 + 1 = \"Fill screen - wider view\": any monitor shape, menus keep their shape)\n"
         << "aspect=" << static_cast<int>(s.aspect) << "\n"
         << "widescreen_camera=" << (s.widescreenCamera ? 1 : 0) << "\n"
         << "# window_mode: 0 = windowed, 1 = borderless fullscreen, 2 = exclusive fullscreen\n"
@@ -356,7 +357,17 @@ float hostDisplayAspect(int windowWidth, int windowHeight)
     case HostSettings::Aspect::Widescreen:
         return 16.0f / 9.0f;
     case HostSettings::Aspect::Stretch:
-        return windowHeight > 0 ? static_cast<float>(windowWidth) / static_cast<float>(windowHeight) : 4.0f / 3.0f;
+    {
+        const float window = windowHeight > 0 && windowWidth > 0
+                                 ? static_cast<float>(windowWidth) / static_cast<float>(windowHeight)
+                                 : 4.0f / 3.0f;
+        // Session 29, "Fill screen" (with the wider view): any shape wider than 4:3 shows more at
+        // the sides; a narrower window (portrait, 5:4) shows the whole 4:3 picture with bars above
+        // and below - a narrower view would cut the menus off at the sides.
+        if (g_settings.widescreenCamera)
+            return std::max(window, 4.0f / 3.0f);
+        return window;
+    }
     case HostSettings::Aspect::Standard:
     default:
         return 4.0f / 3.0f;

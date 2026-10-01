@@ -201,6 +201,13 @@ void ps2CheatsOnVBlank(uint8_t *rdram)
             if (s_test.find("autopilot") != std::string::npos)
                 if (const uint32_t cell = cellOf(rdram, defs()[0]); cell != 0u && read32(rdram, cell) == 0u)
                     write32(rdram, cell, 1u);
+            // blur: the Blur cheat switched on once (session 29: the "red triangle" A/B).
+            static bool s_blurDone = false;
+            if (!s_blurDone && s_test.find("blur") != std::string::npos && cellOf(rdram, defs()[0]) != 0u)
+            {
+                write32(rdram, 0x43B020u + 0x64u, 1u);
+                s_blurDone = true;
+            }
             if (s_test.find("unlock") != std::string::npos)
             {
                 const uint32_t game = read32(rdram, 0x440D44u) & 0x01FFFFFFu;

@@ -875,6 +875,8 @@ bool PS2Memory::initialize(size_t ramSize)
         m_vu1Data = new uint8_t[PS2_VU1_DATA_SIZE];
         std::memset(m_vu1Code, 0, PS2_VU1_CODE_SIZE);
         std::memset(m_vu1Data, 0, PS2_VU1_DATA_SIZE);
+        ps2xgfx::g_scanVu1Code = m_vu1Code;
+        ps2xgfx::g_scanVu1Data = m_vu1Data;
         markVU0CodeModified();
         markVU1CodeModified();
 
@@ -1700,6 +1702,8 @@ namespace ps2xgfx
     }
     unsigned int g_path1Source = 0u;            // TEMP diag (session 15)
     const unsigned char *g_scanVram = nullptr;  // TEMP diag
+    const unsigned char *g_scanVu1Code = nullptr; // the F11 snapshot (session 29)
+    const unsigned char *g_scanVu1Data = nullptr;
 
 
     namespace
@@ -1791,9 +1795,35 @@ namespace ps2xgfx
         std::mutex g_snapMutex;
         std::atomic<bool> g_snapActive{false};
         FILE *g_snapFile = nullptr;
+        FILE *g_snapVif1File = nullptr; // session 29: the VIF1 packets of the same frames
         std::string g_snapBase;
         int g_snapFrames = 0;
         bool g_snapStarted = false;
+
+        void writeWhole(const std::string &path, const unsigned char *a, size_t aSize,
+                        const unsigned char *b = nullptr, size_t bSize = 0u)
+        {
+            if (a == nullptr)
+                return;
+            if (FILE *f = std::fopen(path.c_str(), "wb"))
+            {
+                std::fwrite(a, 1, aSize, f);
+                if (b != nullptr)
+                    std::fwrite(b, 1, bSize, f);
+                std::fclose(f);
+            }
+        }
+
+        void snapshotVif1(const unsigned char *data, unsigned int sizeBytes)
+        {
+            if (!g_snapActive.load(std::memory_order_acquire) || !data || sizeBytes == 0u)
+                return;
+            std::lock_guard<std::mutex> lock(g_snapMutex);
+            if (g_snapVif1File == nullptr || !g_snapStarted)
+                return;
+            std::fwrite(&sizeBytes, 4, 1, g_snapVif1File);
+            std::fwrite(data, 1, sizeBytes, g_snapVif1File);
+        }
 
         void snapshotPacket(uint32_t pathId, const uint8_t *data, uint32_t sizeBytes)
         {
@@ -1820,22 +1850,29 @@ namespace ps2xgfx
             if (!g_snapStarted)
             {
                 g_snapStarted = true;
-                if (g_scanVram != nullptr)
-                {
-                    if (FILE *v = std::fopen((g_snapBase + ".vram").c_str(), "wb"))
-                    {
-                        std::fwrite(g_scanVram, 1, 4u * 1024u * 1024u, v);
-                        std::fclose(v);
-                    }
-                }
+                writeWhole(g_snapBase + ".vram", g_scanVram, 4u * 1024u * 1024u);
+                // Session 29: the game's state too - main RAM (32 MB) and VU1 code + data memory
+                // (16 KB each, in that order) - so a bug in what the game computes can be read off.
+                writeWhole(g_snapBase + ".ram", g_scanRdram, 32u * 1024u * 1024u);
+                writeWhole(g_snapBase + ".vu1", g_scanVu1Code, PS2_VU1_CODE_SIZE, g_scanVu1Data, PS2_VU1_DATA_SIZE);
                 return;
             }
             const uint8_t kind = 1u;
             std::fwrite(&kind, 1, 1, g_snapFile);
+            if (g_snapVif1File != nullptr)
+            {
+                const uint32_t flipMark = 0u; // a zero-size record = a flip
+                std::fwrite(&flipMark, 4, 1, g_snapVif1File);
+            }
             if (--g_snapFrames <= 0)
             {
                 std::fclose(g_snapFile);
                 g_snapFile = nullptr;
+                if (g_snapVif1File != nullptr)
+                {
+                    std::fclose(g_snapVif1File);
+                    g_snapVif1File = nullptr;
+                }
                 g_snapActive.store(false, std::memory_order_release);
                 std::fprintf(stderr, "[snapshot] GS dump written: %s.gif / .vram\n", g_snapBase.c_str());
             }
@@ -1850,6 +1887,7 @@ namespace ps2xgfx
         g_snapFile = std::fopen((base + ".gif").c_str(), "wb");
         if (g_snapFile == nullptr)
             return false;
+        g_snapVif1File = std::fopen((base + ".vif1").c_str(), "wb");
         g_snapBase = base;
         g_snapFrames = std::max(1, frames);
         g_snapStarted = false;
@@ -1962,6 +2000,7 @@ namespace ps2xgfx
 
     void vif1Dump(const unsigned char *data, unsigned int sizeBytes)
     {
+        snapshotVif1(data, sizeBytes);
         static const char *s_path = std::getenv("PS2X_VIF1_DUMP");
         if (!s_path || !*s_path || !data || sizeBytes == 0u)
             return;

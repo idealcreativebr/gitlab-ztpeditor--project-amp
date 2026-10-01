@@ -936,6 +936,41 @@ static void ApplyHostDisplaySettings()
             s_plan.erase(s_plan.begin());
         }
     }
+    {
+        // PS2X_TEST_WINDOW_SIZE_AT=<s>:<w>x<h>,... (tests, session 29): resize the window at those
+        // times, as a player dragging its edge would.
+        static std::vector<std::pair<double, std::pair<int, int>>> s_plan = []()
+        {
+            std::vector<std::pair<double, std::pair<int, int>>> plan;
+            if (const char *value = std::getenv("PS2X_TEST_WINDOW_SIZE_AT"))
+            {
+                std::string text(value);
+                size_t start = 0;
+                while (start < text.size())
+                {
+                    const size_t end = std::min(text.find(',', start), text.size());
+                    const std::string item = text.substr(start, end - start);
+                    int w = 0, h = 0;
+                    double when = 0.0;
+                    if (std::sscanf(item.c_str(), "%lf:%dx%d", &when, &w, &h) == 3)
+                        plan.push_back({when, {w, h}});
+                    start = end + 1;
+                }
+            }
+            return plan;
+        }();
+        while (!s_plan.empty() && GetTime() >= s_plan.front().first)
+        {
+            // A resize from code sets raylib's viewport at once (WM_SIZE is sent synchronously):
+            // the GPU backend must re-read it before it next restores its cached one, as after the
+            // mode switches below.
+            SetWindowSize(s_plan.front().second.first, s_plan.front().second.second);
+            GSGpuBackendInvalidateHostViewport();
+            std::fprintf(stderr, "[display] test: window size %dx%d at %.1f s\n", s_plan.front().second.first,
+                         s_plan.front().second.second, GetTime());
+            s_plan.erase(s_plan.begin());
+        }
+    }
     if (hs.windowMode != Mode::Windowed)
         s_lastFullscreen = hs.windowMode;
 
@@ -1071,7 +1106,30 @@ static void ApplyHostDisplaySettings()
 
     // Widescreen camera: widen the projection to the displayed aspect.
     const float aspect = hostDisplayAspect(GetScreenWidth(), GetScreenHeight());
-    hostSetWidescreenFactor(hs.widescreenCamera ? (4.0f / 3.0f) / std::max(aspect, 0.1f) : 1.0f);
+    float widescreenFactor = hs.widescreenCamera ? (4.0f / 3.0f) / std::max(aspect, 0.1f) : 1.0f;
+    {
+        // PS2X_TEST_WS_FACTOR=<from>-<to>:<factor>,... (tests, session 29): force the widescreen
+        // factor between those times - the extremes a window passes through while it changes mode.
+        static const std::vector<std::pair<std::pair<double, double>, float>> s_plan = []()
+        {
+            std::vector<std::pair<std::pair<double, double>, float>> plan;
+            if (const char *value = std::getenv("PS2X_TEST_WS_FACTOR"))
+                for (const char *p = value; *p != 0;)
+                {
+                    double from = 0.0, to = 0.0;
+                    float f = 1.0f;
+                    if (std::sscanf(p, "%lf-%lf:%f", &from, &to, &f) == 3)
+                        plan.push_back({{from, to}, f});
+                    const char *comma = std::strchr(p, ',');
+                    p = comma != nullptr ? comma + 1 : p + std::strlen(p);
+                }
+            return plan;
+        }();
+        for (const auto &[span, f] : s_plan)
+            if (GetTime() >= span.first && GetTime() < span.second)
+                widescreenFactor = f;
+    }
+    hostSetWidescreenFactor(widescreenFactor);
 
     // What is being played on, for the log and --diagnostics' summary (session 22).
     {
@@ -4282,14 +4340,22 @@ void PS2Runtime::run()
             static bool s_shotDone = false;
             static std::string s_snapPng;
             static double s_snapToastUntil = 0.0;
-            static double s_snapTestAt = []()
+            static std::vector<double> s_snapTestAt = []()
             {
-                const char *value = std::getenv("PS2X_SNAPSHOT_AT"); // tests: F11 at that time
-                return value != nullptr ? std::atof(value) : -1.0;
+                // Tests: F11 at those times (seconds, comma-separated).
+                std::vector<double> times;
+                if (const char *value = std::getenv("PS2X_SNAPSHOT_AT"))
+                    for (const char *p = value; *p != 0;)
+                    {
+                        times.push_back(std::atof(p));
+                        const char *comma = std::strchr(p, ',');
+                        p = comma != nullptr ? comma + 1 : p + std::strlen(p);
+                    }
+                return times;
             }();
-            const bool snapTest = s_snapTestAt >= 0.0 && GetTime() >= s_snapTestAt;
+            const bool snapTest = !s_snapTestAt.empty() && GetTime() >= s_snapTestAt.front();
             if (snapTest)
-                s_snapTestAt = -1.0;
+                s_snapTestAt.erase(s_snapTestAt.begin());
             if ((IsKeyPressed(KEY_F11) || snapTest) && s_snapPng.empty())
             {
                 std::error_code ec;

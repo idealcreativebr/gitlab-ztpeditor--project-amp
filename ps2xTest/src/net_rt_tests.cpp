@@ -5,6 +5,7 @@
 #include "runtime/ps2_host_settings.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -303,6 +304,38 @@ void register_net_rt_tests()
             ps2GameScreenRedirect(rdram.data(), &ctx);
             t.Equals(static_cast<uint32_t>(_mm_cvtsi128_si32(ctx.r[5])), 0x100040u, "other screens are untouched");
             hs.skipIntroMovie = saved;
+        });
+    });
+
+    // Session 29: "Fill screen - wider view" (the default) follows any window wider than 4:3 and
+    // keeps 4:3 for narrower ones; "stretched" follows every shape.
+    MiniTest::Case("FillScreen", [](TestCase &tc)
+    {
+        tc.Run("the displayed aspect for each choice", [](TestCase &t)
+        {
+            const HostSettings defaults{};
+            t.IsTrue(defaults.aspect == HostSettings::Aspect::Stretch && defaults.widescreenCamera,
+                     "new settings start at Fill screen - wider view");
+            HostSettings &hs = hostSettings();
+            const HostSettings::Aspect savedAspect = hs.aspect;
+            const bool savedCamera = hs.widescreenCamera;
+            auto near = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+
+            hs.aspect = HostSettings::Aspect::Stretch;
+            hs.widescreenCamera = true;
+            t.IsTrue(near(hostDisplayAspect(3840, 1600), 2.4f), "ultrawide 21:9 fills");
+            t.IsTrue(near(hostDisplayAspect(1920, 1200), 1.6f), "16:10 fills");
+            t.IsTrue(near(hostDisplayAspect(1280, 1024), 4.0f / 3.0f), "5:4 keeps the whole 4:3 picture");
+            t.IsTrue(near(hostDisplayAspect(768, 1024), 4.0f / 3.0f), "portrait keeps the whole 4:3 picture");
+            t.IsTrue(near(hostDisplayAspect(0, 0), 4.0f / 3.0f), "a minimised window: 4:3");
+
+            hs.widescreenCamera = false;
+            t.IsTrue(near(hostDisplayAspect(1000, 1000), 1.0f), "stretched follows any shape");
+            hs.aspect = HostSettings::Aspect::Widescreen;
+            t.IsTrue(near(hostDisplayAspect(3840, 1600), 16.0f / 9.0f), "16:9 stays 16:9");
+
+            hs.aspect = savedAspect;
+            hs.widescreenCamera = savedCamera;
         });
     });
 }

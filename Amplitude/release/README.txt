@@ -57,8 +57,8 @@ CONTROLS
     Enter               START              Tab          SELECT
   While the game's on-screen keyboard is open it types instead; F3 switches by hand.
 * F1 / F2   Settings (also the controller's Home / Guide button): window / fullscreen, internal
-            resolution, aspect ratio (16:9 widescreen), VSync, volume, controller setup, cheats,
-            the launcher, skip the intro, the game disc, saves.
+            resolution, aspect ratio (Fill screen: any monitor shape, or 16:9), VSync, volume,
+            controller setup, cheats, the launcher, skip the intro, the game disc, saves.
 * Alt+Enter Fullscreen on / off.
 * Esc       Quit (asks first).
 

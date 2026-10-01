@@ -412,7 +412,7 @@ namespace
             hint(text);
         }
         static const char *kAspects[] = {"4:3 (original)", "16:9 widescreen - wider view", "16:9 stretched",
-                                         "Fill window - wider view", "Fill window - stretched"};
+                                         "Fill screen - wider view", "Fill screen - stretched"};
         using A = HostSettings::Aspect;
         int choice = 0;
         if (hs.aspect == A::Widescreen)
@@ -426,8 +426,13 @@ namespace
             hs.widescreenCamera = choice == 1 || choice == 3;
             changed = true;
         }
-        if (hs.widescreenCamera)
-            hint("The 3D view shows more at the sides; menus and the HUD are stretched.");
+        if (hs.aspect == A::Stretch && hs.widescreenCamera)
+            hint("The picture fills the window or monitor at any shape - ultrawide, 16:10, a window dragged "
+                 "wide: the 3D view shows more at the sides, menus and the HUD keep their shape in the middle.");
+        else if (hs.widescreenCamera)
+            hint("The 3D view shows more at the sides; menus and the HUD keep their shape in the middle.");
+        else if (hs.aspect != A::Standard)
+            hint("The 4:3 picture is stretched to fit - everything comes out wider.");
         static const char *kFilters[] = {"Sharp (nearest)", "Bilinear", "Area"};
         int filter = std::clamp(hs.scaleFilter, 0, 2);
         if (ImGui::Combo("Scaling filter", &filter, kFilters, IM_ARRAYSIZE(kFilters)))
@@ -482,14 +487,10 @@ namespace
         }
         if (ImGui::Checkbox("Mute when the game is in the background", &hs.muteUnfocused))
             changed = true;
+        // Session 29 (user): exclusive output follows Windows' volume now (ps2_audio_wasapi.cpp), so
+        // ticking it leaves the slider where the player last put it (session 28 set it to 50%).
         if (ImGui::Checkbox("Exclusive audio (lowest latency)", &hs.audioExclusive))
-        {
-            // Session 28 (user): exclusive output skips Windows' mixer and came out much louder -
-            // turning it on starts at half volume; the slider above sets it from there.
-            if (hs.audioExclusive)
-                hs.volume = 50;
             changed = true;
-        }
         hint(hs.audioExclusive
                  ? "The game has the audio device to itself, at its shortest period: the music reaches you sooner. Other "
                    "programs are silent while it runs. Windows' volume slider still applies, as in shared mode."

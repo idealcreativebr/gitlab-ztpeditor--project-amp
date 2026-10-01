@@ -15,15 +15,19 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <iterator>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace
 {
     // Cameras the widescreen hook has seen (EE thread only). The camera setup runs only when a scene
-    // (re)builds its camera - 1-2 times in 2 s in a song - so a changed setting has to reach the
-    // cameras that already exist: ps2GameHooksOnVBlank re-applies it, but only to a word that still
-    // holds exactly what the hook wrote (a camera the game rebuilt or freed is left alone).
+    // (re)builds its camera - 1-2 times in 2 s in a song, once when a menu screen opens - so a changed
+    // setting has to reach the cameras that already exist: ps2GameHooksOnVBlank re-applies it, but
+    // only to a word that still holds exactly what the hook wrote (a camera the game rebuilt or freed
+    // is left alone). Session 29: every live camera is kept - only the last 16 were, so a menu's
+    // camera (set up when the screen opened) missed a window resize and its text came out stretched.
     struct WidescreenCamera
     {
         uint8_t *word = nullptr;  // host pointer to camera+0x160
@@ -31,7 +35,22 @@ namespace
         uint32_t writtenBits = 0; // what is there now
         float factor = 1.0f;
     };
-    std::vector<WidescreenCamera> g_cameras;
+    std::unordered_map<uint8_t *, WidescreenCamera> g_cameras;
+    constexpr size_t kMaxCameras = 4096u;
+
+    // Forget the cameras whose word no longer holds what the hook wrote (rebuilt or freed); if that
+    // is not enough, all of them (the next setups record the live ones again).
+    void pruneCameras()
+    {
+        for (auto it = g_cameras.begin(); it != g_cameras.end();)
+        {
+            uint32_t current = 0;
+            std::memcpy(&current, it->second.word, sizeof(current));
+            it = current != it->second.writtenBits ? g_cameras.erase(it) : std::next(it);
+        }
+        if (g_cameras.size() >= kMaxCameras)
+            g_cameras.clear();
+    }
 
     uint32_t scaledBits(uint32_t raw, float factor)
     {
@@ -327,6 +346,10 @@ void ps2GameHooksOnlineTiming(uint8_t *rdram, uint64_t vsyncTick)
 // patch (patches.zip, SCUS-97258_2F7B4DB8.pnach - Aced14, 2007excalibur2007) stores $f0 * 0.75
 // there instead, leaving $f0 itself alone for the terms computed after it; so does this, with the
 // factor following the displayed aspect ((4/3) / aspect; 0.75 at 16:9) and 1 when it is off.
+//
+// The menus and the HUD draw through the same kind of camera (a far, narrow one), so they come out
+// narrower by the same factor and keep their shape once the picture is widened to the window: the
+// UI stays in the middle, the 3D view fills the sides (session 29, measured on the arena select).
 void ps2HookWidescreenCamera(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
 {
     const float factor = hostWidescreenFactor();
@@ -356,27 +379,27 @@ void ps2HookWidescreenCamera(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runt
     const uint32_t written = factor == 1.0f ? raw : scaledBits(raw, factor);
     if (written != raw)
         WRITE32(address, written);
+    static const bool s_traceAll = []()
+    {
+        const char *value = std::getenv("PS2X_WIDESCREEN_TRACE");
+        return value != nullptr && *value == '2';
+    }();
+    if (s_traceAll)
+        std::fprintf(stderr, "[widescreen] setup camera 0x%08X caller=0x%08X raw=%g written=%g factor=%.4f\n",
+                     address - 0x160u, READ32(GPR_U32(ctx, 29)), bitsToFloat(raw), bitsToFloat(written), factor);
 
     // Remember it (main RAM only) so a later change of the setting reaches it at once.
     const uint32_t physical = address & 0x1FFFFFFFu;
     if (physical + 4u <= PS2_RAM_SIZE)
     {
         uint8_t *word = rdram + physical;
-        WidescreenCamera *entry = nullptr;
-        for (WidescreenCamera &c : g_cameras)
-            if (c.word == word)
-                entry = &c;
-        if (entry == nullptr)
-        {
-            if (g_cameras.size() >= 16u)
-                g_cameras.erase(g_cameras.begin());
-            g_cameras.push_back({});
-            entry = &g_cameras.back();
-        }
-        entry->word = word;
-        entry->rawBits = raw;
-        entry->writtenBits = written;
-        entry->factor = factor;
+        if (g_cameras.size() >= kMaxCameras && g_cameras.find(word) == g_cameras.end())
+            pruneCameras();
+        WidescreenCamera &entry = g_cameras[word];
+        entry.word = word;
+        entry.rawBits = raw;
+        entry.writtenBits = written;
+        entry.factor = factor;
     }
 }
 
@@ -384,13 +407,23 @@ void ps2GameHooksOnVBlank()
 {
     if (g_cameras.empty())
         return;
+    // Every 5 s, drop the cameras the game has rebuilt or freed since (their word changed), so the
+    // list holds only live ones when the next resize comes.
+    static uint32_t s_vblanks = 0;
+    if (++s_vblanks % 300u == 0u)
+        pruneCameras();
     const float factor = hostWidescreenFactor();
-    for (size_t i = 0; i < g_cameras.size();)
+    static const bool s_traceAll = []()
     {
-        WidescreenCamera &c = g_cameras[i];
+        const char *value = std::getenv("PS2X_WIDESCREEN_TRACE");
+        return value != nullptr && *value == '2';
+    }();
+    for (auto it = g_cameras.begin(); it != g_cameras.end();)
+    {
+        WidescreenCamera &c = it->second;
         if (c.factor == factor)
         {
-            ++i;
+            ++it;
             continue;
         }
         uint32_t current = 0;
@@ -398,14 +431,18 @@ void ps2GameHooksOnVBlank()
         if (current != c.writtenBits)
         {
             // Rebuilt or gone: the next camera setup records it again.
-            g_cameras.erase(g_cameras.begin() + static_cast<std::ptrdiff_t>(i));
+            it = g_cameras.erase(it);
             continue;
         }
         const uint32_t next = factor == 1.0f ? c.rawBits : scaledBits(c.rawBits, factor);
+        if (s_traceAll)
+            std::fprintf(stderr, "[widescreen] vblank rewrite word %p raw=%g %g -> %g factor %.4f -> %.4f\n",
+                         static_cast<void *>(c.word), bitsToFloat(c.rawBits), bitsToFloat(current),
+                         bitsToFloat(next), c.factor, factor);
         std::memcpy(c.word, &next, sizeof(next));
         c.writtenBits = next;
         c.factor = factor;
-        ++i;
+        ++it;
     }
 }
 
