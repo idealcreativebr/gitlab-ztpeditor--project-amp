@@ -55,6 +55,7 @@ void ps2EnableVif1Async(); // ps2_memory.cpp: turns the VIF1 worker on for the g
 #include "rlgl.h" // rlGetShaderIdDefault (the Area filter, session 28)
 #include "runtime/ps2_disc.h"
 #include "runtime/ps2_audio_wasapi.h"
+#include "runtime/ps2_harmonix_synth.h"
 #include <iterator>
 #include <unordered_map>
 #include <mutex>
@@ -820,17 +821,44 @@ static uint32_t g_frameDoneSeenBins[48] = {};
 // into the compositor's surface signals soon and steadily; a flip, when the display takes the frame.
 static int64_t g_swapFenceFromNs = 0;
 static uint32_t g_swapFenceBins[48] = {};
+// Session 28: that frame's flip, and whether the compositor copies it (shown a refresh after its
+// fence) rather than the display flipping to it (shown when its fence signals): the picture's
+// latency for the audio/video sync (hostDisplayNoteVideoLatency).
+static int64_t g_swapFenceFlipNs = 0;
+static bool g_swapFenceComposed = false;
+
+static void noteSwapFenceSignalled(int64_t signalNs)
+{
+    if (hostSettings().windowMode == HostSettings::WindowMode::Borderless)
+        hostDisplayNoteSwapFenceDone(signalNs);
+    ++g_swapFenceBins[std::clamp<int64_t>((signalNs - g_swapFenceFromNs) / 500000, 0, 47)];
+    // A borderless window not yet known to be flipped or composed tells nothing about the picture.
+    const bool undecided = hostSettings().windowMode == HostSettings::WindowMode::Borderless && !hostDisplayWindowFlipsDecided();
+    if (g_swapFenceFlipNs != 0 && !undecided)
+    {
+        int64_t shown = signalNs - g_swapFenceFlipNs;
+        int64_t vblank = 0, period = 0;
+        if (g_swapFenceComposed && hostCompositorVblank(vblank, period))
+            shown += period;
+        else if (!g_swapFenceComposed && hostRealVblank(vblank, period) && period > 0)
+        {
+            // Flipped: shown from the display's vblank just before the fence was seen (a poll sees
+            // it up to ~1 ms late).
+            int64_t phase = (signalNs - vblank) % period;
+            if (phase < 0)
+                phase += period;
+            if (phase < 3000000)
+                shown -= phase;
+        }
+        hostDisplayNoteVideoLatency(shown);
+    }
+    g_swapFenceFromNs = 0;
+}
 
 static void frameDoneProbe()
 {
     if (g_swapFenceFromNs != 0 && GSGpuBackendFrameFenceSignaled())
-    {
-        const int64_t now = latency::nowNs();
-        if (hostSettings().windowMode == HostSettings::WindowMode::Borderless)
-            hostDisplayNoteSwapFenceDone(now);
-        ++g_swapFenceBins[std::clamp<int64_t>((now - g_swapFenceFromNs) / 500000, 0, 47)];
-        g_swapFenceFromNs = 0;
-    }
+        noteSwapFenceSignalled(latency::nowNs());
     if (g_frameDoneSeenFlipNs != 0 && GSGpuBackendFrameDoneState() == 1)
     {
         const int64_t sinceFlip = latency::nowNs() - g_frameDoneSeenFlipNs;
@@ -4222,13 +4250,7 @@ void PS2Runtime::run()
         catchuptrace::g_cur.drawn = drawnNs;
         catchuptrace::g_cur.fenceDone = fenceDoneNs;
         if (g_swapFenceFromNs != 0 && fenceDoneNs - drawnNs > 500000)
-        {
-            // Still pending here: waited for, so this is when it signalled, to the microsecond.
-            if (hostSettings().windowMode == HostSettings::WindowMode::Borderless)
-                hostDisplayNoteSwapFenceDone(fenceDoneNs);
-            ++g_swapFenceBins[std::clamp<int64_t>((fenceDoneNs - g_swapFenceFromNs) / 500000, 0, 47)];
-            g_swapFenceFromNs = 0;
-        }
+            noteSwapFenceSignalled(fenceDoneNs); // still pending here: waited for, so to the microsecond
         if (pacedSwap && hostDisplayDirectFlipSettled(fenceDoneNs))
         {
             // The previous frame left the queue more than a third of a frame after this VBlank: it
@@ -4400,6 +4422,9 @@ void PS2Runtime::run()
         {
             GSGpuBackendFenceFrame();
             g_swapFenceFromNs = latency::nowNs(); // when it signals: frameDoneProbe, or the wait before the next swap
+            g_swapFenceFlipNs = latency::vblankTimeNs(g_hostLatchedTick);
+            g_swapFenceComposed = !((hostSettings().windowMode == HostSettings::WindowMode::Exclusive && IsWindowFullscreen()) ||
+                                    (hostSettings().windowMode == HostSettings::WindowMode::Borderless && hostDisplayWindowFlips()));
         }
         if (pacedSwap && latency::on())
         {
@@ -4463,6 +4488,7 @@ void PS2Runtime::run()
                 {
                     s_lastState = state;
                     hostDisplayResetWindowFlips(); // composed or flipped: found out again
+                    hostDisplayResetVideoLatency();
                     std::fprintf(stderr, "[display] window: IsWindowFullscreen=%d FULLSCREEN_MODE=%d BORDERLESS=%d setting=%d screen %dx%d render %dx%d\n",
                                  state & 1, (state >> 1) & 1, (state >> 2) & 1, state >> 3, GetScreenWidth(), GetScreenHeight(),
                                  GetRenderWidth(), GetRenderHeight());
@@ -4521,6 +4547,26 @@ void PS2Runtime::run()
                 want *= s_launcherGain;
             }
             ps2wasapi::setExclusive(hs.audioExclusive); // session 28: the Audio tab's switch, live
+            {
+                // Session 28: the sound with the picture; [avsync] when the plan moves (or every 2 s
+                // with PS2X_LATENCY_STATS).
+                const HostAvSync av = hostAvSync();
+                ps2wasapi::setExtraDelayMs(av.holdBackMs);
+                static double s_loggedHold = -1.0, s_loggedCap = -1.0;
+                static auto s_lastLog = std::chrono::steady_clock::now();
+                const auto nowTp = std::chrono::steady_clock::now();
+                const bool moved = av.known && (std::fabs(av.holdBackMs - s_loggedHold) >= 1.0 || std::fabs(std::min(av.earlyCapMs, 10.0) - s_loggedCap) >= 1.0);
+                if ((moved && nowTp - s_lastLog > std::chrono::seconds(5)) || (latency::on() && nowTp - s_lastLog > std::chrono::seconds(2)))
+                {
+                    s_lastLog = nowTp;
+                    s_loggedHold = av.holdBackMs;
+                    s_loggedCap = std::min(av.earlyCapMs, 10.0);
+                    std::fprintf(stderr, "[avsync] picture %.1f ms after the flip (offset %d), sound path %.1f ms -> notes up to %.1f ms early "
+                                         "(now %.1f), held back %.1f ms (now %.1f)%s\n",
+                                 av.videoMs, hs.avOffsetMs, av.audioMs, std::min(av.earlyCapMs, 10.0), ps2SynthCompensationMs(),
+                                 av.holdBackMs, ps2wasapi::extraDelayMs(), av.known ? "" : " - picture not measured yet");
+                }
+            }
             if (want != ps2AudioMixer().outputVolume())
                 ps2AudioMixer().setOutputVolume(want);
         }

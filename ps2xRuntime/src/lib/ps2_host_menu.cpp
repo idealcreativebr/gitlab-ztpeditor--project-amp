@@ -7,6 +7,7 @@
 #include "runtime/ps2_audio_mixer.h"
 #include "runtime/ps2_audio_wasapi.h"
 #include "runtime/ps2_cheats.h"
+#include "runtime/ps2_harmonix_synth.h"
 #include "runtime/ps2_disc.h"
 #include "runtime/ps2_keyboard.h"
 #include "runtime/ps2_perf_report.h"
@@ -494,14 +495,49 @@ namespace
                    "programs are silent while it runs. Windows' volume slider still applies, as in shared mode."
                  : "Shares the audio device with other programs (Windows mixes them), at a longer period.");
 
+        // Session 28: the sound kept in step with the picture (hostAvSync).
+        heading("Picture and sound");
+        char text[320];
+        if (ImGui::Checkbox("Keep the sound in step with the picture", &hs.avSync))
+            changed = true;
+        {
+            const HostAvSync av = hostAvSync();
+            if (!hs.avSync)
+                hint("Off: the music plays as early as the game allows, as close to the console as it gets - "
+                     "the picture may trail it by a few ms.");
+            else if (!av.known)
+                hint("Measuring the picture's delay... (needs VSync on)");
+            else
+            {
+                std::snprintf(text, sizeof(text),
+                              "The picture reaches the screen ~%.1f ms after the game shows it%s, the sound the device ~%.1f ms after "
+                              "it is played: the music is %s.",
+                              av.videoMs, hs.avOffsetMs != 0 ? " (with the offset below)" : "", av.audioMs,
+                              av.holdBackMs > 0.0 ? "held back to match" : "played early to match");
+                hint(text);
+                std::snprintf(text, sizeof(text), "Now: %.1f ms early, %.1f ms held back.", ps2SynthCompensationMs(),
+                              ps2wasapi::extraDelayMs());
+                hint(text);
+            }
+            int offset = hs.avOffsetMs;
+            ImGui::BeginDisabled(!hs.avSync);
+            if (ImGui::SliderInt("Display / speaker offset", &offset, -40, 150, "%d ms"))
+            {
+                hs.avOffsetMs = offset;
+                changed = true;
+            }
+            ImGui::EndDisabled();
+            hint("What the PC cannot measure. A TV or monitor shows the picture some ms after it gets it (most TVs: "
+                 "10-30 ms even in game mode): if the picture still trails the music, move this right. If the sound "
+                 "trails instead (Bluetooth headphones, a slow receiver), move it left.");
+        }
+
         heading("Output");
         const PS2AudioMixer &mixer = ps2AudioMixer();
         const ps2wasapi::Status out = ps2wasapi::status();
-        char text[320];
         if (mixer.nativeOutput())
         {
-            std::snprintf(text, sizeof(text), "%s: %.2f ms periods%s. About %.0f ms from a note to the device; the music plays up to 10 ms early "
-                                              "to make up for it, so it lands where the console would play it.",
+            std::snprintf(text, sizeof(text), "%s: %.2f ms periods%s. About %.0f ms from a note to the device.",
                           out.device[0] ? out.device : "Default device", out.periodFrames * 1000.0 / std::max(1u, mixer.sampleRate()),
                           out.exclusive ? " (exclusive mode)" : out.lowLatency ? " (low-latency mode)" : "", mixer.outputPathLatencyMs());
             hint(text);

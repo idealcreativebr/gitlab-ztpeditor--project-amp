@@ -160,6 +160,10 @@ void hostSettingsLoad()
             s.muteUnfocused = number != 0;
         else if (key == "audio_exclusive")
             s.audioExclusive = number != 0;
+        else if (key == "av_sync")
+            s.avSync = number != 0;
+        else if (key == "av_offset_ms")
+            s.avOffsetMs = std::clamp(number, -40, 150);
         else if (key == "skip_intro")
             s.skipIntroMovie = number != 0;
         else if (key == "intro_seen")
@@ -188,7 +192,7 @@ int hostRumbleDelayMs()
         return g_settings.rumbleDelayMs;
     // The music: the synth plays each note ps2SynthCompensationMs() early (at most path - 1) and
     // the console's own DAC/TV take ~1 ms, so it is heard (path - early - 1) ms after a console's.
-    const double path = ps2AudioMixer().outputPathLatencyMs();
+    const double path = ps2AudioMixer().outputPathLatencyMs() + ps2wasapi::extraDelayMs(); // + the sync's hold-back
     const double early = ps2SynthCompensationMs();
     const double musicLate = std::max(0.0, path - early - 1.0);
     // The motors: libpad hands the actuator bytes to padman, which sends them with the next SIO2
@@ -196,6 +200,52 @@ int hostRumbleDelayMs()
     // reach the controller within the PadPoll thread's 1 ms.
     constexpr double kConsolePadSendMs = 14.0;
     return static_cast<int>(std::lround(std::clamp(musicLate + kConsolePadSendMs - 1.0, 0.0, 100.0)));
+}
+
+namespace
+{
+    // Flip -> on screen, the last ~2 s of frames; its median, refreshed every 30 frames.
+    int64_t g_videoSamples[120] = {};
+    uint32_t g_videoCount = 0;
+    std::atomic<double> g_videoMs{-1.0};
+}
+
+void hostDisplayNoteVideoLatency(int64_t flipToShownNs)
+{
+    if (flipToShownNs <= 0 || flipToShownNs > 100000000)
+        return;
+    g_videoSamples[g_videoCount % 120u] = flipToShownNs;
+    ++g_videoCount;
+    if (g_videoCount % 30u != 0u || g_videoCount < 60u)
+        return;
+    const uint32_t n = std::min<uint32_t>(g_videoCount, 120u);
+    int64_t sorted[120];
+    std::copy(g_videoSamples, g_videoSamples + n, sorted);
+    std::nth_element(sorted, sorted + n / 2u, sorted + n);
+    g_videoMs.store(static_cast<double>(sorted[n / 2u]) * 1e-6, std::memory_order_relaxed);
+}
+
+void hostDisplayResetVideoLatency()
+{
+    g_videoCount = 0;
+    g_videoMs.store(-1.0, std::memory_order_relaxed);
+}
+
+HostAvSync hostAvSync()
+{
+    HostAvSync av;
+    av.audioMs = ps2AudioMixer().outputPathLatencyMs();
+    const double measured = g_videoMs.load(std::memory_order_relaxed);
+    if (!g_settings.avSync || measured < 0.0 || av.audioMs <= 0.0)
+        return av; // the old rule: notes as early as the look-ahead allows, nothing held back
+    av.known = true;
+    av.videoMs = measured + static_cast<double>(g_settings.avOffsetMs);
+    // Both as late as on a console: its CRT starts showing a frame ~1.4 ms after the flip, its DAC
+    // plays a note ~1 ms after it is due.
+    const double need = (av.videoMs - 1.4) - (av.audioMs - 1.0);
+    av.earlyCapMs = need < 0.0 ? -need : 0.0;
+    av.holdBackMs = need > 0.0 ? std::round(need * 2.0) * 0.5 : 0.0; // 0.5 ms steps: no endless gliding
+    return av;
 }
 
 void hostSettingsApplyNetwork()
@@ -247,6 +297,10 @@ void hostSettingsSave()
         << "mute_unfocused=" << (s.muteUnfocused ? 1 : 0) << "\n"
         << "# audio_exclusive: 1 = the audio device in exclusive mode (lowest latency; other programs silent)\n"
         << "audio_exclusive=" << (s.audioExclusive ? 1 : 0) << "\n"
+        << "# av_sync: 1 = the sound kept in step with the picture; av_offset_ms: the display's (or the audio\n"
+        << "# device's) own delay the PC cannot see - ms the picture is later than measured (-40..150)\n"
+        << "av_sync=" << (s.avSync ? 1 : 0) << "\n"
+        << "av_offset_ms=" << s.avOffsetMs << "\n"
         << "# online_dns: DNS server for online play (PS Rewired: 67.222.156.250; empty = the PC's own)\n"
         << "online_dns=" << s.onlineDns << "\n"
         << "# skip_intro: 1 = start at the title screen - no logos, no intro movie (turned on after the first start)\n"
@@ -1041,6 +1095,7 @@ namespace
 namespace
 {
     std::atomic<bool> g_windowFlips{false};
+    bool g_windowFlipsDecided = false;        // main thread: a first verdict since the last reset
     int g_flipSamples = 0, g_flipAligned = 0; // main thread
 }
 
@@ -1060,6 +1115,7 @@ void hostDisplayNoteSwapFenceDone(int64_t doneNs)
         return;
     const bool was = g_windowFlips.load(std::memory_order_relaxed);
     const bool flips = was ? g_flipAligned >= 60 : g_flipAligned >= 96; // 80% to switch, 50% to stay
+    g_windowFlipsDecided = true;
     if (flips != was)
     {
         g_windowFlips.store(flips, std::memory_order_relaxed);
@@ -1076,9 +1132,15 @@ bool hostDisplayWindowFlips()
     return g_windowFlips.load(std::memory_order_relaxed);
 }
 
+bool hostDisplayWindowFlipsDecided()
+{
+    return g_windowFlipsDecided;
+}
+
 void hostDisplayResetWindowFlips()
 {
     g_windowFlips.store(false, std::memory_order_relaxed);
+    g_windowFlipsDecided = false;
     g_flipSamples = g_flipAligned = 0;
 }
 

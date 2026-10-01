@@ -64,6 +64,11 @@ struct HostSettings
     bool muteUnfocused = false;
     // Session 28: WASAPI exclusive mode (ps2wasapi::setExclusive) - the lowest audio latency.
     bool audioExclusive = false;
+    // Session 28: the sound kept in step with the picture (hostAvSync), and what the PC cannot
+    // measure itself - a TV's or monitor's own processing, a slow audio device - as ms the picture
+    // is later than measured (negative: the sound is).
+    bool avSync = true;
+    int avOffsetMs = 0;
     // The game disc (session 22, ps2_disc.h): an image path, or "drive:M" for a disc drive. Empty =
     // ask at startup (the first-boot screen). Only the release layout uses it.
     std::string discSource;
@@ -92,6 +97,28 @@ void hostDefaultKeyBindings(int bindings[HostSettings::kKeyBindButtons][2]);
 // our music reaches the speaker later than the console's (output path less the synth's early
 // start), and the console's pad sends motor data at the next VBlank.
 int hostRumbleDelayMs();
+
+// Session 28: audio/video sync. A PS2 on a CRT shows a frame ~1.4 ms after the game's flip and plays
+// its music on time; here the picture reaches the screen V ms after the flip (measured: when each
+// frame's fence signals - the display taking it - plus one refresh through the compositor) and a
+// note reaches the speaker the output path's A ms after it is scheduled. The synth can play notes
+// early, as far as the game's look-ahead allows (ps2SynthCompensationMs); the output can hold all
+// sound back (ps2wasapi::setExtraDelayMs). Both are chosen so the music lands with the picture:
+// sound faster than picture -> notes on schedule and the difference held back; slower -> notes
+// early by the difference (what the look-ahead allows). av_sync=0: notes as early as possible and
+// nothing held back - the old rule, the sound as close to the console's as it gets.
+struct HostAvSync
+{
+    bool known = false;      // a picture latency has been measured
+    double videoMs = 0.0;    // flip -> on screen, measured, plus av_offset_ms
+    double audioMs = 0.0;    // the output path (schedule -> device)
+    double earlyCapMs = 10.0; // the most the synth may play its notes early
+    double holdBackMs = 0.0; // all sound held back this much
+};
+HostAvSync hostAvSync();
+// Main thread, once a frame: when it reached the screen, ns after its flip (from its frame fence).
+void hostDisplayNoteVideoLatency(int64_t flipToShownNs);
+void hostDisplayResetVideoLatency(); // the window changed: measured afresh (main thread)
 
 HostSettings &hostSettings();
 void hostSettingsLoad();
@@ -171,6 +198,7 @@ bool hostDisplayAdaptiveLead();
 // display's own clock, as with exclusive fullscreen. Reset when the window mode changes.
 void hostDisplayNoteSwapFenceDone(int64_t doneNs);
 bool hostDisplayWindowFlips();
+bool hostDisplayWindowFlipsDecided(); // a first verdict since the window last changed
 void hostDisplayResetWindowFlips();
 // Session 28: a frame was shown a refresh late (its fence still pending after this VBlank): widen
 // the lead by 2 ms and hold it ~20 s.

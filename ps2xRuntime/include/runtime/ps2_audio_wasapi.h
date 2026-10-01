@@ -27,6 +27,11 @@ namespace ps2wasapi
     void setExclusive(bool exclusive);
     // The stream is open in exclusive (pushed) mode now - cheap, for the output thread's callers.
     bool exclusiveActive();
+    // Session 28: hold all sound back this much more (audio/video sync: the picture takes longer to
+    // reach the screen than the sound the speaker). Glides there - the output played 0.2% slower or
+    // faster until it arrives - so nothing clicks; at most 300 ms. Any thread.
+    void setExtraDelayMs(double ms);
+    double extraDelayMs(); // where the hold-back is now
 
     struct Status
     {

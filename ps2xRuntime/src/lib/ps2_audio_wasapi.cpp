@@ -438,6 +438,61 @@ namespace
         return true;
     }
 
+    // Session 28: the audio/video sync's hold-back (setExtraDelayMs). Output thread only, but for
+    // the two atomics. A ring of the mixer's output read back `delay` frames later; the read moves
+    // 0.2% faster or slower than the write while the delay is more than 0.5 ms off its target (a
+    // 3-cent pitch change while it glides), then holds on whole samples, so the sound is untouched.
+    std::atomic<double> g_delayTargetMs{0.0};
+    std::atomic<double> g_delayNowMs{0.0};
+    struct DelayLine
+    {
+        static constexpr uint32_t kFrames = 16384; // 341 ms at 48 kHz
+        std::vector<int16_t> ring = std::vector<int16_t>(kFrames * 2u, 0);
+        int64_t written = 0; // frames
+        double read = 0.0;   // frames, from the same origin
+    };
+    DelayLine g_delay;
+
+    void holdBack(int16_t *pcm, uint32_t frames)
+    {
+        DelayLine &d = g_delay;
+        constexpr int64_t kMask = DelayLine::kFrames - 1;
+        const double target = std::clamp(g_delayTargetMs.load(std::memory_order_relaxed) * 0.001 * g_rate, 0.0,
+                                         static_cast<double>(DelayLine::kFrames) - 2.0 * frames - 4.0);
+        for (uint32_t i = 0; i < frames; ++i)
+        {
+            const int64_t at = (d.written + i) & kMask;
+            d.ring[static_cast<size_t>(at) * 2u] = pcm[i * 2u];
+            d.ring[static_cast<size_t>(at) * 2u + 1u] = pcm[i * 2u + 1u];
+        }
+        const double delay = static_cast<double>(d.written) - d.read; // for this block's first sample
+        d.written += frames;
+        if (target < 0.5 && delay < 0.5)
+        {
+            d.read = static_cast<double>(d.written); // none wanted, none held: the input passes as it is
+            g_delayNowMs.store(0.0, std::memory_order_relaxed);
+            return;
+        }
+        const double off = delay - target;
+        const double speed = std::fabs(off) < 24.0 ? 1.0 : (off > 0.0 ? 1.002 : 0.998);
+        if (speed == 1.0)
+            d.read = std::round(d.read);
+        for (uint32_t i = 0; i < frames; ++i)
+        {
+            const double pos = std::min(d.read, static_cast<double>(d.written - frames + i));
+            const int64_t i0 = static_cast<int64_t>(std::floor(pos));
+            const float f = static_cast<float>(pos - static_cast<double>(i0));
+            for (uint32_t c = 0; c < 2u; ++c)
+            {
+                const float s0 = i0 < 0 ? 0.0f : d.ring[static_cast<size_t>(i0 & kMask) * 2u + c];
+                const float s1 = i0 + 1 < 0 ? 0.0f : d.ring[static_cast<size_t>((i0 + 1) & kMask) * 2u + c];
+                pcm[i * 2u + c] = static_cast<int16_t>(std::lround(s0 + (s1 - s0) * f));
+            }
+            d.read += speed;
+        }
+        g_delayNowMs.store((static_cast<double>(d.written) - d.read) * 1000.0 / g_rate, std::memory_order_relaxed);
+    }
+
     void writeFrames(Stream &s, uint32_t frames, std::vector<int16_t> &pcm)
     {
         BYTE *data = nullptr;
@@ -445,6 +500,7 @@ namespace
             return;
         pcm.resize(static_cast<size_t>(frames) * 2u);
         g_render(pcm.data(), frames);
+        holdBack(pcm.data(), frames);
         // Our volume x (exclusive) Windows', ramped across this write from where the last one ended,
         // at most full scale per half second: moving either slider never steps the level mid-wave (a
         // click), and an exclusive stream fades in from silence instead of starting at full level.
@@ -742,6 +798,16 @@ namespace ps2wasapi
         g_volume.store(volume, std::memory_order_relaxed);
     }
 
+    void setExtraDelayMs(double ms)
+    {
+        g_delayTargetMs.store(std::clamp(ms, 0.0, 300.0), std::memory_order_relaxed);
+    }
+
+    double extraDelayMs()
+    {
+        return running() ? g_delayNowMs.load(std::memory_order_relaxed) : 0.0;
+    }
+
     Status status()
     {
         std::lock_guard<std::mutex> lock(g_statusMutex);
@@ -767,6 +833,8 @@ namespace ps2wasapi
     bool running() { return false; }
     void setVolume(float) {}
     void setExclusive(bool) {}
+    void setExtraDelayMs(double) {}
+    double extraDelayMs() { return 0.0; }
     bool exclusiveActive() { return false; }
     Status status() { return Status{}; }
     double outputPathLatencyMs() { return 0.0; }

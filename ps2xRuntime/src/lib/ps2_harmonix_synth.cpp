@@ -1,4 +1,5 @@
 #include "runtime/ps2_harmonix_synth.h"
+#include "runtime/ps2_host_settings.h"
 
 #include "runtime/ps2_audio_mixer.h"
 #include "runtime/ps2_latency.h"
@@ -949,8 +950,9 @@ double ps2SynthCompensationMs()
     }();
     if (s_fixed >= 0.0)
         return s_fixed;
-    return std::min(g_compensationMs.load(std::memory_order_relaxed),
-                    std::clamp(ps2AudioMixer().outputPathLatencyMs() - 1.0, 0.0, 10.0));
+    // Session 28: and no earlier than lands the music with the picture (hostAvSync).
+    return std::min({g_compensationMs.load(std::memory_order_relaxed),
+                     std::clamp(ps2AudioMixer().outputPathLatencyMs() - 1.0, 0.0, 10.0), hostAvSync().earlyCapMs});
 }
 
 void HarmonixSynth::Impl::handleMidi(const uint8_t *data, uint32_t size)
