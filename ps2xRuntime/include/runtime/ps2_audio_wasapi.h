@@ -54,7 +54,10 @@ namespace ps2wasapi
     using ProbeHeardFn = void (*)(int64_t engineNs);
     bool startLoopbackProbe(ProbeHeardFn heard);
     void stopLoopbackProbe();
-    // From the moment a sample is scheduled on the mixer's clock (framesNow) to the speaker: one
-    // mixer block, our queue, and the stream latency. 0 when not running.
+    // From the moment a sample is scheduled on the mixer's clock (framesNow) to the speaker:
+    // measured with the device's clock (IAudioClock) once enough blocks have played (session 29),
+    // before that the model below. 0 when not running.
     double outputPathLatencyMs();
+    // The model: one mixer block, our queue, and the stream latency.
+    double modelPathLatencyMs();
 }

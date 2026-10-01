@@ -75,6 +75,53 @@ namespace gsblocks
         return true;
     }
 
+    // Session 29, the inverse: where block `block` lies in a buffer (base block, width in 64-pixel
+    // units, format) - its cell [x, x + w) x [y, y + h) in pixels. False for formats not modelled
+    // here, or a block below the buffer's base.
+    inline bool blockCell(uint32_t baseBlock, uint32_t bw64, uint8_t psm, uint32_t block, uint32_t &x, uint32_t &y,
+                          uint32_t &w, uint32_t &h)
+    {
+        bool tall = false;
+        uint32_t pw = 64u, ph = 32u;
+        switch (psm)
+        {
+        case GS_PSM_CT32:
+        case GS_PSM_CT24:
+            break;
+        case GS_PSM_T8:
+            pw = 128u;
+            ph = 64u;
+            break;
+        case GS_PSM_CT16:
+            tall = true;
+            ph = 64u;
+            break;
+        case GS_PSM_T4:
+            tall = true;
+            pw = 128u;
+            ph = 128u;
+            break;
+        default:
+            return false;
+        }
+        if (block < baseBlock)
+            return false;
+        const uint32_t cols = tall ? 4u : 8u, rows = tall ? 8u : 4u;
+        w = pw / cols;
+        h = ph / rows;
+        const uint32_t pagesPerRow = std::max<uint32_t>(1u, (std::max<uint32_t>(bw64, 1u) * 64u) / pw);
+        const uint32_t rel = block - baseBlock, page = rel / 32u, inPage = rel % 32u;
+        for (uint32_t r = 0; r < rows; ++r)
+            for (uint32_t c = 0; c < cols; ++c)
+                if ((tall ? kTall[r][c] : kWide[r][c]) == inPage)
+                {
+                    x = (page % pagesPerRow) * pw + c * w;
+                    y = (page / pagesPerRow) * ph + r * h;
+                    return true;
+                }
+        return false;
+    }
+
     inline bool sortedIntersect(const std::vector<uint32_t> &a, const std::vector<uint32_t> &b)
     {
         size_t i = 0, j = 0;

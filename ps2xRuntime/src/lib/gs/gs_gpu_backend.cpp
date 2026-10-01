@@ -274,6 +274,7 @@ namespace
     // (gs_block_rect.h: gsblocks::rectBlocks / sortedIntersect - shared with the unit test.)
     using gsblocks::rectBlocks;
     using gsblocks::sortedIntersect;
+    using gsblocks::blockCell;
 
     // PS2X_GPU_BLOCKEXACT=0: the page rule only (the A/B).
     bool blockExactEnabled()
@@ -652,6 +653,7 @@ void main()
         uint64_t colclampWrap = 0, lines = 0, points = 0, regionWrap = 0, droppedNoGl = 0;
         uint64_t backpressureWaits = 0, syncWaits = 0;
         uint64_t gpuPresents = 0, cpuPresents = 0, staleRefreshes = 0, rttDirect = 0, wbAvoided = 0;
+        uint64_t seededInPlace = 0; // session 29: uploads into a target's clean blocks, re-seeded there
         // Writebacks by cause (diag): 0 other, 1 stale refresh, 2 texture, 3 CLUT, 4 transfer
         // source, 5 transfer destination, 6 local write over drawn rows, 7 masked clear, 8 all.
         uint64_t wbBy[9] = {};
@@ -1307,6 +1309,103 @@ struct GSGpuBackend::Impl
         appliedValid = false;
     }
 
+    // Session 29: re-seed one rectangle of a target's GL copy from local memory (uploadTarget for
+    // a part): pixels outside it - the GPU's own - are left alone.
+    void seedRect(Target &t, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+    {
+        x1 = std::min(x1, t.width);
+        y1 = std::min(y1, t.height);
+        if (x1 <= x0 || y1 <= y0)
+            return;
+        const uint32_t w = x1 - x0, h = y1 - y0;
+        scratch.resize(static_cast<size_t>(w) * h);
+        cpu.ReadFrameRect(t.psm, t.fbp, t.fbw, x0, y0, w, h, scratch.data());
+        if (isPsm16(t.psm))
+        {
+            for (uint32_t &px : scratch)
+                px = (px & 0xFFF8F8F8u) | ((px >> 5) & 0x00070707u);
+        }
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        if (scale == 1u)
+        {
+            glBindTexture(GL_TEXTURE_2D, t.tex);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(x0), static_cast<GLint>(y0), static_cast<GLsizei>(w),
+                            static_cast<GLsizei>(h), GL_RGBA, GL_UNSIGNED_BYTE, scratch.data());
+        }
+        else
+        {
+            ensureStage(w, h);
+            glBindTexture(GL_TEXTURE_2D, stageTex);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h), GL_RGBA,
+                            GL_UNSIGNED_BYTE, scratch.data());
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, stageFbo);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t.readFbo);
+            glDisable(GL_SCISSOR_TEST);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glBlitFramebuffer(0, 0, static_cast<GLint>(w), static_cast<GLint>(h), static_cast<GLint>(x0 * scale),
+                              static_cast<GLint>(y0 * scale), static_cast<GLint>(x1 * scale), static_cast<GLint>(y1 * scale),
+                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            glEnable(GL_SCISSOR_TEST);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        }
+        appliedFbo = 0xFFFFFFFFu;
+        appliedValid = false;
+    }
+
+    // Session 29: the transfer in progress wrote blocks inside a target whose GPU-drawn rectangle
+    // (since its last writeback) they do not touch - Gameboyz keeps CLUTs in the free blocks of a
+    // 64-wide effect target, and each one cost a writeback (a full GPU sync) + a re-seed, ~13 ms of
+    // the main thread at 5x, every few seconds: the frames that then missed their refresh. Those
+    // blocks' GL pixels were already equal to local memory, so re-seeding just them keeps the GL
+    // copy exact. False (the caller does the writeback) when the layout is not modelled, the blocks
+    // are unknown, or one of them lies in the GPU's rectangle.
+    bool seedUploadInPlace(Target &t)
+    {
+        static const bool s_on = []()
+        {
+            const char *value = std::getenv("PS2X_GPU_SEED_IN_PLACE"); // =0: writeback + re-seed (the A/B)
+            return value == nullptr || *value != '0';
+        }();
+        if (!s_on || !blockExactEnabled() || !uploadBlocksKnown || t.cpuDirty)
+            return false;
+        const uint32_t base = t.fbp * 32u;
+        uint32_t bx0 = 0xFFFFFFFFu, by0 = 0xFFFFFFFFu, bx1 = 0u, by1 = 0u;
+        std::vector<std::array<uint32_t, 4>> &cells = seedCells;
+        cells.clear();
+        for (const uint32_t block : uploadBlocks)
+        {
+            uint32_t x = 0, y = 0, w = 0, h = 0;
+            if (!blockCell(base, t.fbw, t.psm, block, x, y, w, h))
+            {
+                if (block < base)
+                    continue; // below this target
+                return false; // a format the block arrangement is not modelled for
+            }
+            if (x >= t.width || y >= t.height)
+                continue; // past this target
+            if (t.gpuDirty && x < t.dx1 && x + w > t.dx0 && y < t.dy1 && y + h > t.dy0)
+                return false; // the GPU holds pixels there
+            cells.push_back({x, y, x + w, y + h});
+            bx0 = std::min(bx0, x);
+            by0 = std::min(by0, y);
+            bx1 = std::max(bx1, x + w);
+            by1 = std::max(by1, y + h);
+        }
+        if (cells.empty())
+            return true;
+        // One rectangle when it holds nothing of the GPU's, else each block on its own.
+        if (!t.gpuDirty || bx0 >= t.dx1 || bx1 <= t.dx0 || by0 >= t.dy1 || by1 <= t.dy0)
+            seedRect(t, bx0, by0, bx1, by1);
+        else
+            for (const auto &c : cells)
+                seedRect(t, c[0], c[1], c[2], c[3]);
+        stats.seededInPlace++;
+        return true;
+    }
+    std::vector<std::array<uint32_t, 4>> seedCells;
+
     void writebackOverlapping(uint32_t first, uint32_t last)
     {
         for (Target &t : targets)
@@ -1453,6 +1552,8 @@ struct GSGpuBackend::Impl
                 haveLastGsState = false; // the next draw re-resolves, and checks its scissor
                 continue;
             }
+            if (seedUploadInPlace(t))
+                continue;
             // cpuDirty means "re-seed the GL copy from local memory" (uploadTarget), which must not
             // overwrite rows only the GPU holds: bring those back first.
             if (t.gpuDirty)
@@ -2363,11 +2464,37 @@ struct GSGpuBackend::Impl
 
     void doUpload(const std::vector<uint8_t> &bytes)
     {
+        // PS2X_CATCHUP_TRACE (diag, session 29): Gameboyz at 4K had single uploads of 13-20 ms on
+        // the main thread - which part.
+        static const bool s_trace = []()
+        {
+            const char *value = std::getenv("PS2X_CATCHUP_TRACE");
+            return value != nullptr && *value != 0 && *value != '0';
+        }();
+        const auto t0 = std::chrono::steady_clock::now();
         stats.uploads++;
         endSegment();
+        const auto t1 = std::chrono::steady_clock::now();
         cpu.UploadImage(bytes.data(), static_cast<uint32_t>(bytes.size()));
+        const auto t2 = std::chrono::steady_clock::now();
         bumpPages(uploadPage0, uploadPage1);
         markTargetsCpuDirty(uploadPage0, uploadPage1);
+        if (s_trace)
+        {
+            const auto t3 = std::chrono::steady_clock::now();
+            const double total = std::chrono::duration<double, std::milli>(t3 - t0).count();
+            if (total > 3.0)
+            {
+                const GSBitBltBuf &b = uploadCommand.bitbltbuf;
+                std::fprintf(stderr, "[gs-upload] %.2f ms: pending draws %.2f, GS memory write %.2f, targets %.2f | %zu bytes to "
+                                     "dbp=%u dbw=%u dpsm=0x%X %ux%u at %u,%u\n",
+                             total, std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                             std::chrono::duration<double, std::milli>(t2 - t1).count(),
+                             std::chrono::duration<double, std::milli>(t3 - t2).count(), bytes.size(), b.dbp, b.dbw, b.dpsm,
+                             uploadCommand.trxreg.rrw, uploadCommand.trxreg.rrh, uploadCommand.trxpos.dsax,
+                             uploadCommand.trxpos.dsay);
+            }
+        }
     }
 
     void doClear(const GSContext &ctx, uint32_t rgba)
@@ -2814,7 +2941,7 @@ struct GSGpuBackend::Impl
                      "[gpu] prims=%llu items=%llu segs=%llu draws=%llu exec=%.1fms | tex decodes=%llu (%llu texels) "
                      "cached=%zu | writebacks=%llu (%llu px) targetUploads=%llu | xfer=%llu up=%llu clear=%llu/%llu | "
                      "unsupported: blend=%llu fbmsk=%llu pabe=%llu date=%llu Ad=%llu colclampWrap=%llu regionWrap=%llu "
-                     "lines=%llu points=%llu noGl=%llu | waits: backpressure=%llu sync=%llu | presents gpu=%llu cpu=%llu | staleRefreshes=%llu rttDirect=%llu wbAvoided=%llu | wb by cause: stale=%llu tex=%llu clut=%llu xsrc=%llu xdst=%llu cpuw=%llu mclear=%llu all=%llu | execCalls=%llu empty=%llu emptyMs=%.1f maxMs=%.2f\n",
+                     "lines=%llu points=%llu noGl=%llu | waits: backpressure=%llu sync=%llu | presents gpu=%llu cpu=%llu | staleRefreshes=%llu rttDirect=%llu wbAvoided=%llu seededInPlace=%llu | wb by cause: stale=%llu tex=%llu clut=%llu xsrc=%llu xdst=%llu cpuw=%llu mclear=%llu all=%llu | execCalls=%llu empty=%llu emptyMs=%.1f maxMs=%.2f\n",
                      (unsigned long long)stats.prims, (unsigned long long)stats.items, (unsigned long long)stats.segments,
                      (unsigned long long)stats.drawCalls, stats.execMs,
                      (unsigned long long)stats.texDecodes, (unsigned long long)stats.texTexels, textures.size(),
@@ -2828,6 +2955,7 @@ struct GSGpuBackend::Impl
                      (unsigned long long)stats.backpressureWaits, (unsigned long long)stats.syncWaits,
                      (unsigned long long)stats.gpuPresents, (unsigned long long)stats.cpuPresents,
                      (unsigned long long)stats.staleRefreshes, (unsigned long long)stats.rttDirect, (unsigned long long)stats.wbAvoided,
+                     (unsigned long long)stats.seededInPlace,
                      (unsigned long long)stats.wbBy[1],
                      (unsigned long long)stats.wbBy[2], (unsigned long long)stats.wbBy[3], (unsigned long long)stats.wbBy[4],
                      (unsigned long long)stats.wbBy[5], (unsigned long long)stats.wbBy[6], (unsigned long long)stats.wbBy[7],

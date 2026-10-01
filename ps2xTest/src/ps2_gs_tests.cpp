@@ -474,6 +474,52 @@ void register_ps2_gs_tests()
             t.IsTrue(gsblocks::sortedIntersect(tex, drawn), "reading the target's own blocks still needs it");
         });
 
+        tc.Run("gsblocks::blockCell is rectBlocks' inverse", [](TestCase &t)
+        {
+            // Session 29: an upload into a target's free blocks re-seeds just their cells; each block
+            // must map back to the one cell of the buffer that rectBlocks puts it in.
+            const uint8_t formats[] = {GS_PSM_CT32, GS_PSM_CT24, GS_PSM_CT16, GS_PSM_T8, GS_PSM_T4};
+            int mismatches = 0, checked = 0;
+            for (const uint8_t psm : formats)
+            {
+                const uint32_t bw64 = (psm == GS_PSM_T4 || psm == GS_PSM_T8) ? 4u : 3u;
+                const uint32_t base = 96u * 32u;
+                for (uint32_t y = 0; y < 256u; y += 4u)
+                    for (uint32_t x = 0; x < bw64 * 64u; x += 4u)
+                    {
+                        std::vector<uint32_t> blocks;
+                        if (!gsblocks::rectBlocks(base, bw64, psm, x, y, x + 1u, y + 1u, blocks) || blocks.size() != 1u)
+                            continue;
+                        uint32_t cx = 0, cy = 0, cw = 0, ch = 0;
+                        ++checked;
+                        if (!gsblocks::blockCell(base, bw64, psm, blocks[0], cx, cy, cw, ch) || x < cx || x >= cx + cw ||
+                            y < cy || y >= cy + ch)
+                            ++mismatches;
+                    }
+            }
+            t.IsTrue(checked > 5000, "pixels checked");
+            t.Equals(mismatches, 0, "every pixel's block maps back to the cell holding that pixel");
+
+            // The Gameboyz case: a 16x16 CT32 CLUT at block 7876 lands at x 16-31, y 0-15 of target
+            // fbp 246 (CT32, fbw 1) - beside the 16x16 the target drew, so no readback is needed.
+            std::vector<uint32_t> clut;
+            t.IsTrue(gsblocks::rectBlocks(7876u, 1u, GS_PSM_CT32, 0u, 0u, 16u, 16u, clut), "CLUT blocks");
+            uint32_t x0 = 0xFFFFFFFFu, y0 = 0xFFFFFFFFu, x1 = 0u, y1 = 0u;
+            for (const uint32_t b : clut)
+            {
+                uint32_t cx = 0, cy = 0, cw = 0, ch = 0;
+                t.IsTrue(gsblocks::blockCell(246u * 32u, 1u, GS_PSM_CT32, b, cx, cy, cw, ch), "in the target");
+                x0 = std::min(x0, cx);
+                y0 = std::min(y0, cy);
+                x1 = std::max(x1, cx + cw);
+                y1 = std::max(y1, cy + ch);
+            }
+            t.Equals(x0, 16u, "left");
+            t.Equals(x1, 32u, "right");
+            t.Equals(y0, 0u, "top");
+            t.Equals(y1, 16u, "bottom");
+        });
+
         tc.Run("GSCpuBackend::ClutReadRect covers exactly the CLUT entries DecodeTexture reads", [](TestCase &t)
         {
             // Session 20: the GPU backend's CLUT readback check used the whole 16x16 palette for

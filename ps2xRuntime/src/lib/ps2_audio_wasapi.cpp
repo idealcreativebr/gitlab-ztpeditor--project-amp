@@ -88,11 +88,17 @@ namespace
         Sample sample = Sample::Float32;
         bool exclusive = false;      // opened in exclusive mode
         bool exclusiveAsked = false; // what was asked for when it was opened
+        // Session 29: the device's clock, to measure the output path (see notePathSample).
+        IAudioClock *clock = nullptr;
+        uint64_t clockFrequency = 0;
+        uint64_t written = 0;     // frames handed to WASAPI since the stream started
+        int64_t lastRenderNs = 0; // when the mixer last rendered (QPC ns)
 
         void close()
         {
             if (client != nullptr)
                 client->Stop();
+            release(clock);
             release(render);
             release(endpoint);
             release(client);
@@ -227,6 +233,8 @@ namespace
             mute = FALSE;
         s.endpointGain = mute ? 0.0f : std::clamp(std::pow(10.0f, db / 20.0f), 0.0f, 1.0f);
     }
+
+    void resetPathSamples(); // the measured output path, below
 
     bool open(IMMDeviceEnumerator *enumerator, Stream &s)
     {
@@ -413,10 +421,24 @@ namespace
         REFERENCE_TIME latency = 0;
         s.client->GetStreamLatency(&latency);
 
+        s.clockFrequency = 0;
+        if (SUCCEEDED(s.client->GetService(__uuidof(IAudioClock), reinterpret_cast<void **>(&s.clock))))
+        {
+            UINT64 frequency = 0;
+            if (SUCCEEDED(s.clock->GetFrequency(&frequency)))
+                s.clockFrequency = frequency;
+        }
+        s.written = 0;
+        s.lastRenderNs = 0;
+        resetPathSamples();
+
         // Start with the queue full of silence, so the first period is never short.
         BYTE *data = nullptr;
         if (SUCCEEDED(s.render->GetBuffer(s.target, &data)))
+        {
             s.render->ReleaseBuffer(s.target, AUDCLNT_BUFFERFLAGS_SILENT);
+            s.written = s.target;
+        }
         if (FAILED(s.client->Start()))
             return false;
 
@@ -493,12 +515,63 @@ namespace
         g_delayNowMs.store((static_cast<double>(d.written) - d.read) * 1000.0 / g_rate, std::memory_order_relaxed);
     }
 
+    // Session 29: the output path MEASURED - the user heard the music a few ms before the picture,
+    // and the path was a model (a period + the frames kept queued + WASAPI's stream latency) that
+    // counts too much in exclusive push mode (topped up every ~1 ms, the queue is below its target
+    // most of the time). The mixer's clock (framesNow) makes a block's first frame due when the
+    // previous block was rendered; the device's clock (IAudioClock) says when that frame plays.
+    // Their difference is the path: the median of the last 256.
+    int64_t qpcNs()
+    {
+        static const int64_t s_frequency = []()
+        {
+            LARGE_INTEGER f;
+            QueryPerformanceFrequency(&f);
+            return static_cast<int64_t>(f.QuadPart);
+        }();
+        LARGE_INTEGER c;
+        QueryPerformanceCounter(&c);
+        return static_cast<int64_t>(static_cast<double>(c.QuadPart) * 1e9 / static_cast<double>(s_frequency));
+    }
+
+    std::atomic<double> g_measuredPathMs{-1.0};
+    double g_pathSamples[256] = {};
+    uint32_t g_pathCount = 0;
+
+    void notePathSample(double ms)
+    {
+        if (!(ms > 0.0 && ms < 500.0))
+            return;
+        g_pathSamples[g_pathCount % 256u] = ms;
+        ++g_pathCount;
+        if (g_pathCount < 64u || g_pathCount % 32u != 0u)
+            return;
+        const uint32_t n = std::min<uint32_t>(g_pathCount, 256u);
+        double sorted[256];
+        std::copy(g_pathSamples, g_pathSamples + n, sorted);
+        std::nth_element(sorted, sorted + n / 2u, sorted + n);
+        const double median = sorted[n / 2u];
+        const double before = g_measuredPathMs.exchange(median, std::memory_order_relaxed);
+        if (before < 0.0 || std::fabs(before - median) >= 0.5)
+            std::fprintf(stderr, "[audio] output path: %.1f ms to the driver by the device clock (median of %u) + its own %.1f ms "
+                                 "(the model said %.1f)\n",
+                         median, n, ps2wasapi::status().streamLatencyMs, ps2wasapi::modelPathLatencyMs());
+    }
+
+    void resetPathSamples()
+    {
+        g_pathCount = 0;
+        g_measuredPathMs.store(-1.0, std::memory_order_relaxed);
+    }
+
     void writeFrames(Stream &s, uint32_t frames, std::vector<int16_t> &pcm)
     {
         BYTE *data = nullptr;
         if (FAILED(s.render->GetBuffer(frames, &data)) || data == nullptr)
             return;
         pcm.resize(static_cast<size_t>(frames) * 2u);
+        const int64_t renderNs = qpcNs();
+        const uint64_t first = s.written;
         g_render(pcm.data(), frames);
         holdBack(pcm.data(), frames);
         // Our volume x (exclusive) Windows', ramped across this write from where the last one ended,
@@ -559,6 +632,21 @@ namespace
             break;
         }
         s.render->ReleaseBuffer(frames, 0);
+        s.written += frames;
+
+        UINT64 position = 0, positionQpc = 0;
+        if (s.clock != nullptr && s.clockFrequency != 0u && s.lastRenderNs != 0 &&
+            SUCCEEDED(s.clock->GetPosition(&position, &positionQpc)) && positionQpc != 0u)
+        {
+            // positionQpc: the performance counter in 100 ns units when the device was at `position`.
+            const double playingFrame = static_cast<double>(position) * g_rate / static_cast<double>(s.clockFrequency);
+            const double playsAtNs = static_cast<double>(positionQpc) * 100.0 +
+                                     (static_cast<double>(first) - playingFrame) * 1e9 / g_rate;
+            // Without the hold-back the block's first frame would play here; with it, this slot
+            // carries older sound - the path itself is the same.
+            notePathSample((playsAtNs - static_cast<double>(s.lastRenderNs)) * 1e-6);
+        }
+        s.lastRenderNs = renderNs;
     }
 
     void threadMain(std::atomic<int> *result)
@@ -818,6 +906,23 @@ namespace ps2wasapi
     {
         if (!running())
             return 0.0;
+        // Session 29: measured by the device clock once there are enough samples (notePathSample),
+        // plus what the driver reports beyond it (WASAPI's stream latency: its own buffering, the
+        // bus, the converter - the clock counts a frame as played when the driver has taken it);
+        // until then the model - a period, the frames kept queued and the stream latency.
+        const double measured = g_measuredPathMs.load(std::memory_order_relaxed);
+        if (measured > 0.0)
+        {
+            std::lock_guard<std::mutex> lock(g_statusMutex);
+            return measured + g_status.streamLatencyMs;
+        }
+        return modelPathLatencyMs();
+    }
+
+    double modelPathLatencyMs()
+    {
+        if (!running())
+            return 0.0;
         std::lock_guard<std::mutex> lock(g_statusMutex);
         return 1000.0 * static_cast<double>(g_status.periodFrames + g_status.queuedFrames) / static_cast<double>(g_rate) +
                g_status.streamLatencyMs;
@@ -838,6 +943,7 @@ namespace ps2wasapi
     bool exclusiveActive() { return false; }
     Status status() { return Status{}; }
     double outputPathLatencyMs() { return 0.0; }
+    double modelPathLatencyMs() { return 0.0; }
     bool startLoopbackProbe(ProbeHeardFn) { return false; }
     void stopLoopbackProbe() {}
 }

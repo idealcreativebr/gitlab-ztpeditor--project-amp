@@ -896,8 +896,15 @@ void hostDisplayClockUpdate(int64_t t, double refreshHz, bool vsyncOn, bool dire
         // flip, the compositor's otherwise (its grid sat 5 ms (borderless) to 11 ms (exclusive) off
         // the display's here). Either one falls back to the other.
         int64_t vblank = 0, refreshNs = 0;
-        bool have = directFlip ? (hostRealVblank(vblank, refreshNs) || dwmVblank(vblank, refreshNs))
-                               : (dwmVblank(vblank, refreshNs) || hostRealVblank(vblank, refreshNs));
+        // PS2X_COMPOSED_CLOCK=real (test, session 29): the display's own vblank for a composed
+        // window too.
+        static const bool s_composedReal = []()
+        {
+            const char *value = std::getenv("PS2X_COMPOSED_CLOCK");
+            return value != nullptr && std::strcmp(value, "real") == 0;
+        }();
+        bool have = directFlip || s_composedReal ? (hostRealVblank(vblank, refreshNs) || dwmVblank(vblank, refreshNs))
+                                                 : (dwmVblank(vblank, refreshNs) || hostRealVblank(vblank, refreshNs));
         if (have)
             testSubdivide(vblank, refreshNs);
         if (have && refreshNs > 2000000 && refreshNs < 40000000)
