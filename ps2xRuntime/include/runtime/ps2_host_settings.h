@@ -62,6 +62,8 @@ struct HostSettings
     // silence while the window is in the background.
     int volume = 100;
     bool muteUnfocused = false;
+    // Session 28: WASAPI exclusive mode (ps2wasapi::setExclusive) - the lowest audio latency.
+    bool audioExclusive = false;
     // The game disc (session 22, ps2_disc.h): an image path, or "drive:M" for a disc drive. Empty =
     // ask at startup (the first-boot screen). Only the release layout uses it.
     std::string discSource;

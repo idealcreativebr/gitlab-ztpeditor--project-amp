@@ -912,6 +912,47 @@ void HarmonixSynth::Impl::dispatch(uint32_t function, const uint8_t *data, uint3
     }
 }
 
+namespace
+{
+    // Session 28: the note-on look-ahead the game gives decides how early its notes can be played.
+    // In Komputer Kontroller notes come 5-9 ms or 20-24 ms ahead (a frame apart, the mix shifting
+    // with the beat's phase - PS2X_SYNTH_LOOKAHEAD_LOG); a 10 ms compensation clamped the first
+    // group, so they sounded 1-5 ms late against the rest. The compensation now follows the 1st
+    // percentile of the last 512 note-ons' look-ahead, capped by the output path, and moves at most
+    // 0.25 ms per 64 note-ons so the music never jumps.
+    std::atomic<double> g_compensationMs{5.0};
+    uint8_t g_lookahead[512] = {};
+    uint32_t g_lookaheadCount = 0;
+
+    void noteLookahead(uint32_t delayMs, double capMs)
+    {
+        g_lookahead[g_lookaheadCount % 512u] = static_cast<uint8_t>(std::min<uint32_t>(delayMs, 255u));
+        ++g_lookaheadCount;
+        if (g_lookaheadCount % 64u != 0u || g_lookaheadCount < 128u)
+            return;
+        const uint32_t n = std::min<uint32_t>(g_lookaheadCount, 512u);
+        uint8_t sorted[512];
+        std::memcpy(sorted, g_lookahead, n);
+        std::nth_element(sorted, sorted + n / 100u, sorted + n);
+        const double target = std::min(capMs, static_cast<double>(sorted[n / 100u]));
+        const double current = g_compensationMs.load(std::memory_order_relaxed);
+        g_compensationMs.store(current + std::clamp(target - current, -0.25, 0.25), std::memory_order_relaxed);
+    }
+}
+
+double ps2SynthCompensationMs()
+{
+    static const double s_fixed = []()
+    {
+        const char *value = std::getenv("PS2X_AUDIO_COMPENSATE_MS");
+        return (value != nullptr && *value != 0) ? std::max(0.0, std::atof(value)) : -1.0;
+    }();
+    if (s_fixed >= 0.0)
+        return s_fixed;
+    return std::min(g_compensationMs.load(std::memory_order_relaxed),
+                    std::clamp(ps2AudioMixer().outputPathLatencyMs() - 1.0, 0.0, 10.0));
+}
+
 void HarmonixSynth::Impl::handleMidi(const uint8_t *data, uint32_t size)
 {
     // Events are {status, data1, data2, delay}. SYNTH_S.IRX's queue (`sub_10DC`, session 16,
@@ -927,18 +968,13 @@ void HarmonixSynth::Impl::handleMidi(const uint8_t *data, uint32_t size)
     // almost none under 10 ms), so on the console they sound exactly on time. Ours reach the speaker
     // our output path's latency later; played that much EARLIER, they arrive when the console's
     // would have. PS2X_AUDIO_COMPENSATE_MS sets it (0 = off); by default the output path's latency
-    // less 1 ms (the console's own DAC and TV), at most 10 ms - the least look-ahead the game gives,
-    // so every note moves by the same amount and none is pulled out of rhythm.
+    // less 1 ms (the console's own DAC and TV), at most 10 ms, and (session 28) never more than the
+    // least look-ahead the game currently gives (ps2SynthCompensationMs), so every note moves by the
+    // same amount and none is pulled out of rhythm.
     const uint32_t rate = ps2AudioMixer().sampleRate();
     const double base = static_cast<double>(ps2AudioMixer().framesNow()) + latencyMs * 0.001 * rate;
-    static const double s_fixedCompensation = []()
-    {
-        const char *value = std::getenv("PS2X_AUDIO_COMPENSATE_MS");
-        return (value != nullptr && *value != 0) ? std::max(0.0, std::atof(value)) : -1.0;
-    }();
-    const double compensationMs = s_fixedCompensation >= 0.0
-                                      ? s_fixedCompensation
-                                      : std::clamp(ps2AudioMixer().outputPathLatencyMs() - 1.0, 0.0, 10.0);
+    const double compensationMs = ps2SynthCompensationMs();
+    const double compensationCap = std::clamp(ps2AudioMixer().outputPathLatencyMs() - 1.0, 0.0, 10.0);
     uint32_t maxDelayMs = 0;
     uint32_t events = 0;
     for (uint32_t offset = 0; offset + 4u <= size; offset += 4u)
@@ -956,6 +992,33 @@ void HarmonixSynth::Impl::handleMidi(const uint8_t *data, uint32_t size)
                          ch, channels[ch].bank, channels[ch].instrument);
         }
         latency::midiEvent(data[offset], data[offset + 1u], data[offset + 2u], delayMs);
+        if ((data[offset] & 0xF0u) == 0x90u && data[offset + 2u] != 0u)
+            noteLookahead(delayMs, compensationCap);
+        {
+            // PS2X_SYNTH_LOOKAHEAD_LOG=1 (diag, session 28): note-on look-ahead per millisecond,
+            // every 10 s - how early the game sends its notes, which bounds the compensation.
+            static const bool s_log = []()
+            {
+                const char *value = std::getenv("PS2X_SYNTH_LOOKAHEAD_LOG");
+                return value != nullptr && *value != 0 && *value != '0';
+            }();
+            if (s_log && (data[offset] & 0xF0u) == 0x90u && data[offset + 2u] != 0u)
+            {
+                static uint32_t s_hist[64] = {};
+                static auto s_window = std::chrono::steady_clock::now();
+                ++s_hist[std::min<uint32_t>(delayMs, 63u)];
+                if (std::chrono::steady_clock::now() - s_window >= std::chrono::seconds(10))
+                {
+                    std::string line;
+                    for (uint32_t ms = 0; ms < 64u; ++ms)
+                        if (s_hist[ms] != 0u)
+                            line += " " + std::to_string(ms) + ":" + std::to_string(s_hist[ms]);
+                    std::fprintf(stderr, "[lookahead] compensation %.2f ms; note-ons by ms ahead:%s\n", ps2SynthCompensationMs(), line.c_str());
+                    std::memset(s_hist, 0, sizeof(s_hist));
+                    s_window = std::chrono::steady_clock::now();
+                }
+            }
+        }
         midiEvent(data[offset], data[offset + 1u], data[offset + 2u],
                   immediate ? 0u : static_cast<uint64_t>(frame));
         ++events;

@@ -1,5 +1,7 @@
 #include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_audio_mixer.h"
+#include "runtime/ps2_harmonix_synth.h"
+#include "runtime/ps2_audio_wasapi.h"
 #include "ps2x/iop/host_net.h"
 
 #include <algorithm>
@@ -81,6 +83,10 @@ HostSettings &hostSettings()
 void hostSettingsLoad()
 {
     hostDefaultKeyBindings(g_settings.keyBindings);
+    struct ApplyAfter
+    {
+        ~ApplyAfter() { ps2wasapi::setExclusive(g_settings.audioExclusive); } // before the audio opens
+    } applyAfter;
     std::ifstream in(settingsPath());
     if (!in)
         return;
@@ -152,6 +158,8 @@ void hostSettingsLoad()
             s.volume = std::clamp(number, 0, 100);
         else if (key == "mute_unfocused")
             s.muteUnfocused = number != 0;
+        else if (key == "audio_exclusive")
+            s.audioExclusive = number != 0;
         else if (key == "skip_intro")
             s.skipIntroMovie = number != 0;
         else if (key == "intro_seen")
@@ -178,10 +186,10 @@ int hostRumbleDelayMs()
 {
     if (g_settings.rumbleDelayMs >= 0)
         return g_settings.rumbleDelayMs;
-    // The music: the synth plays each note min(path - 1, 10) ms early (ps2_harmonix_synth.cpp) and
+    // The music: the synth plays each note ps2SynthCompensationMs() early (at most path - 1) and
     // the console's own DAC/TV take ~1 ms, so it is heard (path - early - 1) ms after a console's.
     const double path = ps2AudioMixer().outputPathLatencyMs();
-    const double early = std::clamp(path - 1.0, 0.0, 10.0);
+    const double early = ps2SynthCompensationMs();
     const double musicLate = std::max(0.0, path - early - 1.0);
     // The motors: libpad hands the actuator bytes to padman, which sends them with the next SIO2
     // transfer at VBlank - the game sets them ~2.5 ms after one VBlank, so ~14 ms later. Here they
@@ -237,6 +245,8 @@ void hostSettingsSave()
         << "volume=" << s.volume << "\n"
         << "# mute_unfocused: 1 = silent while the game window is in the background\n"
         << "mute_unfocused=" << (s.muteUnfocused ? 1 : 0) << "\n"
+        << "# audio_exclusive: 1 = the audio device in exclusive mode (lowest latency; other programs silent)\n"
+        << "audio_exclusive=" << (s.audioExclusive ? 1 : 0) << "\n"
         << "# online_dns: DNS server for online play (PS Rewired: 67.222.156.250; empty = the PC's own)\n"
         << "online_dns=" << s.onlineDns << "\n"
         << "# skip_intro: 1 = start at the title screen - no logos, no intro movie (turned on after the first start)\n"

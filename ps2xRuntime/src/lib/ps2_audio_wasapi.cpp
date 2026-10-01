@@ -61,6 +61,8 @@ namespace
     std::atomic<bool> g_run{false};
     std::atomic<bool> g_running{false};
     std::atomic<float> g_volume{1.0f};
+    std::atomic<bool> g_wantExclusive{false};
+    std::atomic<bool> g_exclusiveActive{false};
     ps2wasapi::RenderFn g_render = nullptr;
     uint32_t g_rate = 48000u;
     std::mutex g_statusMutex;
@@ -78,6 +80,8 @@ namespace
         uint32_t target = 0; // frames kept queued after each write
         uint32_t channels = 2;
         Sample sample = Sample::Float32;
+        bool exclusive = false;      // opened in exclusive mode
+        bool exclusiveAsked = false; // what was asked for when it was opened
 
         void close()
         {
@@ -131,9 +135,81 @@ namespace
         return Sample::Unsupported;
     }
 
+    // Session 28: exclusive mode at the device's smallest period. Tries our rate in float, 24-in-32,
+    // 32 and 16-bit PCM. PUSH mode (no event): event-driven exclusive makes the whole device buffer
+    // one period, so a wake-up a few ms late is a click (3 and 5.3 ms periods both clicked a few
+    // times in 20-30 s here); pushed, the device holds >= 30 ms and we keep ~2 periods queued,
+    // topped up from a 1 ms timer and widened after any underrun, as the shared path does. Windows
+    // wants the buffer aligned to the device's granularity: AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED gives
+    // the size it would take.
+    bool openExclusive(Stream &s, const std::string &name)
+    {
+        struct Try
+        {
+            Sample sample;
+            WORD bits, valid;
+            GUID sub;
+        };
+        const Try tries[] = {{Sample::Float32, 32, 32, kSubtypeFloat},
+                             {Sample::Int32, 32, 24, kSubtypePcm},
+                             {Sample::Int32, 32, 32, kSubtypePcm},
+                             {Sample::Int16, 16, 16, kSubtypePcm}};
+        auto fresh = [&]() -> bool
+        {
+            release(s.client);
+            return SUCCEEDED(s.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(&s.client)));
+        };
+        for (const Try &t : tries)
+        {
+            WAVEFORMATEXTENSIBLE f{};
+            f.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+            f.Format.nChannels = 2;
+            f.Format.nSamplesPerSec = g_rate;
+            f.Format.wBitsPerSample = t.bits;
+            f.Format.nBlockAlign = static_cast<WORD>(2u * t.bits / 8u);
+            f.Format.nAvgBytesPerSec = g_rate * f.Format.nBlockAlign;
+            f.Format.cbSize = 22;
+            f.Samples.wValidBitsPerSample = t.valid;
+            f.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+            f.SubFormat = t.sub;
+            if (s.client->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &f.Format, nullptr) != S_OK)
+                continue;
+            REFERENCE_TIME defaultPeriod = 0, minimumPeriod = 0;
+            s.client->GetDevicePeriod(&defaultPeriod, &minimumPeriod);
+            const REFERENCE_TIME period = minimumPeriod > 0 ? minimumPeriod : defaultPeriod;
+            REFERENCE_TIME buffer = std::max<REFERENCE_TIME>(period * 8, 300000);
+            HRESULT hr = s.client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, 0, buffer, period, &f.Format, nullptr);
+            if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED)
+            {
+                UINT32 frames = 0;
+                s.client->GetBufferSize(&frames);
+                buffer = static_cast<REFERENCE_TIME>(10000000.0 * frames / g_rate + 0.5);
+                if (!fresh())
+                    return false;
+                hr = s.client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, 0, buffer, period, &f.Format, nullptr);
+            }
+            if (SUCCEEDED(hr))
+            {
+                s.sample = t.sample;
+                s.channels = 2;
+                s.exclusive = true;
+                s.period = static_cast<uint32_t>(period * g_rate / 10000000ll);
+                std::fprintf(stderr, "[audio] %s: EXCLUSIVE mode, %u-bit %s, period %.2f ms, buffer %.2f ms\n", name.c_str(),
+                             t.valid, t.sample == Sample::Float32 ? "float" : "PCM", period / 10000.0, buffer / 10000.0);
+                return true;
+            }
+            if (!fresh())
+                return false;
+        }
+        std::fprintf(stderr, "[audio] %s: exclusive mode not available - shared mode instead\n", name.c_str());
+        return false;
+    }
+
     bool open(IMMDeviceEnumerator *enumerator, Stream &s)
     {
         s.close();
+        s.exclusive = false;
+        s.exclusiveAsked = g_wantExclusive.load(std::memory_order_relaxed);
         if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &s.device)))
             return false;
         {
@@ -178,7 +254,22 @@ namespace
 
         bool lowLatency = false;
         HRESULT hr = E_FAIL;
-        if (native && client3 != nullptr)
+        if (s.exclusiveAsked)
+        {
+            if (client3 != nullptr)
+            {
+                // openExclusive works on a plain IAudioClient; this one is the same object.
+                client3 = nullptr;
+            }
+            if (openExclusive(s, name))
+                hr = S_OK;
+            else if (s.client == nullptr)
+            {
+                CoTaskMemFree(mix);
+                return false;
+            }
+        }
+        if (FAILED(hr) && native && client3 != nullptr)
         {
             UINT32 def = 0, fundamental = 0, minPeriod = 0, maxPeriod = 0;
             if (SUCCEEDED(client3->GetSharedModeEnginePeriod(mix, &def, &fundamental, &minPeriod, &maxPeriod)) &&
@@ -242,26 +333,41 @@ namespace
             s.channels = native ? mix->nChannels : 2u;
             s.sample = native ? mixSample : Sample::Float32;
         }
-        else
+        else if (!s.exclusive)
         {
             s.channels = mix->nChannels;
             s.sample = mixSample;
         }
-        const uint32_t deviceRate = mix->nSamplesPerSec;
-        const uint32_t deviceChannels = mix->nChannels;
+        const uint32_t deviceRate = s.exclusive ? g_rate : mix->nSamplesPerSec;
+        const uint32_t deviceChannels = s.exclusive ? 2u : mix->nChannels;
         CoTaskMemFree(mix);
 
         if (FAILED(s.client->GetBufferSize(&s.bufferFrames)) || s.bufferFrames == 0u)
             return false;
-        s.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (s.event == nullptr || FAILED(s.client->SetEventHandle(s.event)) ||
-            FAILED(s.client->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void **>(&s.render))))
-            return false;
+        if (s.exclusive)
+        {
+            // Pushed: woken every millisecond by a high-resolution periodic timer (session 28).
+            s.event = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+            LARGE_INTEGER due;
+            due.QuadPart = -10000;
+            if (s.event == nullptr || !SetWaitableTimer(s.event, &due, 1, nullptr, nullptr, FALSE) ||
+                FAILED(s.client->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void **>(&s.render))))
+                return false;
+        }
+        else
+        {
+            s.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (s.event == nullptr || FAILED(s.client->SetEventHandle(s.event)) ||
+                FAILED(s.client->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void **>(&s.render))))
+                return false;
+        }
         if (s.period == 0u)
             s.period = std::max(1u, s.bufferFrames / 2u);
         // What the engine takes at its next pass, plus a margin for our own wake-up: 128 frames
         // (2.7 ms) on a 10 ms period, a whole period on a small one. An underrun widens it.
         s.target = std::min(s.bufferFrames, s.period + (s.period >= 256u ? 128u : s.period));
+        if (s.exclusive)
+            s.target = std::min(s.bufferFrames / 2u, 2u * s.period + 96u); // ~2 periods + 2 ms
         REFERENCE_TIME latency = 0;
         s.client->GetStreamLatency(&latency);
 
@@ -274,7 +380,9 @@ namespace
 
         std::lock_guard<std::mutex> lock(g_statusMutex);
         g_status = ps2wasapi::Status{};
-        g_status.lowLatency = lowLatency;
+        g_status.lowLatency = lowLatency || s.exclusive;
+        g_status.exclusive = s.exclusive;
+        g_exclusiveActive.store(s.exclusive, std::memory_order_relaxed);
         g_status.periodFrames = s.period;
         g_status.queuedFrames = s.target;
         g_status.streamLatencyMs = static_cast<double>(latency) / 10000.0;
@@ -283,7 +391,7 @@ namespace
         std::snprintf(g_status.device, sizeof(g_status.device), "%s", name.c_str());
         std::fprintf(stderr,
                      "[audio] WASAPI %s stream on %s: %u-frame period (%.2f ms), %u frames queued, buffer %u, stream latency %.2f ms, device %u Hz %u ch\n",
-                     lowLatency ? "low-latency" : "shared", name.c_str(), s.period, 1000.0 * s.period / g_rate, s.target,
+                     s.exclusive ? "exclusive" : lowLatency ? "low-latency" : "shared", name.c_str(), s.period, 1000.0 * s.period / g_rate, s.target,
                      s.bufferFrames, g_status.streamLatencyMs, deviceRate, deviceChannels);
         return true;
     }
@@ -376,9 +484,10 @@ namespace
                 else if (SUCCEEDED(hr))
                 {
                     // Empty when the engine came for more: it played silence (a click). Keep more.
-                    if (padding == 0u && wait == WAIT_OBJECT_0 && s.target < std::min(s.bufferFrames, 2u * s.period))
+                    const uint32_t most = s.exclusive ? s.bufferFrames / 2u : std::min(s.bufferFrames, 2u * s.period);
+                    if (padding == 0u && wait == WAIT_OBJECT_0 && s.target < most)
                     {
-                        s.target = std::min({s.bufferFrames, 2u * s.period, s.target + 128u});
+                        s.target = std::min(most, s.target + (s.exclusive ? s.period : 128u));
                         std::lock_guard<std::mutex> lock(g_statusMutex);
                         g_status.queuedFrames = s.target;
                         ++g_status.underruns;
@@ -396,6 +505,8 @@ namespace
                 const std::wstring id = defaultDeviceId(enumerator);
                 reopen = !id.empty() && id != s.id;
             }
+            if (!reopen && g_wantExclusive.load(std::memory_order_relaxed) != s.exclusiveAsked)
+                reopen = true; // the Audio tab's exclusive switch
             if (reopen)
             {
                 std::fprintf(stderr, "[audio] output device changed or lost - reopening\n");
@@ -556,6 +667,16 @@ namespace ps2wasapi
         return g_running.load(std::memory_order_acquire);
     }
 
+    bool exclusiveActive()
+    {
+        return g_exclusiveActive.load(std::memory_order_relaxed);
+    }
+
+    void setExclusive(bool exclusive)
+    {
+        g_wantExclusive.store(exclusive, std::memory_order_relaxed);
+    }
+
     void setVolume(float volume)
     {
         g_volume.store(volume, std::memory_order_relaxed);
@@ -585,6 +706,8 @@ namespace ps2wasapi
     void stop() {}
     bool running() { return false; }
     void setVolume(float) {}
+    void setExclusive(bool) {}
+    bool exclusiveActive() { return false; }
     Status status() { return Status{}; }
     double outputPathLatencyMs() { return 0.0; }
     bool startLoopbackProbe(ProbeHeardFn) { return false; }

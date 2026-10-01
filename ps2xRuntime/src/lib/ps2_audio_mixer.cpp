@@ -1110,7 +1110,9 @@ void PS2AudioMixer::noteOutputTiming(int64_t nowNs, uint32_t frames)
         const int64_t periodNs = m_sampleRate != 0u ? static_cast<int64_t>(m_timingPrevFrames) * 1000000000ll /
                                                           static_cast<int64_t>(m_sampleRate)
                                                     : 0;
-        if (periodNs > 0 && gap * 2 > periodNs * 3 && nowNs - m_timingStartNs > 1000000000ll)
+        // Session 28: not for the pushed exclusive stream - it writes ~1 ms at a time with a deeper
+        // queue; "output ran dry" is its click report.
+        if (periodNs > 0 && gap * 2 > periodNs * 3 && nowNs - m_timingStartNs > 1000000000ll && !ps2wasapi::exclusiveActive())
         {
             m_lateCallbacks.fetch_add(1u, std::memory_order_relaxed);
             atomicMax(m_lateMaxGapNs, gap);

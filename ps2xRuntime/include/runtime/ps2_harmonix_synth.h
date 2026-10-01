@@ -35,6 +35,11 @@
 #include <string>
 #include <vector>
 
+// Session 28: how much earlier than the game asks the synth plays its notes (ms) - the output
+// path's extra latency, but never more than the least look-ahead the game currently gives its
+// notes. Any thread.
+double ps2SynthCompensationMs();
+
 class HarmonixSynth
 {
 public:

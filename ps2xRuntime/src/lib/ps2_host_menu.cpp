@@ -481,6 +481,12 @@ namespace
         }
         if (ImGui::Checkbox("Mute when the game is in the background", &hs.muteUnfocused))
             changed = true;
+        if (ImGui::Checkbox("Exclusive audio (lowest latency)", &hs.audioExclusive))
+            changed = true;
+        hint(hs.audioExclusive
+                 ? "The game has the audio device to itself, at its shortest period: the music reaches you sooner. Other "
+                   "programs are silent while it runs, and Windows' volume slider may not apply - use the slider above."
+                 : "Shares the audio device with other programs (Windows mixes them), at a longer period.");
 
         heading("Output");
         const PS2AudioMixer &mixer = ps2AudioMixer();
@@ -491,7 +497,7 @@ namespace
             std::snprintf(text, sizeof(text), "%s: %.2f ms periods%s. About %.0f ms from a note to the device; the music plays up to 10 ms early "
                                               "to make up for it, so it lands where the console would play it.",
                           out.device[0] ? out.device : "Default device", out.periodFrames * 1000.0 / std::max(1u, mixer.sampleRate()),
-                          out.lowLatency ? " (low-latency mode)" : "", mixer.outputPathLatencyMs());
+                          out.exclusive ? " (exclusive mode)" : out.lowLatency ? " (low-latency mode)" : "", mixer.outputPathLatencyMs());
             hint(text);
             if (!out.lowLatency)
                 hint("This device's driver offers no shorter periods. Built-in audio on most PCs does.");

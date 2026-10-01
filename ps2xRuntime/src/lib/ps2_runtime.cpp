@@ -54,6 +54,7 @@ void ps2EnableVif1Async(); // ps2_memory.cpp: turns the VIF1 worker on for the g
 #include "runtime/ps2_host_settings.h"
 #include "rlgl.h" // rlGetShaderIdDefault (the Area filter, session 28)
 #include "runtime/ps2_disc.h"
+#include "runtime/ps2_audio_wasapi.h"
 #include <iterator>
 #include <unordered_map>
 #include <mutex>
@@ -4327,6 +4328,7 @@ void PS2Runtime::run()
                                                          : std::max(target, s_launcherGain - step);
                 want *= s_launcherGain;
             }
+            ps2wasapi::setExclusive(hs.audioExclusive); // session 28: the Audio tab's switch, live
             if (want != ps2AudioMixer().outputVolume())
                 ps2AudioMixer().setOutputVolume(want);
         }

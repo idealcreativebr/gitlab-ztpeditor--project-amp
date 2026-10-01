@@ -20,10 +20,18 @@ namespace ps2wasapi
     void stop();
     bool running();
     void setVolume(float volume); // linear gain after the mixer (the F2 volume)
+    // Session 28: open the device in EXCLUSIVE mode at its smallest period (~3 ms on most devices,
+    // where shared mode may only offer 10 ms): the lowest latency, but other programs go silent and
+    // Windows' volume slider may not apply. Falls back to shared if the device refuses. Any thread;
+    // the output thread re-opens the device when it changes.
+    void setExclusive(bool exclusive);
+    // The stream is open in exclusive (pushed) mode now - cheap, for the output thread's callers.
+    bool exclusiveActive();
 
     struct Status
     {
         bool lowLatency = false;      // IAudioClient3 at a small engine period
+        bool exclusive = false;       // exclusive mode (session 28)
         uint32_t periodFrames = 0;    // engine period
         uint32_t queuedFrames = 0;    // what we keep written ahead of the engine
         double streamLatencyMs = 0.0; // the engine + device (IAudioClient::GetStreamLatency)
