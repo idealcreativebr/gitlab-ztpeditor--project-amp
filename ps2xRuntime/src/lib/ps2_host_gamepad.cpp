@@ -69,6 +69,7 @@ namespace
     // ---- Requests from the menu (any thread -> the PadPoll thread) -----------------------------
     std::mutex g_requestMutex;
     std::vector<std::pair<int, int>> g_assignRequests; // instance id, player (-1 = take the seat away)
+    std::atomic<bool> g_assignPending{false};          // a request is waiting (the 1 kHz poll skips otherwise)
     std::string g_padOrder[kHostPadPlayers];           // GUID per player, as last arranged by hand
     std::atomic<int> g_driver{static_cast<int>(HostPadDriver::Automatic)};
 
@@ -546,10 +547,17 @@ namespace
     // player 1 empty).
     void seatPads()
     {
+        // Nothing to do on almost every poll: no request from the menu, nobody waiting for a seat.
+        bool waitingAny = false;
+        for (const Pad &p : g_pads)
+            waitingAny = waitingAny || (p.player < 0 && !p.benched);
+        if (!waitingAny && !g_assignPending.load(std::memory_order_acquire))
+            return;
         std::vector<std::pair<int, int>> requests;
         std::string order[kHostPadPlayers];
         {
             std::lock_guard<std::mutex> lock(g_requestMutex);
+            g_assignPending.store(false, std::memory_order_relaxed);
             requests.swap(g_assignRequests);
             for (int i = 0; i < kHostPadPlayers; ++i)
                 order[i] = g_padOrder[i];
@@ -1004,6 +1012,7 @@ void ps2HostGamepadAssign(int instanceId, int player)
 {
     std::lock_guard<std::mutex> lock(g_requestMutex);
     g_assignRequests.emplace_back(instanceId, player);
+    g_assignPending.store(true, std::memory_order_release);
 }
 
 void ps2HostGamepadSetDriver(HostPadDriver driver)

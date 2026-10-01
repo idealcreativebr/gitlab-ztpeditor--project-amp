@@ -212,7 +212,21 @@ namespace
     constexpr size_t kMaxRecordedDraws = 200000u;
 
     constexpr uint32_t kPageCount = 512u; // 4 MB of local memory in 8 KB pages
-    constexpr uint32_t kTargetHeight = 1024u;
+    constexpr uint32_t kTargetHeight = 1024u;       // the tallest a target grows to
+    // Session 28: targets start this tall and grow to kTargetHeight only when a draw, a clear, a
+    // texture read or the display reaches further. Amplitude never draws past row 512, and at 5x a
+    // 1024-row 640-wide target was 65 MB (and its depth buffer as much again): ~490 MB of GPU memory
+    // in a song at 4K - system RAM on an integrated GPU.
+    constexpr uint32_t kTargetInitialHeight = 512u;
+    bool targetsStartFull()
+    {
+        static const bool s_full = []()
+        {
+            const char *value = std::getenv("PS2X_GPU_TARGET_ROWS"); // "1024" = the old fixed size
+            return value != nullptr && std::atoi(value) >= 1024;
+        }();
+        return s_full;
+    }
 
     bool isPsm16(uint8_t psm) { return psm == GS_PSM_CT16 || psm == GS_PSM_CT16S; }
 
@@ -937,7 +951,7 @@ struct GSGpuBackend::Impl
         t.fbw = bw;
         t.psm = psm;
         t.width = bw * 64u;
-        t.height = kTargetHeight;
+        t.height = targetsStartFull() ? kTargetHeight : kTargetInitialHeight;
         glGenTextures(1, &t.tex);
         glBindTexture(GL_TEXTURE_2D, t.tex);
         // A PSMCT16 target is 5:5:5:1 on the GS. Rendering it into RGB5_A1 makes every blend read
@@ -1151,6 +1165,92 @@ struct GSGpuBackend::Impl
                          static_cast<GLsizei>(kPresHeight * scale), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         }
         std::fprintf(stderr, "[gpu] internal resolution x%u\n", scale);
+    }
+
+    // Session 28: rows [y0, y1) of a target from local memory, scaled up into the GL copy.
+    void seedRows(Target &t, uint32_t y0, uint32_t y1)
+    {
+        if (y1 <= y0)
+            return;
+        const uint32_t h = y1 - y0;
+        scratch.resize(static_cast<size_t>(t.width) * h);
+        cpu.ReadFrameRect(t.psm, t.fbp, t.fbw, 0, y0, t.width, h, scratch.data());
+        if (isPsm16(t.psm))
+            for (uint32_t &px : scratch)
+                px = (px & 0xFFF8F8F8u) | ((px >> 5) & 0x00070707u);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        ensureStage(t.width, h);
+        glBindTexture(GL_TEXTURE_2D, stageTex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(t.width), static_cast<GLsizei>(h), GL_RGBA,
+                        GL_UNSIGNED_BYTE, scratch.data());
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, stageFbo);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t.readFbo);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glBlitFramebuffer(0, 0, static_cast<GLint>(t.width), static_cast<GLint>(h), 0, static_cast<GLint>(y0 * scale),
+                          static_cast<GLint>(t.width * scale), static_cast<GLint>(y1 * scale), GL_COLOR_BUFFER_BIT,
+                          GL_NEAREST);
+        glEnable(GL_SCISSOR_TEST);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        appliedFbo = 0xFFFFFFFFu;
+        appliedValid = false;
+    }
+
+    // Session 28: make target `index` at least `rows` tall (up to kTargetHeight): a new GL texture,
+    // the rows the GPU holds copied across on the GPU, the new rows seeded from local memory (the GPU
+    // never drew there). Framebuffers on the old texture are dropped; depth buffers follow the size.
+    void growTarget(int32_t index, uint32_t rows)
+    {
+        Target &t = targets[static_cast<size_t>(index)];
+        if (rows <= t.height || t.height >= kTargetHeight)
+            return;
+        endSegment(); // pending draws still name the old texture
+        const uint32_t oldHeight = t.height;
+        const uint32_t newHeight = kTargetHeight;
+        GLuint tex = 0;
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, isPsm16(t.psm) ? GL_RGB5_A1 : GL_RGBA8, static_cast<GLsizei>(t.width * scale),
+                     static_cast<GLsizei>(newHeight * scale), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        GLuint fbo = 0;
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, t.readFbo);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        const GLint w = static_cast<GLint>(t.width * scale), h = static_cast<GLint>(oldHeight * scale);
+        glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glEnable(GL_SCISSOR_TEST);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &t.readFbo);
+        glDeleteTextures(1, &t.tex);
+        t.readFbo = fbo;
+        t.tex = tex;
+        t.height = newHeight;
+        for (auto it = fbos.begin(); it != fbos.end();)
+        {
+            if (static_cast<int32_t>(it->first >> 32) == index)
+            {
+                glDeleteFramebuffers(1, &it->second);
+                it = fbos.erase(it);
+            }
+            else
+                ++it;
+        }
+        seedRows(t, oldHeight, newHeight);
+        t.usedRows = std::max(t.usedRows, newHeight);
+        haveLastGsState = false;
+        appliedValid = false;
+        appliedFbo = 0xFFFFFFFFu;
+        std::fprintf(stderr, "[gpu] target fbp=%u fbw=%u psm=0x%X grew to %u rows (asked %u)\n", t.fbp, t.fbw, t.psm,
+                     newHeight, rows);
     }
 
     // Local memory -> GPU, when a transfer or a CPU-side clear changed a target's pixels.
@@ -1453,6 +1553,8 @@ struct GSGpuBackend::Impl
         const int32_t index = findTarget(tex.tbp0 / 32u, tex.tbw, tex.psm);
         if (index < 0 || index == ds.target)
             return -1;
+        if (h > targets[index].height && h <= kTargetHeight)
+            growTarget(index, h); // session 28: read as a taller texture than the target has grown to
         const Target &t = targets[index];
         if (!t.gpuDirty || h > t.height)
             return -1; // nothing only the GPU holds: the ordinary (cached) decode is as good
@@ -1626,6 +1728,7 @@ struct GSGpuBackend::Impl
         const GSContext &ctx = st.context;
 
         ds.target = ensureTarget(ctx.frame.fbp, ctx.frame.fbw, ctx.frame.psm);
+        growTarget(ds.target, static_cast<uint32_t>(ctx.scissor.y1) + 1u); // session 28
         Target &t = targets[ds.target];
         if (t.cpuDirty || allTargetsCpuDirty.load(std::memory_order_relaxed))
         {
@@ -2272,6 +2375,7 @@ struct GSGpuBackend::Impl
         stats.clears++;
         endSegment();
         const int32_t ti = ensureTarget(ctx.frame.fbp, ctx.frame.fbw, ctx.frame.psm);
+        growTarget(ti, static_cast<uint32_t>(ctx.scissor.y1) + 1u); // session 28
         Target &t = targets[ti];
         if (ctx.frame.fbmsk != 0u)
         {
@@ -2591,6 +2695,7 @@ struct GSGpuBackend::Impl
         {
             if (!c.valid)
                 continue;
+            growTarget(c.target, c.oy + c.h); // session 28: shown rows past the target's height
             Target &t = targets[c.target];
             if (t.cpuDirty)
                 uploadTarget(t); // a transfer wrote it (an FMV frame, say)
