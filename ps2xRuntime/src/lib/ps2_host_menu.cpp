@@ -482,10 +482,16 @@ namespace
         if (ImGui::Checkbox("Mute when the game is in the background", &hs.muteUnfocused))
             changed = true;
         if (ImGui::Checkbox("Exclusive audio (lowest latency)", &hs.audioExclusive))
+        {
+            // Session 28 (user): exclusive output skips Windows' mixer and came out much louder -
+            // turning it on starts at half volume; the slider above sets it from there.
+            if (hs.audioExclusive)
+                hs.volume = 50;
             changed = true;
+        }
         hint(hs.audioExclusive
                  ? "The game has the audio device to itself, at its shortest period: the music reaches you sooner. Other "
-                   "programs are silent while it runs, and Windows' volume slider may not apply - use the slider above."
+                   "programs are silent while it runs. Windows' volume slider still applies, as in shared mode."
                  : "Shares the audio device with other programs (Windows mixes them), at a longer period.");
 
         heading("Output");

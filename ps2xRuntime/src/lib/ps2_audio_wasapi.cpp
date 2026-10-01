@@ -13,6 +13,7 @@
 #endif
 #include <windows.h>
 #include <audioclient.h>
+#include <endpointvolume.h>
 #include <mmdeviceapi.h>
 #include <propidl.h>
 #include <propsys.h>
@@ -73,6 +74,11 @@ namespace
         IMMDevice *device = nullptr;
         IAudioClient *client = nullptr;
         IAudioRenderClient *render = nullptr;
+        IAudioEndpointVolume *endpoint = nullptr; // exclusive + no hardware volume: Windows' slider, applied by us
+        bool softwareVolume = false;              // ... its slider (the device has no hardware volume)
+        bool softwareMute = false;                // ... its mute (no hardware mute)
+        float endpointGain = 1.0f;                // Windows' volume x mute while we apply them, else 1
+        float appliedGain = -1.0f;                // the gain the last write ended on (-1: start at the target)
         HANDLE event = nullptr;
         std::wstring id;
         uint32_t bufferFrames = 0;
@@ -88,6 +94,7 @@ namespace
             if (client != nullptr)
                 client->Stop();
             release(render);
+            release(endpoint);
             release(client);
             release(device);
             if (event != nullptr)
@@ -203,6 +210,22 @@ namespace
         }
         std::fprintf(stderr, "[audio] %s: exclusive mode not available - shared mode instead\n", name.c_str());
         return false;
+    }
+
+    // Session 28: Windows applies its volume slider and mute in its mixer when the device has no
+    // hardware volume - which an exclusive stream bypasses: it played at full level (a jump when
+    // switching, the slider dead). The device's own dB level, as the mixer would apply it.
+    void readEndpointGain(Stream &s)
+    {
+        if (s.endpoint == nullptr)
+            return;
+        float db = 0.0f;
+        BOOL mute = FALSE;
+        if (s.softwareVolume && FAILED(s.endpoint->GetMasterVolumeLevel(&db)))
+            return;
+        if (s.softwareMute && FAILED(s.endpoint->GetMute(&mute)))
+            mute = FALSE;
+        s.endpointGain = mute ? 0.0f : std::clamp(std::pow(10.0f, db / 20.0f), 0.0f, 1.0f);
     }
 
     bool open(IMMDeviceEnumerator *enumerator, Stream &s)
@@ -344,6 +367,25 @@ namespace
 
         if (FAILED(s.client->GetBufferSize(&s.bufferFrames)) || s.bufferFrames == 0u)
             return false;
+        s.endpointGain = 1.0f;
+        s.appliedGain = s.exclusiveAsked ? 0.0f : -1.0f; // exclusive fades in (see writeFrames)
+        if (s.exclusive &&
+            SUCCEEDED(s.device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(&s.endpoint))))
+        {
+            DWORD hardware = 0;
+            if (FAILED(s.endpoint->QueryHardwareSupport(&hardware)))
+                hardware = 0;
+            s.softwareVolume = (hardware & ENDPOINT_HARDWARE_SUPPORT_VOLUME) == 0u;
+            s.softwareMute = (hardware & ENDPOINT_HARDWARE_SUPPORT_MUTE) == 0u;
+            readEndpointGain(s);
+            float slider = 1.0f;
+            s.endpoint->GetMasterVolumeLevelScalar(&slider);
+            std::fprintf(stderr, "[audio] exclusive: Windows' volume %.0f%% - %s (gain %.3f), mute %s\n", 100.0f * slider,
+                         s.softwareVolume ? "applied by the game" : "the device's own", s.endpointGain,
+                         s.softwareMute ? "applied by the game" : "the device's own");
+            if (!s.softwareVolume && !s.softwareMute)
+                release(s.endpoint); // the device follows the slider itself, exclusive or not
+        }
         if (s.exclusive)
         {
             // Pushed: woken every millisecond by a high-resolution periodic timer (session 28).
@@ -403,16 +445,26 @@ namespace
             return;
         pcm.resize(static_cast<size_t>(frames) * 2u);
         g_render(pcm.data(), frames);
-        const float gain = g_volume.load(std::memory_order_relaxed);
+        // Our volume x (exclusive) Windows', ramped across this write from where the last one ended,
+        // at most full scale per half second: moving either slider never steps the level mid-wave (a
+        // click), and an exclusive stream fades in from silence instead of starting at full level.
+        const float target = g_volume.load(std::memory_order_relaxed) * s.endpointGain;
+        const float from = s.appliedGain < 0.0f ? target : s.appliedGain;
+        const float most = static_cast<float>(frames) * 2.0f / static_cast<float>(g_rate);
+        const float to = from + std::clamp(target - from, -most, most);
+        const float step = frames > 0u ? (to - from) / static_cast<float>(frames) : 0.0f;
+        s.appliedGain = to;
+        auto gainAt = [from, step](uint32_t i)
+        { return from + step * static_cast<float>(i + 1u); };
         const uint32_t ch = s.channels;
         switch (s.sample)
         {
         case Sample::Float32:
         {
             float *out = reinterpret_cast<float *>(data);
-            const float scale = gain / 32768.0f;
             for (uint32_t i = 0; i < frames; ++i)
             {
+                const float scale = gainAt(i) / 32768.0f;
                 out[i * ch + 0u] = static_cast<float>(pcm[i * 2u + 0u]) * scale;
                 out[i * ch + 1u] = static_cast<float>(pcm[i * 2u + 1u]) * scale;
                 for (uint32_t c = 2; c < ch; ++c)
@@ -425,6 +477,7 @@ namespace
             int16_t *out = reinterpret_cast<int16_t *>(data);
             for (uint32_t i = 0; i < frames; ++i)
             {
+                const float gain = gainAt(i);
                 out[i * ch + 0u] = static_cast<int16_t>(std::lround(pcm[i * 2u + 0u] * gain));
                 out[i * ch + 1u] = static_cast<int16_t>(std::lround(pcm[i * 2u + 1u] * gain));
                 for (uint32_t c = 2; c < ch; ++c)
@@ -437,6 +490,7 @@ namespace
             int32_t *out = reinterpret_cast<int32_t *>(data);
             for (uint32_t i = 0; i < frames; ++i)
             {
+                const float gain = gainAt(i);
                 out[i * ch + 0u] = static_cast<int32_t>(std::lround(pcm[i * 2u + 0u] * gain)) * 65536;
                 out[i * ch + 1u] = static_cast<int32_t>(std::lround(pcm[i * 2u + 1u] * gain)) * 65536;
                 for (uint32_t c = 2; c < ch; ++c)
@@ -471,9 +525,15 @@ namespace
         g_running.store(true, std::memory_order_release);
         std::vector<int16_t> pcm;
         auto lastDeviceCheck = std::chrono::steady_clock::now();
+        auto lastVolumeCheck = lastDeviceCheck;
         while (g_run.load(std::memory_order_acquire))
         {
             const DWORD wait = WaitForSingleObject(s.event, 200);
+            if (s.endpoint != nullptr && std::chrono::steady_clock::now() - lastVolumeCheck > std::chrono::milliseconds(50))
+            {
+                lastVolumeCheck = std::chrono::steady_clock::now();
+                readEndpointGain(s); // the slider or the keyboard's volume keys moved
+            }
             bool reopen = false;
             if (wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT)
             {
