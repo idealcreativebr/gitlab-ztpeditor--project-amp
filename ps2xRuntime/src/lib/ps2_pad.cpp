@@ -64,9 +64,10 @@ namespace
         {KEY_LEFT_BRACKET, 0x2F}, {KEY_RIGHT_BRACKET, 0x30}, {KEY_BACKSLASH, 0x31},
         {KEY_SEMICOLON, 0x33}, {KEY_APOSTROPHE, 0x34}, {KEY_GRAVE, 0x35}, {KEY_COMMA, 0x36},
         {KEY_PERIOD, 0x37}, {KEY_SLASH, 0x38}, {KEY_CAPS_LOCK, 0x39},
-        // F1-F3 are the runtime's (debugger, settings, this switch); the game's F-key macros keep F4-F12.
+        // F1-F3 are the runtime's (debugger, settings, this switch); the game's F-key macros keep F4-F12,
+        // except F11 - the bug snapshot (session 28).
         {KEY_F4, 0x3D}, {KEY_F5, 0x3E}, {KEY_F6, 0x3F}, {KEY_F7, 0x40}, {KEY_F8, 0x41},
-        {KEY_F9, 0x42}, {KEY_F10, 0x43}, {KEY_F11, 0x44}, {KEY_F12, 0x45},
+        {KEY_F9, 0x42}, {KEY_F10, 0x43}, {KEY_F12, 0x45},
         {KEY_PRINT_SCREEN, 0x46}, {KEY_SCROLL_LOCK, 0x47}, {KEY_PAUSE, 0x48}, {KEY_INSERT, 0x49},
         {KEY_HOME, 0x4A}, {KEY_PAGE_UP, 0x4B}, {KEY_DELETE, 0x4C}, {KEY_END, 0x4D},
         {KEY_PAGE_DOWN, 0x4E}, {KEY_RIGHT, 0x4F}, {KEY_LEFT, 0x50}, {KEY_DOWN, 0x51}, {KEY_UP, 0x52},

@@ -2,6 +2,8 @@
 // Remove with the rest of session 5's probes.
 #pragma once
 
+#include <string>
+
 #include <cstdint>
 
 namespace ps2xgfx
@@ -110,6 +112,10 @@ namespace ps2xgfx
     // the same script. PS2X_GIF_DUMP_AFTER / PS2X_GIF_DUMP_FRAMES pick the window.
     void gifDumpPacket(uint32_t pathId, const uint8_t *data, uint32_t sizeBytes);
     void gifDumpFlip();
+    // Session 28, the player's bug snapshot (F11): from the next flip, the GS memory (4 MB, to
+    // <base>.vram) and the GIF packets of `frames` frames (to <base>.gif, PS2X_GIF_DUMP's format).
+    // Any thread; false if one is already running.
+    bool gifSnapshotArm(const std::string &base, int frames);
 
     // Prints a few CLIP inputs per window (PS2X_CLIP_SAMPLES=n).
     void clipSample(float x, float y, float z, float w, unsigned int flags);

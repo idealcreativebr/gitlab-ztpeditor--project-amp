@@ -46,6 +46,8 @@ void ps2EnableVif1Async(); // ps2_memory.cpp: turns the VIF1 worker on for the g
 #include <cstring>
 #include <limits>
 #include <chrono>
+#include <ctime>
+#include <filesystem>
 #include <atomic>
 #include <thread>
 #include "runtime/gs/gs_gpu_backend.h"
@@ -890,6 +892,33 @@ static void ApplyHostDisplaySettings()
             s_lastHeight = height;
             scale = s_heldFrames >= 30 ? static_cast<uint32_t>(std::clamp((height + 447) / 448, 1, 8))
                                        : GSGpuBackendScale();
+        }
+        {
+            // PS2X_TEST_SCALE_AT=<s>:<scale>,... (tests, session 28): force the internal resolution
+            // from those times on - what a window-mode switch does to "match window" (every target
+            // re-created, depth restarted), without taking over the screen.
+            static const std::vector<std::pair<double, uint32_t>> s_plan = []()
+            {
+                std::vector<std::pair<double, uint32_t>> plan;
+                if (const char *value = std::getenv("PS2X_TEST_SCALE_AT"))
+                {
+                    std::string text(value);
+                    size_t start = 0;
+                    while (start < text.size())
+                    {
+                        const size_t end = std::min(text.find(',', start), text.size());
+                        const std::string item = text.substr(start, end - start);
+                        const size_t colon = item.find(':');
+                        if (colon != std::string::npos)
+                            plan.emplace_back(std::atof(item.c_str()), static_cast<uint32_t>(std::clamp(std::atoi(item.c_str() + colon + 1), 1, 8)));
+                        start = end + 1;
+                    }
+                }
+                return plan;
+            }();
+            for (const auto &[when, forced] : s_plan)
+                if (GetTime() >= when)
+                    scale = forced;
         }
         if (scale != GSGpuBackendScale())
             GSGpuBackendSetScale(scale);
@@ -4117,10 +4146,54 @@ void PS2Runtime::run()
         catchuptrace::g_cur.swapBegin = latency::nowNs();
         {
             // PS2X_BACKBUFFER_SHOT=<png>@<seconds> (tests, session 28): this window's own picture,
-            // read back from its backbuffer just before the swap - never the desktop.
+            // read back from its backbuffer just before the swap - never the desktop. F11 (the
+            // player's bug snapshot) takes the same picture, plus a GS dump of the next frames.
             static const char *s_shot = std::getenv("PS2X_BACKBUFFER_SHOT");
             static bool s_shotDone = false;
-            if (s_shot != nullptr && !s_shotDone)
+            static std::string s_snapPng;
+            static double s_snapToastUntil = 0.0;
+            static double s_snapTestAt = []()
+            {
+                const char *value = std::getenv("PS2X_SNAPSHOT_AT"); // tests: F11 at that time
+                return value != nullptr ? std::atof(value) : -1.0;
+            }();
+            const bool snapTest = s_snapTestAt >= 0.0 && GetTime() >= s_snapTestAt;
+            if (snapTest)
+                s_snapTestAt = -1.0;
+            if ((IsKeyPressed(KEY_F11) || snapTest) && s_snapPng.empty())
+            {
+                std::error_code ec;
+                const std::string userData = ps2disc::userDataDirectory();
+                const std::filesystem::path dir = std::filesystem::path(std::u8string(userData.begin(), userData.end())) / "snapshots";
+                std::filesystem::create_directories(dir, ec);
+                char stamp[32];
+                const std::time_t now = std::time(nullptr);
+                std::tm tm{};
+                localtime_s(&tm, &now);
+                std::strftime(stamp, sizeof(stamp), "snap-%Y%m%d-%H%M%S", &tm);
+                const std::u8string base8 = (dir / stamp).u8string();
+                const std::string base(base8.begin(), base8.end());
+                s_snapPng = base + ".png";
+                const bool armed = ps2xgfx::gifSnapshotArm(base, 2);
+                std::fprintf(stderr, "[snapshot] F11: %s (picture%s), tick %llu\n", base.c_str(),
+                             armed ? " + GS dump of the next 2 frames" : " only - a dump is still running",
+                             (unsigned long long)g_hostLatchedTick);
+                s_snapToastUntil = GetTime() + 2.5;
+            }
+            else if (GetTime() < s_snapToastUntil) // from the next frame: not in the picture itself
+            {
+                const char *text = "Snapshot saved (F11) - in the snapshots folder";
+                const int size = std::max(18, GetRenderHeight() / 40);
+                DrawRectangle(8, 8, MeasureText(text, size) + 16, size + 12, Color{0, 0, 0, 180});
+                DrawText(text, 16, 14, size, Color{120, 220, 255, 255});
+            }
+            std::string shotPath;
+            if (!s_snapPng.empty())
+            {
+                shotPath = s_snapPng;
+                s_snapPng.clear();
+            }
+            else if (s_shot != nullptr && !s_shotDone)
             {
                 const std::string spec(s_shot);
                 const size_t at = spec.rfind('@');
@@ -4128,12 +4201,18 @@ void PS2Runtime::run()
                 if (GetTime() >= when)
                 {
                     s_shotDone = true;
+                    shotPath = spec.substr(0, at);
+                }
+            }
+            if (!shotPath.empty())
+            {
+                {
                     const int w = GetRenderWidth(), h = GetRenderHeight();
                     rlDrawRenderBatchActive(); // raylib batches the picture until EndDrawing
                     if (unsigned char *pixels = rlReadScreenPixels(w, h))
                     {
                         Image image{pixels, w, h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
-                        const std::string path = spec.substr(0, at);
+                        const std::string &path = shotPath;
                         std::fprintf(stderr, "[shot] backbuffer %dx%d -> %s (%s)\n", w, h, path.c_str(),
                                      ExportImage(image, path.c_str()) ? "saved" : "FAILED");
                         UnloadImage(image);

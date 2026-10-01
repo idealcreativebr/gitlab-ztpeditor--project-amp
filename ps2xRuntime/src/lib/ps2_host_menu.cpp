@@ -822,7 +822,7 @@ namespace
 
         heading("Shortcuts");
         hint("F1 or the controller's Home / Guide button: this menu.  Escape: quit (asks first).  Alt+Enter: fullscreen.  "
-             "F12: the runtime debugger.");
+             "F11: save a bug snapshot (picture + GS dump, in the snapshots folder).  F12: the runtime debugger.");
         return changed;
     }
 
@@ -981,7 +981,7 @@ namespace
              "PS2Recomp (GPL-3.0); THIRD_PARTY_NOTICES.txt and the licenses folder beside the program list everything else.");
         heading("Shortcuts");
         hint("F1 / Home: this menu.  Escape: quit.  Alt+Enter: fullscreen.  F3: keyboard typing / controller (when the keyboard "
-             "is a controller).  F12: the runtime debugger.");
+             "is a controller).  F11: bug snapshot.  F12: the runtime debugger.");
     }
 }
 

@@ -1784,8 +1784,82 @@ namespace ps2xgfx
         }
     }
 
+    namespace
+    {
+        // The bug snapshot (session 28): armed from the main thread, written by whichever thread
+        // carries GIF packets and flips.
+        std::mutex g_snapMutex;
+        std::atomic<bool> g_snapActive{false};
+        FILE *g_snapFile = nullptr;
+        std::string g_snapBase;
+        int g_snapFrames = 0;
+        bool g_snapStarted = false;
+
+        void snapshotPacket(uint32_t pathId, const uint8_t *data, uint32_t sizeBytes)
+        {
+            if (!g_snapActive.load(std::memory_order_acquire) || !data || sizeBytes == 0u)
+                return;
+            std::lock_guard<std::mutex> lock(g_snapMutex);
+            if (g_snapFile == nullptr || !g_snapStarted)
+                return;
+            const uint8_t kind = 0u;
+            const uint8_t path = static_cast<uint8_t>(pathId);
+            std::fwrite(&kind, 1, 1, g_snapFile);
+            std::fwrite(&path, 1, 1, g_snapFile);
+            std::fwrite(&sizeBytes, 4, 1, g_snapFile);
+            std::fwrite(data, 1, sizeBytes, g_snapFile);
+        }
+
+        void snapshotFlip()
+        {
+            if (!g_snapActive.load(std::memory_order_acquire))
+                return;
+            std::lock_guard<std::mutex> lock(g_snapMutex);
+            if (g_snapFile == nullptr)
+                return;
+            if (!g_snapStarted)
+            {
+                g_snapStarted = true;
+                if (g_scanVram != nullptr)
+                {
+                    if (FILE *v = std::fopen((g_snapBase + ".vram").c_str(), "wb"))
+                    {
+                        std::fwrite(g_scanVram, 1, 4u * 1024u * 1024u, v);
+                        std::fclose(v);
+                    }
+                }
+                return;
+            }
+            const uint8_t kind = 1u;
+            std::fwrite(&kind, 1, 1, g_snapFile);
+            if (--g_snapFrames <= 0)
+            {
+                std::fclose(g_snapFile);
+                g_snapFile = nullptr;
+                g_snapActive.store(false, std::memory_order_release);
+                std::fprintf(stderr, "[snapshot] GS dump written: %s.gif / .vram\n", g_snapBase.c_str());
+            }
+        }
+    }
+
+    bool gifSnapshotArm(const std::string &base, int frames)
+    {
+        std::lock_guard<std::mutex> lock(g_snapMutex);
+        if (g_snapFile != nullptr)
+            return false;
+        g_snapFile = std::fopen((base + ".gif").c_str(), "wb");
+        if (g_snapFile == nullptr)
+            return false;
+        g_snapBase = base;
+        g_snapFrames = std::max(1, frames);
+        g_snapStarted = false;
+        g_snapActive.store(true, std::memory_order_release);
+        return true;
+    }
+
     void gifDumpPacket(uint32_t pathId, const uint8_t *data, uint32_t sizeBytes)
     {
+        snapshotPacket(pathId, data, sizeBytes);
         if (!gifDumpReady() || !data || sizeBytes == 0u)
             return;
         const uint8_t kind = 0u;
@@ -1798,6 +1872,7 @@ namespace ps2xgfx
 
     void gifDumpFlip()
     {
+        snapshotFlip();
         const bool wasDumping = gifDumpReady();
         if (wasDumping)
         {
