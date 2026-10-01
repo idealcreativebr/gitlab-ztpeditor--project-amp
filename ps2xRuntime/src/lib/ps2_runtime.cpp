@@ -799,6 +799,11 @@ void main()
     return s_ok ? &s_shader : nullptr;
 }
 
+// Session 28: the frame queue was found a whole refresh behind twice running (measured at the
+// fence wait before the swap): the next frame is not shown, so the queue empties.
+static bool g_presentSkipNext = false;
+static int g_presentBehindFrames = 0;
+
 // When the last swap (and, with vsync, its glFinish) returned - PS2X_PRESENT_TRACE's reference.
 static std::chrono::steady_clock::time_point g_hostLastSwap = std::chrono::steady_clock::now();
 
@@ -815,6 +820,35 @@ static void ApplyHostDisplaySettings()
     {
         hs.windowMode = hs.windowMode == Mode::Windowed ? s_lastFullscreen : Mode::Windowed;
         hostSettingsSave();
+    }
+    {
+        // PS2X_TEST_WINDOW_MODE_AT=<s>:<mode>,... (tests, session 28): switch the window mode at
+        // those times (0 windowed, 1 borderless, 2 exclusive), as the player would in F1 > Video.
+        static std::vector<std::pair<double, int>> s_plan = []()
+        {
+            std::vector<std::pair<double, int>> plan;
+            if (const char *value = std::getenv("PS2X_TEST_WINDOW_MODE_AT"))
+            {
+                std::string text(value);
+                size_t start = 0;
+                while (start < text.size())
+                {
+                    const size_t end = std::min(text.find(',', start), text.size());
+                    const std::string item = text.substr(start, end - start);
+                    const size_t colon = item.find(':');
+                    if (colon != std::string::npos)
+                        plan.emplace_back(std::atof(item.c_str()), std::clamp(std::atoi(item.c_str() + colon + 1), 0, 2));
+                    start = end + 1;
+                }
+            }
+            return plan;
+        }();
+        while (!s_plan.empty() && GetTime() >= s_plan.front().first)
+        {
+            hs.windowMode = static_cast<Mode>(s_plan.front().second);
+            std::fprintf(stderr, "[display] test: window mode %d at %.1f s\n", s_plan.front().second, GetTime());
+            s_plan.erase(s_plan.begin());
+        }
     }
     if (hs.windowMode != Mode::Windowed)
         s_lastFullscreen = hs.windowMode;
@@ -4000,36 +4034,21 @@ void PS2Runtime::run()
                 const char *value = std::getenv("PS2X_UNCAPPED");
                 return value != nullptr && *value != 0 && *value != '0';
             }();
-            static int s_stuckFrames = 0;
             static int64_t s_recoveries[5] = {0, 0, 0, 0, 0}; // the last five, newest first
             static int64_t s_giveUpUntil = 0;
-            bool prevSignaled = GSGpuBackendFrameFenceSignaled();
-            // Session 28: the check runs ~1.5-3 ms after the display refresh that took the previous
-            // frame, and its fence can signal up to ~1 ms later than that (exclusive 4K, the user's
-            // Komputer Kontroller: "PENDING" twice, the fence done 0.8 ms after the check - a good
-            // frame thrown away). A queue that is really a refresh behind signals ~12 ms later, so a
-            // short grace tells the two apart; the swap below waits for this fence anyway.
-            if (!prevSignaled && hostSettings().vsync && !s_uncappedLoop)
-            {
-                const int64_t graceStart = latency::nowNs();
-                const int64_t graceEnd = graceStart + 3000000;
-                while (!prevSignaled && latency::nowNs() < graceEnd)
-                {
-                    std::this_thread::yield();
-                    prevSignaled = GSGpuBackendFrameFenceSignaled();
-                }
-                if (prevSignaled && catchuptrace::on())
-                    std::fprintf(stderr, "[present] previous frame's fence %.2f ms late - not behind\n",
-                                 static_cast<double>(latency::nowNs() - graceStart) * 1e-6);
-            }
-            catchuptrace::g_cur.prevFenceSignaled = prevSignaled;
+            // Session 28: decided at the fence wait before the swap (below), not here: checked right
+            // after the upload, the previous frame's fence was often "pending" for well under 1 ms
+            // more (exclusive 4K: twice running now and then - a good frame thrown away, the user's
+            // Komputer Kontroller stutter), while a queue really a refresh behind keeps it pending
+            // ~14 ms after the VBlank. Spinning here to tell them apart cost the main thread ~20%.
+            catchuptrace::g_cur.prevFenceSignaled = GSGpuBackendFrameFenceSignaled();
             if (hostSettings().vsync && !s_uncappedLoop && hostDisplayDirectFlipSettled(latency::nowNs()) &&
-                !prevSignaled)
+                g_presentSkipNext)
             {
+                g_presentSkipNext = false;
                 const int64_t now = latency::nowNs();
-                if (++s_stuckFrames >= 2 && now >= s_giveUpUntil && now - s_recoveries[0] >= 1000000000ll)
+                if (now >= s_giveUpUntil && now - s_recoveries[0] >= 1000000000ll)
                 {
-                    s_stuckFrames = 0;
                     if (s_recoveries[4] != 0 && now - s_recoveries[4] < 10000000000ll)
                     {
                         // Stuck again and again (a GPU that cannot keep up, say): leave the queue
@@ -4052,8 +4071,8 @@ void PS2Runtime::run()
                     }
                 }
             }
-            else
-                s_stuckFrames = 0;
+            else if (!hostSettings().vsync || s_uncappedLoop)
+                g_presentSkipNext = false;
         }
 
         BeginDrawing();
@@ -4141,6 +4160,19 @@ void PS2Runtime::run()
         const int64_t fenceDoneNs = latency::nowNs();
         catchuptrace::g_cur.drawn = drawnNs;
         catchuptrace::g_cur.fenceDone = fenceDoneNs;
+        if (pacedSwap && hostDisplayDirectFlipSettled(fenceDoneNs))
+        {
+            // The previous frame left the queue more than a third of a frame after this VBlank: it
+            // was shown a refresh late. Twice running, the next frame is skipped (see above).
+            const int64_t vblankNs = latency::vblankTimeNs(g_hostLatchedTick);
+            const bool behind = vblankNs != 0 && fenceDoneNs - drawnNs > 1000000 && fenceDoneNs - vblankNs > 6000000;
+            g_presentBehindFrames = behind ? g_presentBehindFrames + 1 : 0;
+            if (g_presentBehindFrames >= 2)
+            {
+                g_presentBehindFrames = 0;
+                g_presentSkipNext = true;
+            }
+        }
         latency::stage(4);
         GSGpuBackendGpuTimerEnd(); // before the swap: the swap's own wait for VBlank is not work
         const int64_t latencySwapBegin = latency::on() ? latency::nowNs() : 0;
