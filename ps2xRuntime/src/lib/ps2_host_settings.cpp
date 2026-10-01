@@ -582,6 +582,34 @@ namespace
                 const double y = static_cast<double>(r - origin);
                 earliest = std::min(earliest, y - period * std::round(y / period));
             }
+            // PS2X_VBLANK_CLOCK_LOG=1 (diag, session 28): arrivals off the fitted grid and phase moves.
+            {
+                static const bool s_log = []()
+                {
+                    const char *value = std::getenv("PS2X_VBLANK_CLOCK_LOG");
+                    return value != nullptr && *value != 0 && *value != '0';
+                }();
+                if (s_log)
+                {
+                    const double y = static_cast<double>(t - origin);
+                    const double residual = y - period * std::round(y / period);
+                    static int64_t s_lastPhase = 0;
+                    const int64_t phase = origin + static_cast<int64_t>(earliest);
+                    int64_t move = 0;
+                    if (s_lastPhase != 0)
+                    {
+                        move = (phase - s_lastPhase) % static_cast<int64_t>(period);
+                        if (move > static_cast<int64_t>(period / 2))
+                            move -= static_cast<int64_t>(period);
+                        if (move < -static_cast<int64_t>(period / 2))
+                            move += static_cast<int64_t>(period);
+                    }
+                    s_lastPhase = phase;
+                    if (std::fabs(residual - earliest) > 1.0e6 || std::llabs(move) > 300000)
+                        std::fprintf(stderr, "[vbclock] arrival %+.2f ms off the earliest-grid, phase moved %+.2f ms, period %.4f ms\n",
+                                     (residual - earliest) * 1e-6, static_cast<double>(move) * 1e-6, period * 1e-6);
+                }
+            }
             g_realPeriodNs.store(static_cast<int64_t>(period), std::memory_order_relaxed);
             g_realPhaseNs.store(origin + static_cast<int64_t>(earliest), std::memory_order_relaxed);
             g_realUpdatedNs.store(t, std::memory_order_release);

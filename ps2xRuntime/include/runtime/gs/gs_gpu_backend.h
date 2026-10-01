@@ -62,6 +62,8 @@ public:
     // Main thread: if the last Present rendered the frame on the GPU (session 16, 4 #149), the GL
     // texture holding it (640x512 RGBA8, rows top-down) and the displayed size within it.
     bool PresentedTexture(uint32_t &glTexture, uint32_t &width, uint32_t &height) const;
+    // Main thread, just after a present: top up the pool of ready-made textures (session 28).
+    void AfterPresent();
 
     struct Impl;
 
@@ -98,3 +100,6 @@ uint32_t GSGpuBackendScale(); // the requested scale
 // next execution. It caches the viewport because a glGet* makes the app thread wait for NVIDIA's
 // threaded driver - behind a paced swap, up to a frame per call (session 20).
 void GSGpuBackendInvalidateHostViewport();
+// Session 28: main thread, right after the swap - work that may stall in the driver (allocating
+// textures for later) done where the next frame has the most time to spare.
+void GSGpuBackendAfterPresent();

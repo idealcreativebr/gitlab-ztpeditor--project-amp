@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -47,6 +48,139 @@ namespace
         return s_old;
     }
     bool hostViewportUncached() { return oldPump(); }
+
+    // ---- PS2X_GPU_PROFILE=<ms> (diag, session 28) ------------------------------------------------
+    // GPU time of every operation the backend issues - each draw item (its target, primitives,
+    // screen box, blend, texture), target seeds (uploadTarget), writebacks, clears, the presentation
+    // - from GL timestamp queries read back a few frames later (nothing waits). A frame whose ops
+    // add up to more than <ms> prints its heaviest ones; every 2 s the heaviest kinds of op overall.
+    namespace gpuprof
+    {
+        double threshold()
+        {
+            static const double s_ms = []()
+            {
+                const char *value = std::getenv("PS2X_GPU_PROFILE");
+                return value != nullptr && *value != 0 && *value != '0' ? std::max(0.1, std::atof(value)) : 0.0;
+            }();
+            return s_ms;
+        }
+        bool on() { return threshold() > 0.0; }
+
+        struct Op
+        {
+            GLuint q0 = 0, q1 = 0;
+            char key[96] = {};    // what the 2 s totals group by
+            char label[200] = {}; // this op in detail
+        };
+        std::vector<GLuint> g_pool;
+        std::vector<Op> g_current;
+        std::vector<std::vector<Op>> g_pending;
+        uint64_t g_frame = 0;
+        std::unordered_map<std::string, std::pair<double, uint32_t>> g_window; // label -> (ms, count)
+        std::chrono::steady_clock::time_point g_windowStart = std::chrono::steady_clock::now();
+        double g_windowFrameMax = 0.0;
+
+        GLuint take()
+        {
+            if (g_pool.empty())
+            {
+                GLuint q[64];
+                glGenQueries(64, q);
+                g_pool.insert(g_pool.end(), q, q + 64);
+            }
+            const GLuint q = g_pool.back();
+            g_pool.pop_back();
+            return q;
+        }
+
+        // Opens an op (main thread, GL current); close it with end().
+        int begin(const char *key, const char *fmt, ...)
+        {
+            if (!on() || glad_glQueryCounter == nullptr)
+                return -1;
+            Op op;
+            std::snprintf(op.key, sizeof(op.key), "%s", key);
+            va_list args;
+            va_start(args, fmt);
+            std::vsnprintf(op.label, sizeof(op.label), fmt, args);
+            va_end(args);
+            op.q0 = take();
+            glQueryCounter(op.q0, GL_TIMESTAMP);
+            g_current.push_back(op);
+            return static_cast<int>(g_current.size() - 1u);
+        }
+
+        void end(int index)
+        {
+            if (index < 0 || static_cast<size_t>(index) >= g_current.size())
+                return;
+            g_current[static_cast<size_t>(index)].q1 = take();
+            glQueryCounter(g_current[static_cast<size_t>(index)].q1, GL_TIMESTAMP);
+        }
+
+        // Once per host frame: hand this frame's ops over and read back finished frames.
+        void frame()
+        {
+            if (!on())
+                return;
+            ++g_frame;
+            if (!g_current.empty())
+                g_pending.push_back(std::move(g_current));
+            g_current.clear();
+            while (!g_pending.empty())
+            {
+                std::vector<Op> &ops = g_pending.front();
+                GLint available = 0;
+                glGetQueryObjectiv(ops.back().q1 != 0u ? ops.back().q1 : ops.back().q0, GL_QUERY_RESULT_AVAILABLE, &available);
+                if (!available && g_pending.size() < 16u)
+                    break;
+                std::vector<std::pair<double, const char *>> times;
+                double total = 0.0;
+                for (Op &op : ops)
+                {
+                    GLuint64 t0 = 0, t1 = 0;
+                    glGetQueryObjectui64v(op.q0, GL_QUERY_RESULT, &t0);
+                    if (op.q1 != 0u)
+                        glGetQueryObjectui64v(op.q1, GL_QUERY_RESULT, &t1);
+                    const double ms = op.q1 != 0u && t1 > t0 ? static_cast<double>(t1 - t0) / 1.0e6 : 0.0;
+                    total += ms;
+                    times.emplace_back(ms, op.label);
+                    auto &w = g_window[op.key];
+                    w.first += ms;
+                    w.second++;
+                }
+                g_windowFrameMax = std::max(g_windowFrameMax, total);
+                if (total > threshold())
+                {
+                    std::sort(times.begin(), times.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+                    latency::deferPrint("[gpuprof] slow frame: %.2f ms GPU in %zu ops, heaviest:\n", total, ops.size());
+                    for (size_t i = 0; i < times.size() && i < 6u; ++i)
+                        latency::deferPrint("[gpuprof]    %6.2f ms  %s\n", times[i].first, times[i].second);
+                }
+                for (Op &op : ops)
+                {
+                    g_pool.push_back(op.q0);
+                    if (op.q1 != 0u)
+                        g_pool.push_back(op.q1);
+                }
+                g_pending.erase(g_pending.begin());
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now - g_windowStart >= std::chrono::seconds(2) && !g_window.empty())
+            {
+                std::vector<std::pair<std::string, std::pair<double, uint32_t>>> v(g_window.begin(), g_window.end());
+                std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.first > b.second.first; });
+                latency::deferPrint("[gpuprof] 2 s: worst frame %.2f ms; heaviest kinds:\n", g_windowFrameMax);
+                for (size_t i = 0; i < v.size() && i < 6u; ++i)
+                    latency::deferPrint("[gpuprof]    %7.1f ms in %5u  %s\n", v[i].second.first, v[i].second.second,
+                                        v[i].first.c_str());
+                g_window.clear();
+                g_windowFrameMax = 0.0;
+                g_windowStart = now;
+            }
+        }
+    }
 
     // Read on first use, not at static initialisation: --diagnostics sets the variable in main().
     bool gpuStatsOn()
@@ -624,6 +758,13 @@ struct GSGpuBackend::Impl
 
     // Transfer in progress (host->local), so its uploads know which pages they dirty.
     uint32_t uploadPage0 = 0, uploadPage1 = 0;
+    GSTransferCommand uploadCommand{}; // and what it is (session 28: block-exact, PS2X_WB_TRACE)
+    // Session 28: the GS blocks the transfer in progress writes, worked out once per transfer (one
+    // transfer arrives as up to thousands of upload packets) and only when a target's pages overlap.
+    uint64_t uploadSerial = 0, uploadBlocksSerial = ~0ull;
+    bool uploadBlocksKnown = false;
+    std::vector<uint32_t> uploadBlocks;
+    uint64_t uploadsSparedWriteback = 0;
 
     GpuStats stats;
     std::chrono::steady_clock::time_point lastStatsReport = std::chrono::steady_clock::now();
@@ -905,6 +1046,11 @@ struct GSGpuBackend::Impl
         stats.wbBy[std::min(wbReason, 8)]++;
         const uint32_t w = t.dx1 - t.dx0;
         const uint32_t h = t.dy1 - t.dy0;
+        struct ProfEnd
+        {
+            int index;
+            ~ProfEnd() { gpuprof::end(index); }
+        } profEnd{gpuprof::begin("writeback", "writeback fbp=%u fbw=%u psm=%X %ux%u reason %d", t.fbp, t.fbw, t.psm, w, h, wbReason)};
         scratch.resize(static_cast<size_t>(w) * h);
         glPixelStorei(GL_PACK_ALIGNMENT, 4);
         if (scale == 1u)
@@ -1010,6 +1156,12 @@ struct GSGpuBackend::Impl
     // Local memory -> GPU, when a transfer or a CPU-side clear changed a target's pixels.
     void uploadTarget(Target &t)
     {
+        struct ProfEnd
+        {
+            int index;
+            ~ProfEnd() { gpuprof::end(index); }
+        } profEnd{gpuprof::begin("seed (uploadTarget)", "seed fbp=%u fbw=%u psm=%X rows %u", t.fbp, t.fbw, t.psm,
+                                 std::max<uint32_t>(t.usedRows, 512u))};
         const uint32_t rows = std::max<uint32_t>(t.usedRows, 512u);
         const uint32_t h = std::min<uint32_t>(rows, t.height);
         scratch.resize(static_cast<size_t>(t.width) * h);
@@ -1146,6 +1298,26 @@ struct GSGpuBackend::Impl
         }
     }
 
+    // Does the transfer in progress write any block of [block0, block1)? (Session 28, block-exact as
+    // texture reads have been since #170.) Unknown layouts and very large writes say yes.
+    bool uploadTouchesBlocks(uint32_t block0, uint32_t block1)
+    {
+        if (!blockExactEnabled())
+            return true;
+        if (uploadBlocksSerial != uploadSerial)
+        {
+            uploadBlocksSerial = uploadSerial;
+            const GSBitBltBuf &b = uploadCommand.bitbltbuf;
+            const uint32_t x0 = uploadCommand.trxpos.dsax, y0 = uploadCommand.trxpos.dsay;
+            uploadBlocksKnown = rectBlocks(b.dbp, b.dbw, b.dpsm, x0, y0, x0 + uploadCommand.trxreg.rrw,
+                                           y0 + uploadCommand.trxreg.rrh, uploadBlocks, 65536u);
+        }
+        if (!uploadBlocksKnown)
+            return true;
+        const auto it = std::lower_bound(uploadBlocks.begin(), uploadBlocks.end(), block0);
+        return it != uploadBlocks.end() && *it < block1;
+    }
+
     void markTargetsCpuDirty(uint32_t first, uint32_t last)
     {
         for (Target &t : targets)
@@ -1154,6 +1326,16 @@ struct GSGpuBackend::Impl
             pageSpan(t.fbp * 32u, t.fbw, t.psm, std::max<uint32_t>(t.usedRows, 512u), p0, p1);
             if (!rangesOverlap(first, last, p0, p1))
                 continue;
+            // Session 28: the pages overlap, but the blocks written may all lie outside the target's
+            // memory - in Komputer Kontroller's arena the game uploads small textures into the blocks
+            // just below a 128x128 effect target (6736-6751, the target from 6752): each one forced a
+            // writeback (a full GPU sync and readback) and a re-seed, ~12 ms of the main thread at 5x,
+            // several times a second - the frames that then missed their refresh.
+            if (!uploadTouchesBlocks(p0 * 32u, p1 * 32u))
+            {
+                ++uploadsSparedWriteback;
+                continue;
+            }
             if (oldPageRules())
             {
                 t.cpuDirty = true;
@@ -1175,6 +1357,12 @@ struct GSGpuBackend::Impl
             // overwrite rows only the GPU holds: bring those back first.
             if (t.gpuDirty)
             {
+                if (wbTraceEnabled())
+                {
+                    const GSBitBltBuf &b = uploadCommand.bitbltbuf;
+                    noteWbTrace("CPUW", b.dbp, b.dbw, b.dpsm, uploadCommand.trxreg.rrw, uploadCommand.trxreg.rrh, t, -1,
+                                static_cast<int>(&t - targets.data()));
+                }
                 endSegment();
                 wbReason = 6;
                 writeback(t);
@@ -1380,18 +1568,31 @@ struct GSGpuBackend::Impl
 
         // (Re)decode. Any pending draw that used the old contents was issued when the segment
         // ended at the transfer or writeback that changed them.
+        const auto decode0 = std::chrono::steady_clock::now();
         scratch.resize(static_cast<size_t>(w) * h);
         cpu.DecodeTexture(st, w, h, scratch.data());
+        const auto decode1 = std::chrono::steady_clock::now();
         stats.texDecodes++;
         stats.texTexels += static_cast<uint64_t>(w) * h;
         GLuint name = 0;
         if (it == textures.end())
         {
-            glGenTextures(1, &name);
-            glBindTexture(GL_TEXTURE_2D, name);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0,
-                         GL_RGBA, GL_UNSIGNED_BYTE, scratch.data());
+            name = takePooledTexture(w, h);
+            if (name != 0u)
+            {
+                glBindTexture(GL_TEXTURE_2D, name);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h), GL_RGBA,
+                                GL_UNSIGNED_BYTE, scratch.data());
+            }
+            else
+            {
+                glGenTextures(1, &name);
+                glBindTexture(GL_TEXTURE_2D, name);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0,
+                             GL_RGBA, GL_UNSIGNED_BYTE, scratch.data());
+            }
             TexEntry entry;
             entry.tex = name;
             entry.gen = gen;
@@ -1408,6 +1609,11 @@ struct GSGpuBackend::Impl
                             GL_RGBA, GL_UNSIGNED_BYTE, scratch.data());
             it->second.gen = gen;
         }
+        const auto upload1 = std::chrono::steady_clock::now();
+        lastDecodeMs = std::chrono::duration<double, std::milli>(decode1 - decode0).count();
+        lastTexUploadMs = std::chrono::duration<double, std::milli>(upload1 - decode1).count();
+        std::snprintf(lastTexDesc, sizeof(lastTexDesc), "%ux%u psm=0x%X tbp=%u %s", w, h, tex.psm, tex.tbp0,
+                      it == textures.end() ? "new" : "re-decode");
         appliedValid = false;
         return name;
     }
@@ -1534,8 +1740,91 @@ struct GSGpuBackend::Impl
         verts.push_back(out);
     }
 
+    // ---------------- ready-made textures (session 28) ----------------
+    // Creating a texture (glTexImage2D on a new name) now and then stalled NVIDIA's driver 10-15 ms
+    // - a 64x64 or 128x128 texture, the decode itself 0.01-0.09 ms: the driver allocating video
+    // memory. On the main thread that is a frame missing its refresh (Komputer Kontroller at 5x,
+    // exclusive fullscreen: the frame queue fell behind). New textures now come from a small pool
+    // per size, allocated right after a present (AfterPresent), when the next frame has ~16 ms to
+    // spare; a size the pool did not have is remembered and kept stocked from then on.
+    std::unordered_map<uint32_t, std::vector<GLuint>> texPool;
+    std::vector<uint32_t> texPoolSizes;
+    std::vector<uint32_t> texPoolZero;
+    bool texPoolWarmed = false;
+    uint64_t texPoolHits = 0, texPoolMisses = 0;
+
+    static uint32_t poolKey(uint32_t w, uint32_t h) { return (w << 16) | h; }
+
+    GLuint takePooledTexture(uint32_t w, uint32_t h)
+    {
+        const uint32_t key = poolKey(w, h);
+        if (std::find(texPoolSizes.begin(), texPoolSizes.end(), key) == texPoolSizes.end())
+            texPoolSizes.push_back(key);
+        auto it = texPool.find(key);
+        if (it == texPool.end() || it->second.empty())
+        {
+            ++texPoolMisses;
+            return 0u;
+        }
+        const GLuint name = it->second.back();
+        it->second.pop_back();
+        ++texPoolHits;
+        return name;
+    }
+
+    void refillTexturePool()
+    {
+        if (!glReady)
+            return;
+        if (!texPoolWarmed)
+        {
+            texPoolWarmed = true;
+            static const uint32_t kWarm[][2] = {{16, 16}, {32, 32}, {64, 64}, {128, 128}, {256, 256}, {64, 32},
+                                                {32, 64}, {128, 64}, {64, 128}, {256, 128}, {128, 256}};
+            for (const auto &size : kWarm)
+                if (std::find(texPoolSizes.begin(), texPoolSizes.end(), poolKey(size[0], size[1])) == texPoolSizes.end())
+                    texPoolSizes.push_back(poolKey(size[0], size[1]));
+        }
+        constexpr size_t kSpares = 2u;
+        constexpr int kPerFrame = 4;
+        int made = 0;
+        for (const uint32_t key : texPoolSizes)
+        {
+            const uint32_t w = key >> 16, h = key & 0xFFFFu;
+            std::vector<GLuint> &spares = texPool[key];
+            while (spares.size() < kSpares && made < kPerFrame)
+            {
+                // With pixels, so the driver allocates now, not at the first upload.
+                texPoolZero.assign(static_cast<size_t>(w) * h, 0u);
+                GLuint name = 0;
+                glGenTextures(1, &name);
+                glBindTexture(GL_TEXTURE_2D, name);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0, GL_RGBA,
+                             GL_UNSIGNED_BYTE, texPoolZero.data());
+                spares.push_back(name);
+                ++made;
+            }
+            if (made >= kPerFrame)
+                break;
+        }
+        if (made > 0)
+        {
+            glBindTexture(GL_TEXTURE_2D, 0);
+            appliedValid = false;
+        }
+    }
+
+    // PS2X_CATCHUP_TRACE (diag, session 28): where a single slow draw command's time went.
+    double lastDecodeMs = 0.0, lastTexUploadMs = 0.0;
+    char lastTexDesc[96] = {};
     void addPrimitive(const GSPrimitiveBatch &batch)
     {
+        static const bool s_trace = []()
+        {
+            const char *value = std::getenv("PS2X_CATCHUP_TRACE");
+            return value != nullptr && *value != 0 && *value != '0';
+        }();
         stats.prims++;
         DrawState ds;
         if (haveLastGsState && std::memcmp(&batch.state, &lastGsState, sizeof(GSDrawState)) == 0 &&
@@ -1545,10 +1834,22 @@ struct GSGpuBackend::Impl
         }
         else
         {
+            const auto r0 = std::chrono::steady_clock::now();
+            const uint64_t wbBefore = stats.writebacks, upBefore = stats.targetUploads, segBefore = stats.segments;
+            lastDecodeMs = lastTexUploadMs = 0.0;
+            lastTexDesc[0] = 0;
             ds = resolveState(batch.state);
             lastGsState = batch.state;
             lastState = ds;
             haveLastGsState = true;
+            const double rms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count();
+            if (s_trace && rms > 5.0)
+                std::fprintf(stderr, "[gs-draw] resolve %.2f ms: texture decode %.2f + GL upload %.2f (%s) | writebacks %llu, "
+                                     "target seeds %llu, segments ended %llu | target fbp=%u fbw=%u psm=0x%X\n",
+                             rms, lastDecodeMs, lastTexUploadMs, lastTexDesc[0] ? lastTexDesc : "-",
+                             (unsigned long long)(stats.writebacks - wbBefore), (unsigned long long)(stats.targetUploads - upBefore),
+                             (unsigned long long)(stats.segments - segBefore), targets[ds.target].fbp, targets[ds.target].fbw,
+                             targets[ds.target].psm);
         }
 
         const GSDrawState &st = batch.state;
@@ -1881,6 +2182,24 @@ struct GSGpuBackend::Impl
         {
             const DrawState &s = item.state;
             const bool twoPass = s.ate && s.atst != 1u && s.afail != 0u;
+            int prof = -1;
+            if (gpuprof::on())
+            {
+                float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+                for (uint32_t v = item.first; v < item.first + item.count && v < verts.size(); ++v)
+                {
+                    x0 = std::min(x0, verts[v].x);
+                    y0 = std::min(y0, verts[v].y);
+                    x1 = std::max(x1, verts[v].x);
+                    y1 = std::max(y1, verts[v].y);
+                }
+                const Target &t = targets[s.target];
+                char key[96];
+                std::snprintf(key, sizeof(key), "draw fbp=%u fbw=%u psm=%X %s%s%s", t.fbp, t.fbw, t.psm,
+                              s.abe ? "blend " : "", s.rtt ? "rtt " : (s.texture ? "tex " : ""), twoPass ? "2pass" : "");
+                prof = gpuprof::begin(key, "%s | %u verts, box %.0fx%.0f at %.0f,%.0f, tex %ux%u, z %s", key, item.count,
+                                      x1 - x0, y1 - y0, x0, y0, s.texW, s.texH, s.zte ? "test" : "-");
+            }
             applyState(s, 0);
             glDrawArrays(item.mode, static_cast<GLint>(item.first), static_cast<GLsizei>(item.count));
             stats.drawCalls++;
@@ -1890,6 +2209,7 @@ struct GSGpuBackend::Impl
                 glDrawArrays(item.mode, static_cast<GLint>(item.first), static_cast<GLsizei>(item.count));
                 stats.drawCalls++;
             }
+            gpuprof::end(prof);
         }
         stats.items += items.size();
         stats.segments++;
@@ -1924,6 +2244,8 @@ struct GSGpuBackend::Impl
                                      command.trxpos.dsax, command.trxpos.dsay);
         }
         wbReason = 0;
+        uploadCommand = command;
+        ++uploadSerial;
         cpu.BeginTransfer(command);
         if (command.direction == 2u)
         {
@@ -1932,6 +2254,8 @@ struct GSGpuBackend::Impl
         }
         uploadPage0 = d0;
         uploadPage1 = d1;
+        uploadCommand = command;
+        ++uploadSerial;
     }
 
     void doUpload(const std::vector<uint8_t> &bytes)
@@ -1978,7 +2302,10 @@ struct GSGpuBackend::Impl
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glClearColor(static_cast<float>(rgba & 0xFFu) / 255.0f, static_cast<float>((rgba >> 8) & 0xFFu) / 255.0f,
                      static_cast<float>((rgba >> 16) & 0xFFu) / 255.0f, static_cast<float>(a) / 255.0f);
+        const int prof = gpuprof::begin("clear", "clear fbp=%u fbw=%u psm=%X %dx%d", t.fbp, t.fbw, t.psm,
+                                        ctx.scissor.x1 - ctx.scissor.x0 + 1, ctx.scissor.y1 - ctx.scissor.y0 + 1);
         glClear(GL_COLOR_BUFFER_BIT);
+        gpuprof::end(prof);
         markDirty(t, ctx.scissor.x0, ctx.scissor.y0, ctx.scissor.x1 + 1, ctx.scissor.y1 + 1);
     }
 
@@ -2034,10 +2361,22 @@ struct GSGpuBackend::Impl
         GLint viewport[4] = {0, 0, 0, 0};
         beginGlWork(viewport);
         applyRequestedScale();
+        // PS2X_CATCHUP_TRACE (diag, session 28): where a long execution's CPU time went, by command
+        // kind - a 17-20 ms one on the main thread is what makes a frame miss its refresh.
+        static const bool s_breakdown = []()
+        {
+            const char *value = std::getenv("PS2X_CATCHUP_TRACE");
+            return value != nullptr && *value != 0 && *value != '0';
+        }();
+        double kindMs[5] = {}, kindMaxMs[5] = {};
+        uint32_t kindCount[5] = {};
+        const uint64_t decodesBefore = stats.texDecodes, texelsBefore = stats.texTexels, segsBefore = stats.segments;
+        const size_t targetsBefore = targets.size();
         for (const uint32_t entry : list.order)
         {
             const uint32_t kind = entry >> 28;
             const uint32_t index = entry & 0x0FFFFFFFu;
+            const auto k0 = s_breakdown ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             switch (kind)
             {
             case kDraw: addPrimitive(list.draws[index]); break;
@@ -2047,12 +2386,30 @@ struct GSGpuBackend::Impl
             case kReset: doReset(); break;
             default: break;
             }
+            if (s_breakdown && kind < 5u)
+            {
+                const double kms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - k0).count();
+                kindMs[kind] += kms;
+                kindMaxMs[kind] = std::max(kindMaxMs[kind], kms);
+                ++kindCount[kind];
+            }
         }
+        const auto endSegStart = std::chrono::steady_clock::now();
         endSegment();
         if (writebackAfter)
             writebackAll();
         endGlWork(viewport);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        if (s_breakdown && ms > 8.0)
+            std::fprintf(stderr,
+                         "[gs-exec] %.2f ms: draw %.2f (%u, max %.2f) transfer %.2f (%u, max %.2f) upload %.2f (%u, max %.2f) "
+                         "clear %.2f (%u) | last segment + writeback %.2f | tex decodes %llu (%llu texels), segments %llu, new targets %zu\n",
+                         ms, kindMs[kDraw], kindCount[kDraw], kindMaxMs[kDraw], kindMs[kTransfer], kindCount[kTransfer],
+                         kindMaxMs[kTransfer], kindMs[kUpload], kindCount[kUpload], kindMaxMs[kUpload], kindMs[kClear],
+                         kindCount[kClear],
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - endSegStart).count(),
+                         (unsigned long long)(stats.texDecodes - decodesBefore), (unsigned long long)(stats.texTexels - texelsBefore),
+                         (unsigned long long)(stats.segments - segsBefore), targets.size() - targetsBefore);
         stats.execMs += ms;
         stats.execCalls++;
         stats.execMaxMs = std::max(stats.execMaxMs, ms);
@@ -2267,7 +2624,9 @@ struct GSGpuBackend::Impl
                     static_cast<GLint>((r.bgcolor >> 16) & 0xFFu));
         glUniform1i(uPresScale, static_cast<GLint>(scale));
         glBindVertexArray(presVao);
+        const int prof = gpuprof::begin("present (display circuits)", "present %ux%u", w * scale, h * scale);
         glDrawArrays(GL_TRIANGLES, 0, 3);
+        gpuprof::end(prof);
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, 0);
         glActiveTexture(GL_TEXTURE0);
@@ -2767,6 +3126,7 @@ namespace
 
 void GSGpuBackendGpuTimerBegin()
 {
+    gpuprof::frame();
     if (!gpuTimerEnabled() || glad_glGenQueries == nullptr || g_gpuTimerOpen)
         return;
     if (g_gpuTimerQueries[0] == 0u)
@@ -2903,6 +3263,17 @@ void GSGpuBackendInvalidateHostViewport()
 uint32_t GSGpuBackendScale()
 {
     return g_requestedScale.load(std::memory_order_relaxed);
+}
+
+void GSGpuBackend::AfterPresent()
+{
+    m_impl->refillTexturePool();
+}
+
+void GSGpuBackendAfterPresent()
+{
+    if (GSGpuBackend *backend = g_activeGpuBackend.load(std::memory_order_acquire))
+        backend->AfterPresent();
 }
 
 bool GSGpuBackend::PresentedTexture(uint32_t &glTexture, uint32_t &width, uint32_t &height) const

@@ -673,6 +673,78 @@ static bool presentPacedByGuest()
     return s_paced;
 }
 
+// PS2X_CATCHUP_TRACE=1 (diag, session 28): the last frames' present timeline, printed when the
+// frame queue is found a refresh behind - what made a frame miss its refresh.
+namespace catchuptrace
+{
+    struct Frame
+    {
+        uint64_t tick = 0;
+        int64_t loopTop = 0, tickSeen = 0, flip = 0, stage0 = 0, uploaded = 0, drawn = 0, fenceDone = 0, swapBegin = 0,
+                swapEnd = 0, vblank = 0, refreshPhase = 0, refreshPeriod = 0;
+        bool prevFenceSignaled = true;
+        int64_t pumpMax = 0, pumpMaxStart = 0, waitMax = 0, waitMaxStart = 0; // longest pump / loop wait while waiting
+    };
+    Frame g_ring[16];
+    unsigned g_next = 0;
+    Frame g_cur;
+    bool on()
+    {
+        static const bool s_on = []()
+        {
+            const char *value = std::getenv("PS2X_CATCHUP_TRACE");
+            return value != nullptr && *value != 0 && *value != '0';
+        }();
+        return s_on;
+    }
+    void commit()
+    {
+        if (!on())
+            return;
+        g_ring[g_next++ % 16u] = g_cur;
+        g_cur = Frame{};
+    }
+    void timed(int64_t start, int64_t end, bool pump)
+    {
+        int64_t &mx = pump ? g_cur.pumpMax : g_cur.waitMax;
+        int64_t &at = pump ? g_cur.pumpMaxStart : g_cur.waitMaxStart;
+        if (end - start > mx)
+        {
+            mx = end - start;
+            at = start;
+        }
+    }
+    void dump(const char *why)
+    {
+        if (!on())
+            return;
+        std::fprintf(stderr, "[catchup-trace] %s - the last frames, ms after their VBlank (refresh = where the panel's real "
+                             "refresh sits after the VBlank):\n", why);
+        for (unsigned i = 0; i < 16u; ++i)
+        {
+            const Frame &f = g_ring[(g_next + i) % 16u];
+            if (f.tick == 0u || f.vblank == 0)
+                continue;
+            auto ms = [&](int64_t t) { return t != 0 ? static_cast<double>(t - f.vblank) * 1e-6 : -1.0; };
+            double refresh = -1.0;
+            if (f.refreshPeriod > 0)
+            {
+                int64_t d = (f.refreshPhase - f.vblank) % f.refreshPeriod;
+                if (d < 0)
+                    d += f.refreshPeriod;
+                refresh = static_cast<double>(d) * 1e-6;
+            }
+            std::fprintf(stderr,
+                         "[catchup-trace]   tick %llu: loop %.2f seen %.2f flip %.2f up %.2f drawn %.2f fence %.2f swap %.2f-%.2f "
+                         "| next refresh %.2f | prev fence %s | longest pump %.2f at %.2f, wait %.2f at %.2f\n",
+                         (unsigned long long)f.tick, ms(f.loopTop), ms(f.tickSeen), ms(f.flip), ms(f.uploaded), ms(f.drawn),
+                         ms(f.fenceDone), ms(f.swapBegin), ms(f.swapEnd), refresh, f.prevFenceSignaled ? "done" : "PENDING",
+                         static_cast<double>(f.pumpMax) * 1e-6, ms(f.pumpMaxStart), static_cast<double>(f.waitMax) * 1e-6,
+                         ms(f.waitMaxStart));
+        }
+    }
+}
+
 // When the last swap (and, with vsync, its glFinish) returned - PS2X_PRESENT_TRACE's reference.
 static std::chrono::steady_clock::time_point g_hostLastSwap = std::chrono::steady_clock::now();
 
@@ -3704,12 +3776,20 @@ void PS2Runtime::run()
             }();
             const uint64_t shownTick = s_oldTickRule ? s_lastPresentedTick : g_hostLatchedTick;
             const auto waitStart = std::chrono::steady_clock::now();
+            catchuptrace::g_cur.loopTop = latency::nowNs();
             while (m_eeScheduler->currentVSyncTick() == shownTick && !isStopRequested() &&
                    std::chrono::steady_clock::now() - waitStart < std::chrono::milliseconds(50))
             {
+                const int64_t p0 = catchuptrace::on() ? latency::nowNs() : 0;
                 GSGpuBackendPumpMainThread();
+                const int64_t p1 = catchuptrace::on() ? latency::nowNs() : 0;
                 // Session 23: woken at once by the VBlank (hostLoopWake), else every ~1 ms to pump.
                 hostLoopWait(1000000);
+                if (catchuptrace::on())
+                {
+                    catchuptrace::timed(p0, p1, true);
+                    catchuptrace::timed(p1, latency::nowNs(), false);
+                }
             }
             s_lastPresentedTick = m_eeScheduler->currentVSyncTick();
             // ...and then let the vertical blank run: the game flips (writes DISPFB) in its VBlank
@@ -3747,6 +3827,15 @@ void PS2Runtime::run()
                 hostLoopWait(1000000); // woken by the flip
             }
             latency::stage(0);
+            if (catchuptrace::on())
+            {
+                catchuptrace::g_cur.tick = tickToShow;
+                catchuptrace::g_cur.tickSeen = std::chrono::duration_cast<std::chrono::nanoseconds>(tickSeen.time_since_epoch()).count();
+                catchuptrace::g_cur.flip = latency::lastFlipTick() >= tickToShow ? latency::lastFlipNs() : 0;
+                catchuptrace::g_cur.stage0 = latency::nowNs();
+                catchuptrace::g_cur.vblank = latency::vblankTimeNs(tickToShow);
+                hostRealVblank(catchuptrace::g_cur.refreshPhase, catchuptrace::g_cur.refreshPeriod);
+            }
             // PS2X_PRESENT_TRACE=1 (TEMP diag, session 18): when a present repeats or skips a guest
             // frame, the timings of the last few host frames - which stage slipped.
             static const bool s_presentTrace = []()
@@ -3817,6 +3906,7 @@ void PS2Runtime::run()
         latency::stage(1);
         UploadFrame(frameTex, this, presentWidth, presentHeight, drawTex);
         latency::stage(2);
+        catchuptrace::g_cur.uploaded = latency::nowNs();
         // Session 23: a frame that missed its refresh leaves the next one waiting behind it, and
         // every frame after that - each shown a whole refresh late (~28 ms from the flip instead of
         // ~5), stable, since the frame fence keeps one in the queue. When this frame is ready early
@@ -3832,8 +3922,28 @@ void PS2Runtime::run()
             static int s_stuckFrames = 0;
             static int64_t s_recoveries[5] = {0, 0, 0, 0, 0}; // the last five, newest first
             static int64_t s_giveUpUntil = 0;
+            bool prevSignaled = GSGpuBackendFrameFenceSignaled();
+            // Session 28: the check runs ~1.5-3 ms after the display refresh that took the previous
+            // frame, and its fence can signal up to ~1 ms later than that (exclusive 4K, the user's
+            // Komputer Kontroller: "PENDING" twice, the fence done 0.8 ms after the check - a good
+            // frame thrown away). A queue that is really a refresh behind signals ~12 ms later, so a
+            // short grace tells the two apart; the swap below waits for this fence anyway.
+            if (!prevSignaled && hostSettings().vsync && !s_uncappedLoop)
+            {
+                const int64_t graceStart = latency::nowNs();
+                const int64_t graceEnd = graceStart + 3000000;
+                while (!prevSignaled && latency::nowNs() < graceEnd)
+                {
+                    std::this_thread::yield();
+                    prevSignaled = GSGpuBackendFrameFenceSignaled();
+                }
+                if (prevSignaled && catchuptrace::on())
+                    std::fprintf(stderr, "[present] previous frame's fence %.2f ms late - not behind\n",
+                                 static_cast<double>(latency::nowNs() - graceStart) * 1e-6);
+            }
+            catchuptrace::g_cur.prevFenceSignaled = prevSignaled;
             if (hostSettings().vsync && !s_uncappedLoop && hostDisplayDirectFlipSettled(latency::nowNs()) &&
-                !GSGpuBackendFrameFenceSignaled())
+                !prevSignaled)
             {
                 const int64_t now = latency::nowNs();
                 if (++s_stuckFrames >= 2 && now >= s_giveUpUntil && now - s_recoveries[0] >= 1000000000ll)
@@ -3855,6 +3965,8 @@ void PS2Runtime::run()
                             s_recoveries[i] = s_recoveries[i - 1];
                         s_recoveries[0] = now;
                         std::fprintf(stderr, "[present] frame queue a refresh behind - one frame not shown to catch up\n");
+                        catchuptrace::commit();
+                        catchuptrace::dump("catch-up");
                         continue;
                     }
                 }
@@ -3928,10 +4040,15 @@ void PS2Runtime::run()
         if (pacedSwap)
             GSGpuBackendWaitFrameFence();
         const int64_t fenceDoneNs = latency::nowNs();
+        catchuptrace::g_cur.drawn = drawnNs;
+        catchuptrace::g_cur.fenceDone = fenceDoneNs;
         latency::stage(4);
         GSGpuBackendGpuTimerEnd(); // before the swap: the swap's own wait for VBlank is not work
         const int64_t latencySwapBegin = latency::on() ? latency::nowNs() : 0;
+        catchuptrace::g_cur.swapBegin = latency::nowNs();
         EndDrawing();
+        catchuptrace::g_cur.swapEnd = latency::nowNs();
+        catchuptrace::commit();
         {
             const int64_t swapEnd = latency::nowNs();
             if (latency::on())
@@ -3948,6 +4065,7 @@ void PS2Runtime::run()
         }
         if (pacedSwap)
             GSGpuBackendFenceFrame();
+        GSGpuBackendAfterPresent(); // session 28: ready-made textures, allocated where there is time
         {
             // EndDrawing polled the window events, where raylib re-sets its GL viewport on a resize.
             // The GPU backend caches that viewport (session 20): tell it when anything moved.

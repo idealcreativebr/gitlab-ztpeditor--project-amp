@@ -16,6 +16,7 @@
 #include "runtime/ps2_cheats.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -186,6 +187,28 @@ void ps2CheatsOnVBlank(uint8_t *rdram)
             g_isAmplitude.store(true, std::memory_order_release);
         else
             return;
+    }
+    // PS2X_CHEATS=autopilot,unlock (tests, session 28): autopilot kept on in every song, every song
+    // unlocked - unattended runs through any song.
+    {
+        static const std::string s_test = []()
+        {
+            const char *value = std::getenv("PS2X_CHEATS");
+            return std::string(value != nullptr ? value : "");
+        }();
+        if (!s_test.empty())
+        {
+            if (s_test.find("autopilot") != std::string::npos)
+                if (const uint32_t cell = cellOf(rdram, defs()[0]); cell != 0u && read32(rdram, cell) == 0u)
+                    write32(rdram, cell, 1u);
+            if (s_test.find("unlock") != std::string::npos)
+            {
+                const uint32_t game = read32(rdram, 0x440D44u) & 0x01FFFFFFu;
+                if (game != 0u && read32(rdram, game + 140u) == 0u)
+                    write32(rdram, game + 140u, 1u);
+                write32(rdram, 0x3B1504u, 1u);
+            }
+        }
     }
     std::vector<size_t> pending;
     {
