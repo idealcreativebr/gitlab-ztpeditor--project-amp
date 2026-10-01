@@ -154,6 +154,27 @@ void hostDisplayNotePresent(int64_t workNs, int64_t fenceWaitNs);
 int64_t hostDisplayPresentLeadNs();
 // Back to the widest lead and hold it (~30 s): the queue stuck again right after a recovery.
 void hostDisplayWidenLead();
+// Session 28: was the GPU done with the last presented frame 1.5 ms before the refresh meant to
+// show it (main thread, a fence checked then)? Steers the adaptive lead.
+void hostDisplayNoteFrameDone(bool inTime);
+// Session 28: the GPU was seen done with a presented frame this long after its flip (main thread,
+// polled at ~1 ms steps, so up to ~1 ms late): the adaptive lead keeps above the last ~30 s of these.
+void hostDisplayNoteFrameDoneSeen(int64_t sinceFlipNs);
+// PS2X_PRESENT_LEAD=adaptive: the short, GPU-steered lead (opt-in; the checks above run only then).
+bool hostDisplayAdaptiveLead();
+// Session 28: a borderless window covering the monitor is often flipped straight to the display -
+// NVIDIA's OpenGL here: its frame fence signals at the display's own vblank, where a copy into the
+// compositor's surface would signal soon after the swap. Locked to the compositor's clock (9.7 ms
+// off the display's here), every frame then waited ~5 ms for the one before and missed its refresh:
+// 21.5 ms from the flip to scan-out, exclusive fullscreen 14.7. Fed (main thread) with when each
+// frame's post-swap fence was seen signalled; hostDisplayWindowFlips() then says to lock to the
+// display's own clock, as with exclusive fullscreen. Reset when the window mode changes.
+void hostDisplayNoteSwapFenceDone(int64_t doneNs);
+bool hostDisplayWindowFlips();
+void hostDisplayResetWindowFlips();
+// Session 28: a frame was shown a refresh late (its fence still pending after this VBlank): widen
+// the lead by 2 ms and hold it ~20 s.
+void hostDisplayNoteMissedRefresh();
 // Frames go straight to the display (exclusive fullscreen), locked, and unchanged for 5 s: only
 // then does a pending frame fence mean "a whole refresh behind" (with a compositor it need not).
 bool hostDisplayDirectFlipSettled(int64_t nowNs);

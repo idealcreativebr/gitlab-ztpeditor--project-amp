@@ -803,6 +803,64 @@ void main()
 // fence wait before the swap): the next frame is not shown, so the queue empties.
 static bool g_presentSkipNext = false;
 static int g_presentBehindFrames = 0;
+// Session 28: when to check whether the GPU has finished the last presented frame (steady ns; 0 =
+// nothing to check), and the latest time a "done" still counts as in time.
+static int64_t g_frameDoneProbeAtNs = 0;
+static int64_t g_frameDoneProbeByNs = 0;
+static uint32_t g_frameDoneLate = 0, g_frameDoneChecks = 0; // for [latency]
+
+// Main thread, from the waits between presents: the check, when it is due. A check that comes too
+// late to tell (the thread woke after the refresh) only counts when the frame is still not done.
+// PS2X_LATENCY_STATS: when the frame-done fence was first seen signalled, ms after the frame's flip
+// (polled at each ~1 ms wake), as a histogram of 0.5 ms bins.
+static int64_t g_frameDoneSeenFlipNs = 0;
+static uint32_t g_frameDoneSeenBins[48] = {};
+
+// PS2X_LATENCY_STATS: swap -> the post-swap frame fence seen signalled (polled the same way). A copy
+// into the compositor's surface signals soon and steadily; a flip, when the display takes the frame.
+static int64_t g_swapFenceFromNs = 0;
+static uint32_t g_swapFenceBins[48] = {};
+
+static void frameDoneProbe()
+{
+    if (g_swapFenceFromNs != 0 && GSGpuBackendFrameFenceSignaled())
+    {
+        const int64_t now = latency::nowNs();
+        if (hostSettings().windowMode == HostSettings::WindowMode::Borderless)
+            hostDisplayNoteSwapFenceDone(now);
+        ++g_swapFenceBins[std::clamp<int64_t>((now - g_swapFenceFromNs) / 500000, 0, 47)];
+        g_swapFenceFromNs = 0;
+    }
+    if (g_frameDoneSeenFlipNs != 0 && GSGpuBackendFrameDoneState() == 1)
+    {
+        const int64_t sinceFlip = latency::nowNs() - g_frameDoneSeenFlipNs;
+        hostDisplayNoteFrameDoneSeen(sinceFlip);
+        ++g_frameDoneSeenBins[std::clamp<int64_t>(sinceFlip / 500000, 0, 47)];
+        g_frameDoneSeenFlipNs = 0;
+    }
+    if (g_frameDoneProbeAtNs == 0)
+        return;
+    const int64_t now = latency::nowNs();
+    if (now < g_frameDoneProbeAtNs)
+        return;
+    const int state = GSGpuBackendFrameDoneState();
+    const bool inTime = state == 1 && now <= g_frameDoneProbeByNs;
+    if (state == 0 || inTime)
+    {
+        hostDisplayNoteFrameDone(inTime);
+        ++g_frameDoneChecks;
+        g_frameDoneLate += inTime ? 0u : 1u;
+    }
+    g_frameDoneProbeAtNs = 0;
+}
+
+// How long the waits may sleep before the check is due (at most `maxNs`).
+static int64_t frameDoneProbeWaitNs(int64_t maxNs)
+{
+    if (g_frameDoneProbeAtNs == 0)
+        return maxNs;
+    return std::clamp<int64_t>(g_frameDoneProbeAtNs - latency::nowNs(), 0, maxNs);
+}
 
 // When the last swap (and, with vsync, its glFinish) returned - PS2X_PRESENT_TRACE's reference.
 static std::chrono::steady_clock::time_point g_hostLastSwap = std::chrono::steady_clock::now();
@@ -3896,10 +3954,12 @@ void PS2Runtime::run()
                    std::chrono::steady_clock::now() - waitStart < std::chrono::milliseconds(50))
             {
                 const int64_t p0 = catchuptrace::on() ? latency::nowNs() : 0;
+                frameDoneProbe();
                 GSGpuBackendPumpMainThread();
                 const int64_t p1 = catchuptrace::on() ? latency::nowNs() : 0;
                 // Session 23: woken at once by the VBlank (hostLoopWake), else every ~1 ms to pump.
-                hostLoopWait(1000000);
+                hostLoopWait(frameDoneProbeWaitNs(1000000));
+                frameDoneProbe();
                 if (catchuptrace::on())
                 {
                     catchuptrace::timed(p0, p1, true);
@@ -3938,8 +3998,9 @@ void PS2Runtime::run()
                         std::this_thread::yield();
                     break;
                 }
+                frameDoneProbe();
                 GSGpuBackendPumpMainThread();
-                hostLoopWait(1000000); // woken by the flip
+                hostLoopWait(frameDoneProbeWaitNs(1000000)); // woken by the flip
             }
             latency::stage(0);
             if (catchuptrace::on())
@@ -4160,12 +4221,26 @@ void PS2Runtime::run()
         const int64_t fenceDoneNs = latency::nowNs();
         catchuptrace::g_cur.drawn = drawnNs;
         catchuptrace::g_cur.fenceDone = fenceDoneNs;
+        if (g_swapFenceFromNs != 0 && fenceDoneNs - drawnNs > 500000)
+        {
+            // Still pending here: waited for, so this is when it signalled, to the microsecond.
+            if (hostSettings().windowMode == HostSettings::WindowMode::Borderless)
+                hostDisplayNoteSwapFenceDone(fenceDoneNs);
+            ++g_swapFenceBins[std::clamp<int64_t>((fenceDoneNs - g_swapFenceFromNs) / 500000, 0, 47)];
+            g_swapFenceFromNs = 0;
+        }
         if (pacedSwap && hostDisplayDirectFlipSettled(fenceDoneNs))
         {
             // The previous frame left the queue more than a third of a frame after this VBlank: it
             // was shown a refresh late. Twice running, the next frame is skipped (see above).
+            // Session 28: "late" is relative to the lead. A frame on time left the queue at its own
+            // VBlank + lead, a frame ago; one a refresh behind leaves ~lead after THIS VBlank - 6 ms
+            // was right for the long lead (~15.7 ms) only, and never fired with a short one.
             const int64_t vblankNs = latency::vblankTimeNs(g_hostLatchedTick);
-            const bool behind = vblankNs != 0 && fenceDoneNs - drawnNs > 1000000 && fenceDoneNs - vblankNs > 6000000;
+            const int64_t lateAfterNs = std::clamp<int64_t>(hostDisplayPresentLeadNs() - hostDisplayPeriodNs() / 2, 1000000, 6000000);
+            const bool behind = vblankNs != 0 && fenceDoneNs - drawnNs > 1000000 && fenceDoneNs - vblankNs > lateAfterNs;
+            if (behind && g_presentBehindFrames == 0)
+                hostDisplayNoteMissedRefresh();
             g_presentBehindFrames = behind ? g_presentBehindFrames + 1 : 0;
             if (g_presentBehindFrames >= 2)
             {
@@ -4253,6 +4328,12 @@ void PS2Runtime::run()
                 }
             }
         }
+        if (pacedSwap && hostDisplayAdaptiveLead())
+        {
+            // Session 28: when the GPU is done with this frame (the adaptive lead follows it).
+            rlDrawRenderBatchActive();
+            GSGpuBackendMarkFrameDone();
+        }
         EndDrawing();
         catchuptrace::g_cur.swapEnd = latency::nowNs();
         catchuptrace::commit();
@@ -4269,9 +4350,84 @@ void PS2Runtime::run()
             const int64_t flipNs = latency::vblankTimeNs(g_hostLatchedTick);
             if (pacedSwap && flipNs != 0)
                 hostDisplayNotePresent(drawnNs - flipNs, fenceDoneNs - drawnNs);
+            // Session 28: is the GPU done with this frame 1.5 ms before the refresh meant to show it?
+            // Checked from the wait loops above (frameDoneProbe), never waited for.
+            const int64_t lead = pacedSwap && flipNs != 0 && hostDisplayAdaptiveLead() && hostDisplayDirectFlipSettled(swapEnd)
+                                     ? hostDisplayPresentLeadNs()
+                                     : 0;
+            g_frameDoneProbeAtNs = lead > 0 ? flipNs + lead - 1500000 : 0;
+            g_frameDoneProbeByNs = lead > 0 ? flipNs + lead - 500000 : 0;
+            static int64_t s_probeWindowNs = 0;
+            g_frameDoneSeenFlipNs = lead > 0 ? flipNs : 0; // when the GPU is seen done (the lead follows it)
+            if (latency::on())
+            {
+                if (swapEnd - s_probeWindowNs > 2000000000ll)
+                {
+                    uint32_t total = 0;
+                    for (uint32_t n : g_frameDoneSeenBins)
+                        total += n;
+                    auto pct = [&](double q)
+                    {
+                        uint32_t sum = 0;
+                        for (int i = 0; i < 48; ++i)
+                        {
+                            sum += g_frameDoneSeenBins[i];
+                            if (sum >= q * total)
+                                return (i + 1) * 0.5;
+                        }
+                        return 24.0;
+                    };
+                    double maxMs = 0.0;
+                    for (int i = 47; i >= 0; --i)
+                        if (g_frameDoneSeenBins[i] != 0u)
+                        {
+                            maxMs = (i + 1) * 0.5;
+                            break;
+                        }
+                    if (total != 0u)
+                        latency::deferPrint("[latency] GPU check: %u frames, %u not done 1.5 ms before their refresh | present lead %.2f ms | "
+                                            "GPU done seen <= p50 %.1f p90 %.1f p99 %.1f max %.1f ms after the flip (%u)\n",
+                                            g_frameDoneChecks, g_frameDoneLate, hostDisplayPresentLeadNs() * 1e-6, pct(0.5), pct(0.9),
+                                            pct(0.99), maxMs, total);
+                    s_probeWindowNs = swapEnd;
+                    g_frameDoneChecks = g_frameDoneLate = 0;
+                    for (uint32_t &n : g_frameDoneSeenBins)
+                        n = 0;
+                }
+            }
         }
         if (pacedSwap)
+        {
             GSGpuBackendFenceFrame();
+            g_swapFenceFromNs = latency::nowNs(); // when it signals: frameDoneProbe, or the wait before the next swap
+        }
+        if (pacedSwap && latency::on())
+        {
+            static int64_t s_windowNs = 0;
+            const int64_t now = latency::nowNs();
+            if (now - s_windowNs > 2000000000ll)
+            {
+                uint32_t total = 0, sum = 0;
+                for (uint32_t n : g_swapFenceBins)
+                    total += n;
+                double p10 = 0.0, p50 = 0.0, p90 = 0.0;
+                for (int i = 0; i < 48 && total != 0u; ++i)
+                {
+                    sum += g_swapFenceBins[i];
+                    if (p10 == 0.0 && sum >= total / 10u)
+                        p10 = (i + 1) * 0.5;
+                    if (p50 == 0.0 && sum >= total / 2u)
+                        p50 = (i + 1) * 0.5;
+                    if (p90 == 0.0 && sum >= total * 9u / 10u)
+                        p90 = (i + 1) * 0.5;
+                }
+                if (total != 0u)
+                    latency::deferPrint("[latency] swap -> frame fence seen <= p10 %.1f p50 %.1f p90 %.1f ms (%u frames)\n", p10, p50, p90, total);
+                for (uint32_t &n : g_swapFenceBins)
+                    n = 0;
+                s_windowNs = now;
+            }
+        }
         GSGpuBackendAfterPresent(); // session 28: ready-made textures, allocated where there is time
         {
             // EndDrawing polled the window events, where raylib re-sets its GL viewport on a resize.
@@ -4306,13 +4462,17 @@ void PS2Runtime::run()
                 if (state != s_lastState)
                 {
                     s_lastState = state;
+                    hostDisplayResetWindowFlips(); // composed or flipped: found out again
                     std::fprintf(stderr, "[display] window: IsWindowFullscreen=%d FULLSCREEN_MODE=%d BORDERLESS=%d setting=%d screen %dx%d render %dx%d\n",
                                  state & 1, (state >> 1) & 1, (state >> 2) & 1, state >> 3, GetScreenWidth(), GetScreenHeight(),
                                  GetRenderWidth(), GetRenderHeight());
                 }
             }
-            hostDisplayClockUpdate(swapNs, static_cast<double>(s_refreshHz), hostSettings().vsync && !s_uncapped,
-                                   hostSettings().windowMode == HostSettings::WindowMode::Exclusive && IsWindowFullscreen());
+            // Frames go straight to the display: exclusive fullscreen, or (session 28) a borderless
+            // window the driver flips rather than the compositor copying (hostDisplayWindowFlips).
+            const bool directFlip = (hostSettings().windowMode == HostSettings::WindowMode::Exclusive && IsWindowFullscreen()) ||
+                                    (hostSettings().windowMode == HostSettings::WindowMode::Borderless && hostDisplayWindowFlips());
+            hostDisplayClockUpdate(swapNs, static_cast<double>(s_refreshHz), hostSettings().vsync && !s_uncapped, directFlip);
         }
 
         // Session 23: the per-frame bookkeeping runs AFTER the swap, not between the flip and the

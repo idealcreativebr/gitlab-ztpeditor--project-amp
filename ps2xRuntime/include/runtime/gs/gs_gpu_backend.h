@@ -103,3 +103,7 @@ void GSGpuBackendInvalidateHostViewport();
 // Session 28: main thread, right after the swap - work that may stall in the driver (allocating
 // textures for later) done where the next frame has the most time to spare.
 void GSGpuBackendAfterPresent();
+// Session 28: has the GPU finished the last presented frame? Mark right after its last draw, before
+// the swap (a fence); the state never blocks: 1 done, 0 not yet, -1 nothing marked.
+void GSGpuBackendMarkFrameDone();
+int GSGpuBackendFrameDoneState();

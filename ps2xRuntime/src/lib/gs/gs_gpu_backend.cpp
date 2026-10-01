@@ -3285,6 +3285,29 @@ void GSGpuBackendGpuTimerEnd()
     g_gpuTimerOpen = false;
 }
 
+namespace
+{
+    GLsync g_doneFence = nullptr; // main thread only: after the last frame's last draw, before its swap
+}
+
+// Session 28: a fence, not a GL timestamp - reading the GL clock (glGetInteger64v(GL_TIMESTAMP),
+// needed to put timestamps on ours) waited 1.7-7.8 ms for NVIDIA's driver thread every time.
+void GSGpuBackendMarkFrameDone()
+{
+    if (glad_glFenceSync == nullptr)
+        return;
+    if (g_doneFence != nullptr)
+        glDeleteSync(g_doneFence);
+    g_doneFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+}
+
+int GSGpuBackendFrameDoneState()
+{
+    if (g_doneFence == nullptr)
+        return -1;
+    return glClientWaitSync(g_doneFence, 0u, 0u) != GL_TIMEOUT_EXPIRED ? 1 : 0;
+}
+
 bool GSGpuBackendFrameFenceSignaled()
 {
     return g_frameFence == nullptr || glClientWaitSync(g_frameFence, 0u, 0u) != GL_TIMEOUT_EXPIRED;

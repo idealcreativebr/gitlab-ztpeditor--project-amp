@@ -329,6 +329,14 @@ namespace
     {
         std::vector<int64_t> work; // flip -> swap, ns (ring)
         size_t next = 0;
+        bool active = false;       // the adaptive lead is steering the lock (session 28)
+        uint64_t gpuChecks = 0;    // frames whose GPU progress was checked before their refresh
+        uint32_t okStreak = 0;     // checks in a row that found the frame done in time
+        std::vector<int64_t> seen; // flip -> the GPU seen done with the frame, ns (ring, ~30 s)
+        size_t seenNext = 0;
+        uint32_t quietFrames = 0;  // after a widening: the queue settles before anything counts
+        int64_t peakNs = 0;        // the latest GPU finish seen, forgotten slowly (0.5 ms per 10 s)
+        int64_t peakAtNs = 0;      // when peakNs was last decayed
         uint32_t sinceUpdate = 0;
         int64_t leadNs = 0;        // current lead (0 = not yet chosen)
         uint32_t holdFrames = 0;   // after a near miss: no shrinking for a while
@@ -949,26 +957,31 @@ void hostDisplayNotePresent(int64_t workNs, int64_t fenceWaitNs)
         const char *value = std::getenv("PS2X_PRESENT_LEAD_COMPOSED");
         return value != nullptr && *value == '1';
     }();
-    // The short, adaptive lead is opt-in (PS2X_PRESENT_LEAD=adaptive): in exclusive fullscreen here
-    // frames placed 5-12 ms ahead of the refresh still missed it now and then with no host-side
-    // cause found (170 s of attract: ~23 catch-up drops), and a drop is a visible hitch. The default
-    // keeps the long lead - on the display's own clock in exclusive fullscreen, where DWM's drifted
-    // 0.12 ms/s against it (crossing the refresh every ~2.3 min).
-    static const bool s_adaptiveOn = []()
-    {
-        const char *value = std::getenv("PS2X_PRESENT_LEAD");
-        return value != nullptr && std::strcmp(value, "adaptive") == 0;
-    }();
+    // Session 23: the short, adaptive lead was opt-in - frames placed 5-12 ms ahead of the refresh
+    // still missed it now and then. Session 28 found why: it followed the CPU's flip -> swap (~0.2 ms)
+    // while the GPU was still drawing, and one miss left every later frame a refresh behind (the
+    // catch-up's fixed 6 ms test never fired with a short lead): 20.7 ms flip -> scan-out for whole
+    // songs. Now the GPU's own progress steers it: a fence after each frame's last draw is checked
+    // 1.5 ms before the refresh meant to show it (hostDisplayNoteFrameDone) - not done there widens
+    // the lead at once, a second of frames all done in time tightens it - and a missed refresh widens
+    // it too (hostDisplayNoteMissedRefresh). Still OPT-IN (PS2X_PRESENT_LEAD=adaptive): here the GPU
+    // finishes a frame 3.5-6.5 ms after the flip whatever the internal resolution (3x as 5x - the
+    // driver queues it behind the previous flip), with ~12-14 ms spikes; Komputer Kontroller at 4K
+    // gained 1.4-1.7 ms flip -> scan-out (13.0-13.4 vs 14.7) for 1-3 skipped frames a song, where
+    // the long lead skipped none.
+    static const bool s_adaptiveOn = hostDisplayAdaptiveLead();
     const bool adaptive = (s_adaptiveOn && (g_directFlip.load(std::memory_order_relaxed) || s_composedToo)) || fixedMs > 0.0;
     if (fixedMs == 0.0 || !adaptive || !hostDisplayLocked() || period <= 0)
     {
         g_lockOffsetNs.store(1000000, std::memory_order_relaxed);
         g_lead.leadNs = 0;
+        g_lead.active = false;
         return;
     }
     LeadControl &c = g_lead;
+    c.active = true;
     constexpr size_t kWindow = 240;           // ~4 s of frames
-    constexpr int64_t kMarginNs = 3000000;    // GPU completion of the present + OS jitter
+    constexpr int64_t kMarginNs = 3000000;    // CPU-only steering: GPU completion + OS jitter
     const int64_t maxLead = period - 500000;  // never less than the old arrangement's slack
     const int64_t minLead = 5000000;
     if (c.leadNs == 0)
@@ -983,6 +996,8 @@ void hostDisplayNotePresent(int64_t workNs, int64_t fenceWaitNs)
             c.work[c.next++ % kWindow] = flipToSwapNs;
         if (c.holdFrames > 0)
             --c.holdFrames;
+        if (c.quietFrames > 0)
+            --c.quietFrames;
         (void)fenceWaitNs; // a queue wait is the symptom of a wrong phase, not work: never a reason to widen
         if (flipToSwapNs > c.leadNs - 1000000 && c.leadNs < maxLead)
         {
@@ -1000,14 +1015,158 @@ void hostDisplayNotePresent(int64_t workNs, int64_t fenceWaitNs)
             std::vector<int64_t> sorted = c.work;
             std::sort(sorted.begin(), sorted.end());
             const int64_t p98 = sorted[static_cast<size_t>(static_cast<double>(sorted.size() - 1) * 0.98)];
-            const int64_t target = std::clamp<int64_t>(p98 + kMarginNs, minLead, maxLead);
-            if (target > c.leadNs)
-                c.leadNs = target;                                        // widen at once
-            else if (c.holdFrames == 0)
-                c.leadNs = std::max<int64_t>(target, c.leadNs - 500000); // tighten 0.5 ms a second
+            if (c.gpuChecks > 0u)
+                c.leadNs = std::max(c.leadNs, std::min(maxLead, p98 + 1500000)); // the CPU's part, a floor
+            else
+            {
+                const int64_t target = std::clamp<int64_t>(p98 + kMarginNs, minLead, maxLead);
+                if (target > c.leadNs)
+                    c.leadNs = target;                                        // widen at once
+                else if (c.holdFrames == 0)
+                    c.leadNs = std::max<int64_t>(target, c.leadNs - 500000); // tighten 0.5 ms a second
+            }
         }
     }
     g_lockOffsetNs.store(period - c.leadNs, std::memory_order_relaxed);
+}
+
+namespace
+{
+    void storeLead(LeadControl &c, int64_t period)
+    {
+        g_lockOffsetNs.store(period - c.leadNs, std::memory_order_relaxed);
+    }
+}
+
+namespace
+{
+    std::atomic<bool> g_windowFlips{false};
+    int g_flipSamples = 0, g_flipAligned = 0; // main thread
+}
+
+void hostDisplayNoteSwapFenceDone(int64_t doneNs)
+{
+    int64_t vblank = 0, period = 0;
+    if (!hostRealVblank(vblank, period) || period <= 0)
+        return;
+    int64_t phase = (doneNs - vblank) % period;
+    if (phase < 0)
+        phase += period;
+    // At (or, seen by a poll, up to 2.5 ms after) a vblank of the display itself.
+    const bool aligned = phase < 2500000 || phase > period - 700000;
+    ++g_flipSamples;
+    g_flipAligned += aligned ? 1 : 0;
+    if (g_flipSamples < 120)
+        return;
+    const bool was = g_windowFlips.load(std::memory_order_relaxed);
+    const bool flips = was ? g_flipAligned >= 60 : g_flipAligned >= 96; // 80% to switch, 50% to stay
+    if (flips != was)
+    {
+        g_windowFlips.store(flips, std::memory_order_relaxed);
+        std::fprintf(stderr, flips ? "[display] the window's frames are flipped straight to the display (%d of %d at its vblank) - "
+                                     "frame lock on the display's own clock\n"
+                                   : "[display] the window's frames are composed again (%d of %d at the display's vblank)\n",
+                     g_flipAligned, g_flipSamples);
+    }
+    g_flipSamples = g_flipAligned = 0;
+}
+
+bool hostDisplayWindowFlips()
+{
+    return g_windowFlips.load(std::memory_order_relaxed);
+}
+
+void hostDisplayResetWindowFlips()
+{
+    g_windowFlips.store(false, std::memory_order_relaxed);
+    g_flipSamples = g_flipAligned = 0;
+}
+
+bool hostDisplayAdaptiveLead()
+{
+    static const bool s_on = []()
+    {
+        const char *value = std::getenv("PS2X_PRESENT_LEAD");
+        return value != nullptr && std::strcmp(value, "adaptive") == 0;
+    }();
+    return s_on;
+}
+
+void hostDisplayNoteFrameDoneSeen(int64_t sinceFlipNs)
+{
+    LeadControl &c = g_lead;
+    // Longer than a frame is a stall (loading, a readback), not the GPU's usual finish: not kept.
+    if (!c.active || c.quietFrames > 0 || sinceFlipNs < 0 || sinceFlipNs > g_lockPeriodNs.load(std::memory_order_relaxed) - 500000)
+        return;
+    constexpr size_t kSeenWindow = 1800; // ~30 s
+    c.peakNs = std::max(c.peakNs, sinceFlipNs);
+    if (c.seen.size() < kSeenWindow)
+        c.seen.push_back(sinceFlipNs);
+    else
+        c.seen[c.seenNext++ % kSeenWindow] = sinceFlipNs;
+}
+
+void hostDisplayNoteFrameDone(bool inTime)
+{
+    LeadControl &c = g_lead;
+    const int64_t period = g_lockPeriodNs.load(std::memory_order_relaxed);
+    if (!c.active || c.leadNs <= 0 || period <= 0 || fixedLeadMs() >= 0.0)
+        return;
+    ++c.gpuChecks;
+    const int64_t maxLead = period - 500000;
+    constexpr int64_t kMinLead = 3000000;
+    if (!inTime)
+    {
+        c.okStreak = 0;
+        if (c.quietFrames == 0 && c.leadNs < maxLead)
+        {
+            c.leadNs = std::min(maxLead, c.leadNs + 2000000);
+            c.holdFrames = 1800; // ~30 s before tightening again
+            c.quietFrames = 30;
+            ++c.nearMisses;
+            storeLead(c, period);
+            std::fprintf(stderr, "[present] the GPU was not done 1.5 ms before the refresh - lead widened to %.2f ms\n",
+                         c.leadNs * 1e-6);
+        }
+        return;
+    }
+    // Once a second: the lead the frames have needed - the latest GPU finish seen (+0.5 ms: the flip
+    // is taken at the refresh), remembered and forgotten only slowly (0.5 ms per 10 s: a heavy
+    // moment comes back - Komputer Kontroller at 4K has ~12 ms spikes about once a minute, which a
+    // 30 s memory let through as skipped frames), or the last ~30 s' 99th percentile + 1.5 ms,
+    // whichever is later. Wider at once; narrower by at most 0.25-0.5 ms a second, not while held.
+    // Only the GPU's own finishing times count: a CPU stall (a loading screen, a readback) or a
+    // missed refresh widens for a while but is not remembered.
+    if (++c.okStreak < 60 || c.seen.size() < 120)
+        return;
+    c.okStreak = 0;
+    std::vector<int64_t> sorted = c.seen;
+    std::sort(sorted.begin(), sorted.end());
+    const int64_t p99 = sorted[static_cast<size_t>(static_cast<double>(sorted.size() - 1) * 0.99)];
+    const int64_t now = steadyNowNs();
+    const int64_t forget = c.peakAtNs != 0 ? (now - c.peakAtNs) / 20000 : 0; // 0.05 ms a second
+    c.peakAtNs = now;
+    c.peakNs = std::max(sorted.back(), c.peakNs - forget);
+    const int64_t target = std::clamp<int64_t>(std::max(c.peakNs + 500000, p99 + 1500000), kMinLead, maxLead);
+    if (target > c.leadNs)
+        c.leadNs = target;
+    else if (c.holdFrames == 0)
+        c.leadNs = std::max(target, c.leadNs - (c.leadNs > 8000000 ? 500000 : 250000));
+    storeLead(c, period);
+}
+
+void hostDisplayNoteMissedRefresh()
+{
+    LeadControl &c = g_lead;
+    const int64_t period = g_lockPeriodNs.load(std::memory_order_relaxed);
+    if (!c.active || c.leadNs <= 0 || period <= 0 || fixedLeadMs() >= 0.0)
+        return;
+    c.okStreak = 0;
+    c.leadNs = std::min(period - 500000, c.leadNs + 3000000);
+    c.holdFrames = 1800;
+    c.quietFrames = 60;
+    storeLead(c, period);
+    std::fprintf(stderr, "[present] a frame missed its refresh - lead widened to %.2f ms\n", c.leadNs * 1e-6);
 }
 
 namespace
