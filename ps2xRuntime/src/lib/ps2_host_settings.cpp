@@ -1,4 +1,5 @@
 #include "runtime/ps2_host_settings.h"
+#include "runtime/ps2_audio_mixer.h"
 #include "ps2x/iop/host_net.h"
 
 #include <algorithm>
@@ -79,6 +80,7 @@ HostSettings &hostSettings()
 
 void hostSettingsLoad()
 {
+    hostDefaultKeyBindings(g_settings.keyBindings);
     std::ifstream in(settingsPath());
     if (!in)
         return;
@@ -113,6 +115,31 @@ void hostSettingsLoad()
             s.keyboardAsController = number != 0;
         else if (key == "vibration")
             s.vibration = number != 0;
+        else if (key == "pad_driver")
+            s.padDriver = std::clamp(number, 0, 2);
+        else if (key == "pad_order")
+        {
+            std::string order = value;
+            order.erase(std::remove_if(order.begin(), order.end(), [](char c) { return c == ' ' || c == '\t' || c == '\r'; }), order.end());
+            s.padOrder = order;
+        }
+        else if (key == "multitap")
+            s.multitap = std::clamp(number, 0, 2);
+        else if (key == "keyboard_player")
+            s.keyboardPlayer = std::clamp(number - 1, 0, 3);
+        else if (key == "rumble_delay_ms")
+            s.rumbleDelayMs = std::clamp(number, -1, 100);
+        else if (key.rfind("key_", 0) == 0)
+        {
+            for (int b = 0; b < HostSettings::kKeyBindButtons; ++b)
+            {
+                if (key.compare(4, std::string::npos, kKeyBindNames[b]) != 0)
+                    continue;
+                const size_t comma = value.find(',');
+                s.keyBindings[b][0] = std::clamp(std::atoi(value.c_str()), 0, 511);
+                s.keyBindings[b][1] = comma != std::string::npos ? std::clamp(std::atoi(value.c_str() + comma + 1), 0, 511) : 0;
+            }
+        }
         else if (key == "volume")
             s.volume = std::clamp(number, 0, 100);
         else if (key == "mute_unfocused")
@@ -137,6 +164,22 @@ void hostSettingsLoad()
             s.onlineDns = dns;
         }
     }
+}
+
+int hostRumbleDelayMs()
+{
+    if (g_settings.rumbleDelayMs >= 0)
+        return g_settings.rumbleDelayMs;
+    // The music: the synth plays each note min(path - 1, 10) ms early (ps2_harmonix_synth.cpp) and
+    // the console's own DAC/TV take ~1 ms, so it is heard (path - early - 1) ms after a console's.
+    const double path = ps2AudioMixer().outputPathLatencyMs();
+    const double early = std::clamp(path - 1.0, 0.0, 10.0);
+    const double musicLate = std::max(0.0, path - early - 1.0);
+    // The motors: libpad hands the actuator bytes to padman, which sends them with the next SIO2
+    // transfer at VBlank - the game sets them ~2.5 ms after one VBlank, so ~14 ms later. Here they
+    // reach the controller within the PadPoll thread's 1 ms.
+    constexpr double kConsolePadSendMs = 14.0;
+    return static_cast<int>(std::lround(std::clamp(musicLate + kConsolePadSendMs - 1.0, 0.0, 100.0)));
 }
 
 void hostSettingsApplyNetwork()
@@ -167,6 +210,19 @@ void hostSettingsSave()
         << "vibration=" << (s.vibration ? 1 : 0) << "\n"
         << "# keyboard_controls: 0 = the keyboard is the PS2's USB keyboard only; 1 = it also works as a pad\n"
         << "keyboard_controls=" << (s.keyboardAsController ? 1 : 0) << "\n"
+        << "# keyboard_player: the player the keyboard plays as with keyboard_controls=1 (1..4)\n"
+        << "keyboard_player=" << (s.keyboardPlayer + 1) << "\n"
+        << "# key_<button>: the keyboard's keys for a PS2 button, two raylib key codes (0 = none)\n";
+    for (int b = 0; b < HostSettings::kKeyBindButtons; ++b)
+        out << "key_" << kKeyBindNames[b] << "=" << s.keyBindings[b][0] << "," << s.keyBindings[b][1] << "\n";
+    out << "# pad_driver: how controllers are read - 0 = automatic, 1 = XInput, 2 = DirectInput\n"
+        << "pad_driver=" << s.padDriver << "\n"
+        << "# pad_order: the controllers' player order as last arranged (GUIDs, ';'-separated)\n"
+        << "pad_order=" << s.padOrder << "\n"
+        << "# multitap: 0 = plugged in when a third player is there, 1 = always, 2 = never\n"
+        << "multitap=" << s.multitap << "\n"
+        << "# rumble_delay_ms: motor changes this much later (-1 = automatic: with the music as heard)\n"
+        << "rumble_delay_ms=" << s.rumbleDelayMs << "\n"
         << "# volume: 0..100, applied after the PS2's own mix (100 = the console's level)\n"
         << "volume=" << s.volume << "\n"
         << "# mute_unfocused: 1 = silent while the game window is in the background\n"

@@ -5,7 +5,10 @@
 #include "ps2_host_backend.h"
 #include "runtime/ps2_host_settings.h"
 #include "ps2x/iop/host_usbkb.h"
+#include "ps2x/iop/host_mtap.h"
+#include <algorithm>
 #include <atomic>
+#include <string>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -75,23 +78,19 @@ namespace
         {KEY_RIGHT_CONTROL, 0xE4}, {KEY_RIGHT_SHIFT, 0xE5}, {KEY_RIGHT_ALT, 0xE6}, {KEY_RIGHT_SUPER, 0xE7},
     };
 
-    struct KeyPad
-    {
-        int key;
-        uint16_t button;
-    };
-    constexpr KeyPad kPadKeys[] = {
-        {KEY_UP, PAD_UP}, {KEY_W, PAD_UP}, {KEY_DOWN, PAD_DOWN}, {KEY_S, PAD_DOWN},
-        {KEY_LEFT, PAD_LEFT}, {KEY_A, PAD_LEFT}, {KEY_RIGHT, PAD_RIGHT}, {KEY_D, PAD_RIGHT},
-        {KEY_X, PAD_CROSS}, {KEY_SPACE, PAD_CROSS}, {KEY_C, PAD_CIRCLE}, {KEY_ESCAPE, PAD_CIRCLE},
-        {KEY_Z, PAD_SQUARE}, {KEY_KP_0, PAD_SQUARE}, {KEY_V, PAD_TRIANGLE}, {KEY_KP_1, PAD_TRIANGLE},
-        {KEY_Q, PAD_L1}, {KEY_E, PAD_R1}, {KEY_LEFT_SHIFT, PAD_L2}, {KEY_RIGHT_SHIFT, PAD_R2},
-        {KEY_ENTER, PAD_START}, {KEY_TAB, PAD_SELECT},
+    // Session 28: the keyboard's controller keys are the player's (settings key_<button>, the
+    // Controls tab); these are session 19's, the defaults.
+    constexpr int kDefaultKeys[HostSettings::kKeyBindButtons][2] = {
+        {KEY_UP, KEY_W},     {KEY_DOWN, KEY_S},   {KEY_LEFT, KEY_A},          {KEY_RIGHT, KEY_D},
+        {KEY_X, KEY_SPACE},  {KEY_C, KEY_ESCAPE}, {KEY_Z, KEY_KP_0},          {KEY_V, KEY_KP_1},
+        {KEY_Q, 0},          {KEY_E, 0},          {KEY_LEFT_SHIFT, 0},        {KEY_RIGHT_SHIFT, 0},
+        {0, 0},              {0, 0},              {KEY_ENTER, 0},             {KEY_TAB, 0},
     };
 
     constexpr int kKeyCount = 512; // raylib key codes are < 512
     bool g_blocked[kKeyCount] = {}; // held across the last switch: ignored until released (main thread)
     std::atomic<uint16_t> g_keyboardPadButtons{0}; // controller buttons the keyboard holds
+    std::atomic<int> g_keyboardPlayer{0};          // the player they are (keyboard_player)
     std::atomic<bool> g_typing{false};
     bool g_manualFlip = false;
     bool g_lastAuto = false;
@@ -196,12 +195,15 @@ void ps2KeyboardHostFrame()
         g_lastAuto = autoTyping;
     }
     const bool typing = usbConnected && (!legacy || (autoTyping != g_manualFlip));
+    const HostSettings &hs = hostSettings();
     if (typing != g_typing.load(std::memory_order_relaxed))
     {
         for (const KeyUsage &k : kUsages)
             g_blocked[k.key] = IsKeyDown(k.key);
-        for (const KeyPad &k : kPadKeys)
-            g_blocked[k.key] = IsKeyDown(k.key);
+        for (const auto &keys : hs.keyBindings)
+            for (const int key : keys)
+                if (key > 0 && key < kKeyCount)
+                    g_blocked[key] = IsKeyDown(key);
         g_typing.store(typing, std::memory_order_relaxed);
         g_switchTime = GetTime();
         std::fprintf(stderr, "[keyboard] %s\n", typing ? "typing (USB keyboard)" : "controller");
@@ -239,9 +241,9 @@ void ps2KeyboardHostFrame()
     }
     else if (legacy)
     {
-        for (const KeyPad &k : kPadKeys)
-            if (held(k.key))
-                pad |= k.button;
+        for (int b = 0; b < HostSettings::kKeyBindButtons; ++b)
+            if (held(hs.keyBindings[b][0]) || held(hs.keyBindings[b][1]))
+                pad |= kKeyBindPadBits[b];
     }
     if (usbConnected)
     {
@@ -258,6 +260,121 @@ void ps2KeyboardHostFrame()
         pushSerialized(report);
     }
     g_keyboardPadButtons.store(pad, std::memory_order_relaxed);
+    g_keyboardPlayer.store(std::clamp(hs.keyboardPlayer, 0, kHostPadPlayers - 1), std::memory_order_relaxed);
+
+    // Session 28: the multitap is "plugged in" when a third or fourth player is there (or always /
+    // never, by the setting); the game notices within 1.5 s and deals its slots again.
+    bool tap = false;
+    if (hs.multitap == 1)
+        tap = true;
+    else if (hs.multitap == 0)
+        tap = ps2PadPlayerPresent(2) || ps2PadPlayerPresent(3);
+    if (tap != ps2x::mtap::present(0))
+        std::fprintf(stderr, "[mtap] multitap %s port 1\n", tap ? "plugged into" : "taken out of");
+    ps2x::mtap::setPresent(0, tap);
+}
+
+const char *const kKeyBindNames[HostSettings::kKeyBindButtons] = {
+    "up", "down", "left", "right", "cross", "circle", "square", "triangle",
+    "l1", "r1", "l2", "r2", "l3", "r3", "start", "select"};
+const uint16_t kKeyBindPadBits[HostSettings::kKeyBindButtons] = {
+    PAD_UP, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_CROSS, PAD_CIRCLE, PAD_SQUARE, PAD_TRIANGLE,
+    PAD_L1, PAD_R1, PAD_L2, PAD_R2, PAD_L3, PAD_R3, PAD_START, PAD_SELECT};
+
+void hostDefaultKeyBindings(int bindings[HostSettings::kKeyBindButtons][2])
+{
+    for (int b = 0; b < HostSettings::kKeyBindButtons; ++b)
+    {
+        bindings[b][0] = kDefaultKeys[b][0];
+        bindings[b][1] = kDefaultKeys[b][1];
+    }
+}
+
+bool ps2KeyboardKeyIsPadButton(int key)
+{
+    const HostSettings &hs = hostSettings();
+    if (!hs.keyboardAsController || key <= 0)
+        return false;
+    for (const auto &keys : hs.keyBindings)
+        if (keys[0] == key || keys[1] == key)
+            return true;
+    return false;
+}
+
+std::string ps2KeyName(int key)
+{
+    struct Named
+    {
+        int key;
+        const char *name;
+    };
+    static constexpr Named kNames[] = {
+        {KEY_SPACE, "Space"}, {KEY_ESCAPE, "Esc"}, {KEY_ENTER, "Enter"}, {KEY_TAB, "Tab"},
+        {KEY_BACKSPACE, "Backspace"}, {KEY_INSERT, "Insert"}, {KEY_DELETE, "Delete"}, {KEY_RIGHT, "Right"},
+        {KEY_LEFT, "Left"}, {KEY_DOWN, "Down"}, {KEY_UP, "Up"}, {KEY_PAGE_UP, "Page Up"},
+        {KEY_PAGE_DOWN, "Page Down"}, {KEY_HOME, "Home"}, {KEY_END, "End"}, {KEY_CAPS_LOCK, "Caps Lock"},
+        {KEY_SCROLL_LOCK, "Scroll Lock"}, {KEY_NUM_LOCK, "Num Lock"}, {KEY_PRINT_SCREEN, "Print Screen"},
+        {KEY_PAUSE, "Pause"}, {KEY_LEFT_SHIFT, "Left Shift"}, {KEY_LEFT_CONTROL, "Left Ctrl"},
+        {KEY_LEFT_ALT, "Left Alt"}, {KEY_LEFT_SUPER, "Left Win"}, {KEY_RIGHT_SHIFT, "Right Shift"},
+        {KEY_RIGHT_CONTROL, "Right Ctrl"}, {KEY_RIGHT_ALT, "Right Alt"}, {KEY_RIGHT_SUPER, "Right Win"},
+        {KEY_KB_MENU, "Menu"}, {KEY_APOSTROPHE, "'"}, {KEY_COMMA, ","}, {KEY_MINUS, "-"}, {KEY_PERIOD, "."},
+        {KEY_SLASH, "/"}, {KEY_SEMICOLON, ";"}, {KEY_EQUAL, "="}, {KEY_LEFT_BRACKET, "["},
+        {KEY_BACKSLASH, "\\"}, {KEY_RIGHT_BRACKET, "]"}, {KEY_GRAVE, "`"}, {KEY_KP_DECIMAL, "Num ."},
+        {KEY_KP_DIVIDE, "Num /"}, {KEY_KP_MULTIPLY, "Num *"}, {KEY_KP_SUBTRACT, "Num -"},
+        {KEY_KP_ADD, "Num +"}, {KEY_KP_ENTER, "Num Enter"}, {KEY_KP_EQUAL, "Num ="},
+    };
+    if (key <= 0)
+        return std::string();
+    if (key >= KEY_A && key <= KEY_Z)
+        return std::string(1, static_cast<char>('A' + (key - KEY_A)));
+    if (key >= KEY_ZERO && key <= KEY_NINE)
+        return std::string(1, static_cast<char>('0' + (key - KEY_ZERO)));
+    if (key >= KEY_KP_0 && key <= KEY_KP_9)
+        return "Num " + std::to_string(key - KEY_KP_0);
+    if (key >= KEY_F1 && key <= KEY_F12)
+        return "F" + std::to_string(key - KEY_F1 + 1);
+    for (const Named &n : kNames)
+        if (n.key == key)
+            return n.name;
+    return "Key " + std::to_string(key);
+}
+
+std::string ps2KeyboardBindingSummary()
+{
+    static const char *const kLabels[HostSettings::kKeyBindButtons] = {
+        "Up", "Down", "Left", "Right", "Cross", "Circle", "Square", "Triangle",
+        "L1", "R1", "L2", "R2", "L3", "R3", "Start", "Select"};
+    const HostSettings &hs = hostSettings();
+    std::string text;
+    for (int b = 0; b < HostSettings::kKeyBindButtons; ++b)
+    {
+        std::string keys = ps2KeyName(hs.keyBindings[b][0]);
+        const std::string second = ps2KeyName(hs.keyBindings[b][1]);
+        if (!second.empty())
+            keys += keys.empty() ? second : "/" + second;
+        if (keys.empty())
+            continue;
+        text += (text.empty() ? "" : ", ") + keys + " = " + kLabels[b];
+    }
+    return text;
+}
+
+int ps2PadPlayerForPort(int port, int slot)
+{
+    if (ps2x::mtap::gameSees(0))
+        return port == 0 && slot >= 0 && slot < kHostPadPlayers ? slot : -1;
+    return (port == 0 || port == 1) && slot == 0 ? port : -1;
+}
+
+bool ps2PadPlayerPresent(int player)
+{
+    if (player == 0)
+        return true;
+    if (player < 0 || player >= kHostPadPlayers)
+        return false;
+    if (hostSettings().keyboardAsController && hostSettings().keyboardPlayer == player)
+        return true;
+    return ps2HostGamepadActive() && ps2HostGamepadPlayerConnected(player);
 }
 
 void ps2KeyboardDrawOverlay(float screenWidth, float screenHeight)
@@ -282,7 +399,7 @@ void ps2KeyboardDrawOverlay(float screenWidth, float screenHeight)
     DrawText(text, x, y, fontSize, typing ? Color{120, 220, 255, 255} : Color{230, 230, 230, 255});
 }
 
-bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
+bool PSPadBackend::readState(int port, int slot, uint8_t *data, size_t size)
 {
     if (!data || size < 32)
         return false;
@@ -304,10 +421,16 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     if (ps2HostMenuBlocksGameInput())
         return true;
 
+    // Session 28: each port / multitap slot is one player's - before, every port read the one
+    // controller, so player 1's pad also played player 2.
+    const int player = ps2PadPlayerForPort(port, slot);
+    if (player < 0)
+        return true;
+
     if (ps2HostGamepadActive())
     {
-        // SDL's controller (session 20), sampled every 1 ms on its own thread (session 23).
-        const HostPadSnapshot pad = ps2HostGamepadSnapshotForGame();
+        // SDL's controllers (session 20), sampled every 1 ms on their own thread (session 23).
+        const HostPadSnapshot pad = ps2HostGamepadSnapshotForGame(player);
         if (pad.connected)
         {
             clearBit(pad.buttons);
@@ -317,7 +440,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             data[7] = pad.ly;
         }
     }
-    else if (IsGamepadAvailable(kGamepad))
+    else if (player == 0 && IsGamepadAvailable(kGamepad))
     {
         if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_UP))
             clearBit(PAD_UP);
@@ -362,8 +485,9 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         data[5] = static_cast<uint8_t>(128 + ry * 127);
     }
     // The keyboard's buttons, as ps2KeyboardHostFrame last sampled them: none unless the
-    // keyboard-as-controller setting is on (and it is not typing).
-    clearBit(g_keyboardPadButtons.load(std::memory_order_relaxed));
+    // keyboard-as-controller setting is on (and it is not typing) - for its player only.
+    if (player == g_keyboardPlayer.load(std::memory_order_relaxed))
+        clearBit(g_keyboardPadButtons.load(std::memory_order_relaxed));
 
     data[2] = static_cast<uint8_t>(btns & 0xFF);
     data[3] = static_cast<uint8_t>(btns >> 8);

@@ -2,6 +2,8 @@
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "Stubs/Pad.h"
+#include "runtime/ps2_host_gamepad.h"
+#include "runtime/ps2_host_settings.h"
 
 #include <vector>
 #include <cstdint>
@@ -138,6 +140,40 @@ void register_pad_input_tests()
 
             ps2_stubs::clearPadOverrideState();
             closePadPort(ctx, rdram);
+        });
+
+        tc.Run("each port is one player's: port 2 is empty without a second controller", [](TestCase &t)
+        {
+            // Session 28: before, every opened port reported a pad and read the one controller, so
+            // player 1's pad also played player 2.
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0);
+            R5900Context ctx{};
+            ps2_stubs::scePadInit(rdram.data(), &ctx, nullptr);
+            t.Equals(ps2PadPlayerForPort(0, 0), 0, "port 1 = player 1");
+            t.Equals(ps2PadPlayerForPort(1, 0), 1, "port 2 = player 2");
+            t.Equals(ps2PadPlayerForPort(0, 1), -1, "no multitap: no slot B");
+
+            openPadPort(ctx, rdram, 0u, 0u);
+            openPadPort(ctx, rdram, 1u, 0u);
+            auto stateOf = [&](uint32_t port) {
+                setRegU32(ctx, 4, port);
+                setRegU32(ctx, 5, 0u);
+                ps2_stubs::scePadGetState(rdram.data(), &ctx, nullptr);
+                return static_cast<uint32_t>(getRegU32(&ctx, 2));
+            };
+            stateOf(0u); // drain a pending EXECCMD
+            t.Equals(stateOf(0u), 6u, "player 1 is always plugged in");
+            t.Equals(stateOf(1u), 0u, "port 2 with no controller reports DISCONNECTED");
+
+            HostSettings &hs = hostSettings();
+            const HostSettings saved = hs;
+            hs.keyboardAsController = true;
+            hs.keyboardPlayer = 1;
+            t.Equals(stateOf(1u), 6u, "the keyboard playing as player 2 plugs port 2 in");
+            hs = saved;
+            t.Equals(stateOf(1u), 0u, "and unplugs it again");
+            closePadPort(ctx, rdram, 1u, 0u);
+            closePadPort(ctx, rdram, 0u, 0u);
         });
 
         tc.Run("scePadGetButtonMask returns all buttons", [](TestCase &t)

@@ -3,6 +3,7 @@
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_host_gamepad.h"
 #include "runtime/ps2_latency.h"
+#include "ps2x/iop/host_mtap.h"
 
 #include <cstdio>
 #include <string>
@@ -20,7 +21,7 @@ namespace ps2_stubs
         constexpr int32_t kPadStateExecCmd = 5;
         constexpr int32_t kPadStateStable = 6;
         constexpr size_t kPadPortCount = 2;
-        constexpr size_t kPadSlotCount = 1;
+        constexpr size_t kPadSlotCount = 4; // multitap slots A-D (session 28)
 
         constexpr uint16_t kPadBtnSelect = 1u << 0;
         constexpr uint16_t kPadBtnL3 = 1u << 1;
@@ -73,7 +74,7 @@ namespace ps2_stubs
         std::mutex g_padStateMutex;
         bool g_padOverrideEnabled = false;
         PadInputState g_padOverrideState{};
-        PadPortState g_padPorts[kPadPortCount]{};
+        PadPortState g_padPorts[kPadPortCount][kPadSlotCount]{};
         int g_padReadLogCount = 0;
 
         uint8_t axisToByte(float axis)
@@ -333,11 +334,11 @@ namespace ps2_stubs
 
         void resetPadStateLocked()
         {
-            ps2HostGamepadSetMotors(0u, 0u);
-            for (PadPortState &portState : g_padPorts)
-            {
-                portState = PadPortState{};
-            }
+            for (int player = 0; player < kHostPadPlayers; ++player)
+                ps2HostGamepadSetMotors(player, 0u, 0u);
+            for (auto &port : g_padPorts)
+                for (PadPortState &portState : port)
+                    portState = PadPortState{};
         }
 
         PadPortState *lookupPadPortStateLocked(int port, int slot)
@@ -350,7 +351,7 @@ namespace ps2_stubs
             {
                 return nullptr;
             }
-            return &g_padPorts[port];
+            return &g_padPorts[port][slot];
         }
 
         void initializePadPortLocked(PadPortState &portState, uint32_t dmaAddr)
@@ -459,6 +460,17 @@ namespace ps2_stubs
             }
 
             fillPadStatus(outData, state, portState);
+
+            // PS2X_PAD_LOG=1 (session 28): each port / slot's buttons as the game reads them, when
+            // they change - which controller plays which player.
+            static const bool s_padLog = []()
+            {
+                const char *value = std::getenv("PS2X_PAD_LOG");
+                return value != nullptr && *value != 0 && *value != '0';
+            }();
+            if (s_padLog && state.buttons != portState.lastInput.buttons)
+                std::fprintf(stderr, "[padlog] port %d slot %d (player %d) buttons %04X\n", port + 1, slot,
+                             ps2PadPlayerForPort(port, slot) + 1, static_cast<unsigned>(~state.buttons & 0xFFFFu));
 
             {
                 std::lock_guard<std::mutex> lock(g_padStateMutex);
@@ -589,8 +601,8 @@ namespace ps2_stubs
     {
         (void)rdram;
         (void)runtime;
-        // Most games use one slot unless multitap is active.
-        setReturnS32(ctx, 1);
+        // Four slots behind a multitap the game has been told about (session 28), else one.
+        setReturnS32(ctx, ps2x::mtap::gameSees(static_cast<int>(getRegU32(ctx, 4))) ? 4 : 1);
     }
 
     void scePadGetState(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -601,7 +613,21 @@ namespace ps2_stubs
         PadPortState *portState = lookupPadPortStateLocked(static_cast<int>(getRegU32(ctx, 4)),
                                                            static_cast<int>(getRegU32(ctx, 5)));
         int32_t state = kPadStateDisconnected;
-        if (portState && portState->open)
+        const int player = ps2PadPlayerForPort(static_cast<int>(getRegU32(ctx, 4)), static_cast<int>(getRegU32(ctx, 5)));
+        if (portState && portState->open && !ps2PadPlayerPresent(player))
+        {
+            // Session 28: nothing plugged in here (before, every opened port reported a pad, so
+            // player 1's controller also drove player 2). Unplugged, a DualShock 2 forgets its mode
+            // and motors: the game's pad class sets it up again when one comes back.
+            if (portState->analogMode || portState->actAlign[0] != 0xFFu)
+                ps2HostGamepadSetMotors(player, 0u, 0u);
+            portState->analogMode = false;
+            portState->pressureEnabled = false;
+            portState->reqState = 0u;
+            portState->transientState = 0u;
+            std::memset(portState->actAlign, 0xFF, sizeof(portState->actAlign));
+        }
+        else if (portState && portState->open)
         {
             if (portState->transientState != 0u)
             {
@@ -735,8 +761,8 @@ namespace ps2_stubs
         portState->pressureEnabled = false;
         portState->reqState = 0u;
         portState->transientState = 0u;
-        if (portState == &g_padPorts[0])
-            ps2HostGamepadSetMotors(0u, 0u);
+        ps2HostGamepadSetMotors(ps2PadPlayerForPort(static_cast<int>(getRegU32(ctx, 4)), static_cast<int>(getRegU32(ctx, 5))),
+                                0u, 0u);
         setReturnS32(ctx, 1);
     }
 
@@ -835,7 +861,8 @@ namespace ps2_stubs
     // actuator 1 the large one (a speed 0-255). scePadSetActAlign(port, slot, align[6]) says which
     // byte of scePadSetActDirect's data drives which; scePadSetActDirect(port, slot, data[6]) sets
     // them. Amplitude's pad class (BreugPad, sub_28D6F8 / sub_28D4A0) aligns once the pad is in
-    // analog mode and then sends {small on/off, large speed}. Port 0 drives the host controller.
+    // analog mode and then sends {small on/off, large speed}. Each port / slot drives its player's
+    // controller (session 28; before, only port 0's reached the one controller).
     void scePadSetActAlign(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         (void)runtime;
@@ -872,7 +899,8 @@ namespace ps2_stubs
             else if (portState->actAlign[i] == 1u)
                 large = data[i];
         }
-        if (portState == &g_padPorts[0])
+        const int player = ps2PadPlayerForPort(static_cast<int>(getRegU32(ctx, 4)), static_cast<int>(getRegU32(ctx, 5)));
+        if (player >= 0)
         {
             static const bool s_log = []()
             {
@@ -882,11 +910,11 @@ namespace ps2_stubs
             static uint16_t s_last = 0xFFFFu;
             const uint16_t now = static_cast<uint16_t>(small | (large << 8));
             if (s_log && now != s_last)
-                std::fprintf(stderr, "[rumble] tick=%llu small=%u large=%u\n",
+                std::fprintf(stderr, "[rumble] tick=%llu player=%d small=%u large=%u\n",
                              runtime ? (unsigned long long)runtime->eeScheduler().currentVSyncTick() : 0ull,
-                             small, large);
+                             player + 1, small, large);
             s_last = now;
-            ps2HostGamepadSetMotors(small, large);
+            ps2HostGamepadSetMotors(player, small, large);
         }
         setReturnS32(ctx, 1);
     }
@@ -1010,7 +1038,7 @@ namespace ps2_stubs
             {
                 for (size_t slot = 0; slot < kPadDebugSlotCount; ++slot)
                 {
-                    const PadPortState &src = g_padPorts[port];
+                    const PadPortState &src = g_padPorts[port][slot];
                     PadDebugPortSnapshot &dst = snapshot.ports[port][slot];
                     dst.open = src.open;
                     dst.analogMode = src.analogMode;

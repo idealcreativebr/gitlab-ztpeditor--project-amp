@@ -19,6 +19,7 @@ add_library(ps2_iop STATIC
     src/modules/harmonix_synth.cpp
     src/modules/eznet.cpp
     src/modules/usbkb.cpp
+    src/modules/mtapman.cpp
     src/net/host_net.cpp
 )
 

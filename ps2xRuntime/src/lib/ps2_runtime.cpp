@@ -3993,6 +3993,7 @@ void PS2Runtime::run()
         hostVblankClockStart(GetWindowHandle()); // follows the window between monitors
         ps2KeyboardHostFrame();
         ps2HostGamepadFrame();
+        ps2HostGamepadSetRumbleDelayMs(hostRumbleDelayMs()); // session 28: with the music as heard
         ps2ThreadStatsTick();
         if (latency::on())
         {

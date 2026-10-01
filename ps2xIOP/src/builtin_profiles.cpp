@@ -164,6 +164,7 @@ namespace ps2x::iop::detail
                 services.emplace_back(createHarmonixSynthService(host, amplitudeSynthBindings()));
                 services.emplace_back(createEzNetService(host)); // online play (PS Rewired)
                 services.emplace_back(createUsbKbService(host)); // USB keyboard (text entry)
+                services.emplace_back(createMtapService(host));  // multitap (players 3 and 4)
                 return services;
             },
         });

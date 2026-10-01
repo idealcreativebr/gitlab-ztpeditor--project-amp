@@ -8,6 +8,7 @@
 #include "runtime/ps2_audio_wasapi.h"
 #include "runtime/ps2_cheats.h"
 #include "runtime/ps2_disc.h"
+#include "runtime/ps2_keyboard.h"
 #include "runtime/gs/gs_gpu_backend.h"
 
 #include "imgui.h"
@@ -43,6 +44,9 @@ namespace
     int g_tab = kVideo;
     int g_selectTab = -1;       // a tab to switch to this frame (L1 / R1)
     bool g_justOpened = false;
+    // Session 28: the keyboard key being rebound (button * 2 + which of its two keys), -1 = none.
+    int g_keyCapture = -1;
+    bool g_keyCaptureEnded = false; // a capture took a key; it stays out of navigation until released
 
     // ---- the controller drives ImGui's keyboard navigation (not raylib's pad reading) ----------
     struct PadNav
@@ -164,6 +168,7 @@ namespace
 
     void closeMenu()
     {
+        g_keyCapture = -1;
         g_open = false;
         g_releaseWait = true;
     }
@@ -341,7 +346,7 @@ namespace
                 if (unrecognised)
                     line = "A controller is connected but not set up - Settings > Controls sets it up.";
                 else if (hostSettings().keyboardAsController)
-                    line = "No controller - the keyboard plays (arrows, X, C, Z, S, Enter = START).";
+                    line = "No controller - the keyboard plays: " + ps2KeyboardBindingSummary() + ".";
                 else
                     line = "No controller found. Connect one, or turn on keyboard play in Settings > Controls.";
             }
@@ -589,24 +594,67 @@ namespace
             return false;
         }
 
-        heading("Controller");
-        const std::string name = ps2HostGamepadName();
-        if (!ps2HostGamepadActive())
-            ImGui::TextWrapped("Controllers are read through raylib (SDL did not start).");
-        else if (!name.empty())
-            ImGui::TextColored(kAccent, "In use: %s", name.c_str());
-        else
-            ImGui::TextColored(kWarm, "No controller in use.");
+        // ---- Players (session 28) ----
+        heading("Players");
         const std::vector<HostJoystickInfo> devices = ps2HostGamepadDevices();
+        for (int player = 0; player < kHostPadPlayers; ++player)
+        {
+            std::string who = ps2HostGamepadPlayerName(player);
+            const bool keyboard = hs.keyboardAsController && hs.keyboardPlayer == player;
+            if (keyboard)
+                who += who.empty() ? "Keyboard" : " + keyboard";
+            ImGui::Text("Player %d:", player + 1);
+            ImGui::SameLine(110.0f * ImGui::GetFontSize() / 18.0f);
+            if (who.empty())
+                ImGui::TextDisabled("%s", player == 0 ? "no controller yet" : "-");
+            else
+                ImGui::TextColored(kAccent, "%s", who.c_str());
+        }
+        static const char *kTaps[] = {"Automatic - plugged in for a third player", "Always plugged in", "Never"};
+        int tap = std::clamp(hs.multitap, 0, 2);
+        if (ImGui::Combo("Multitap", &tap, kTaps, IM_ARRAYSIZE(kTaps)))
+        {
+            hs.multitap = tap;
+            changed = true;
+        }
+        hint("Each player plays with their own controller. Controllers take the first free player as they connect; pick a "
+             "player beside a controller below to swap. Three or four players need the PS2 multitap, as on the console - "
+             "the game then starts four-player matches.");
+
+        // ---- Controllers ----
+        heading("Controllers");
+        if (!ps2HostGamepadActive())
+            ImGui::TextWrapped("Controllers are read through raylib (SDL did not start): one controller, no vibration.");
+        static const char *kDrivers[] = {"Automatic (recommended)", "XInput", "DirectInput"};
+        int driver = std::clamp(hs.padDriver, 0, 2);
+        if (ImGui::Combo("Controller driver", &driver, kDrivers, IM_ARRAYSIZE(kDrivers)))
+        {
+            hs.padDriver = driver;
+            ps2HostGamepadSetDriver(static_cast<HostPadDriver>(driver));
+            changed = true;
+        }
+        hint(driver == 0   ? "PlayStation, Switch and most other pads through SDL's own drivers; Xbox pads through XInput and Raw Input."
+             : driver == 1 ? "Xbox-style pads through XInput only (at most four; triggers separate). Other pads through DirectInput."
+                           : "Every pad through DirectInput - for old adapters. Xbox triggers share one axis; PlayStation pads lose vibration.");
         if (devices.empty())
             hint("No controllers found. Connect one - it is picked up at once.");
+        static const char *kSeats[] = {"No player", "Player 1", "Player 2", "Player 3", "Player 4"};
         for (size_t i = 0; i < devices.size(); ++i)
         {
             const HostJoystickInfo &d = devices[i];
             ImGui::PushID(static_cast<int>(i));
-            ImGui::BulletText("%s%s", d.name.c_str(), d.inUse ? "  (in use)" : (d.mapped ? "" : "  - not recognised"));
+            ImGui::Bullet();
+            ImGui::TextUnformatted(d.name.c_str());
+            if (d.mapped)
+            {
+                ImGui::SameLine();
+                int seat = d.player + 1;
+                ImGui::SetNextItemWidth(130.0f * ImGui::GetFontSize() / 18.0f);
+                if (ImGui::Combo("##seat", &seat, kSeats, IM_ARRAYSIZE(kSeats)))
+                    ps2HostGamepadAssign(d.instanceId, seat - 1);
+            }
             ImGui::SameLine();
-            if (ImGui::SmallButton(d.mapped ? "Remap" : "Set up"))
+            if (ImGui::SmallButton(d.generic ? "Set up" : "Remap"))
             {
                 g_setup = Setup{};
                 g_setup.active = true;
@@ -615,20 +663,132 @@ namespace
                 g_setup.bindings.assign(kSetupStepCount, std::string());
                 ps2HostGamepadCaptureBegin(d.guid);
             }
+            if (d.generic)
+            {
+                ImGui::Indent();
+                hint(d.inUse ? "Read with a generic layout - if its buttons are wrong, Set up teaches the game this controller."
+                             : "Read with a generic layout: press a button on it to join, or Set up to teach the game its buttons.");
+                ImGui::Unindent();
+            }
             ImGui::PopID();
         }
-        hint("A controller Windows reports but the game does not recognise needs setting up once: press each button as asked. "
-             "Mappings are kept in controller_mappings.txt beside the settings.");
+        hint("Mappings you make are kept in controller_mappings.txt beside the settings.");
+        {
+            // Copy a seat change made here into the settings (the PadPoll thread applies it).
+            const std::string order = ps2HostGamepadPadOrder();
+            if (order != hs.padOrder && order.find_first_not_of(';') != std::string::npos)
+            {
+                hs.padOrder = order;
+                changed = true;
+            }
+        }
+
+        heading("Vibration");
         if (ImGui::Checkbox("Vibration", &hs.vibration))
             changed = true;
+        if (hs.vibration)
+        {
+            static const char *kTimings[] = {"With the music (automatic)", "As soon as the game sends it", "Custom delay"};
+            int timing = hs.rumbleDelayMs < 0 ? 0 : (hs.rumbleDelayMs == 0 ? 1 : 2);
+            if (ImGui::Combo("Vibration timing", &timing, kTimings, IM_ARRAYSIZE(kTimings)))
+            {
+                hs.rumbleDelayMs = timing == 0 ? -1 : (timing == 1 ? 0 : std::max(1, hostRumbleDelayMs()));
+                changed = true;
+            }
+            if (timing == 2)
+            {
+                int ms = std::clamp(hs.rumbleDelayMs, 1, 100);
+                if (ImGui::SliderInt("Delay", &ms, 1, 100, "%d ms"))
+                {
+                    hs.rumbleDelayMs = ms;
+                    changed = true;
+                }
+            }
+            char text[220];
+            std::snprintf(text, sizeof(text),
+                          "Now %d ms after the game sets the motors. Automatic puts the buzz where a PS2 does beside the music: "
+                          "the sound here takes longer to reach the speakers, and a PS2 sends motor changes at the next frame.",
+                          hostRumbleDelayMs());
+            hint(text);
+        }
 
+        // ---- Keyboard ----
         heading("Keyboard");
         if (ImGui::Checkbox("Keyboard also works as a controller", &hs.keyboardAsController))
             changed = true;
-        hint(hs.keyboardAsController
-                 ? "Arrows = D-pad, X/Space = Cross, C = Circle, Z = Square, S = Triangle, Enter = Start; it types while the "
-                   "game's on-screen keyboard is open (F3 switches)."
-                 : "The keyboard is the PS2's USB keyboard: it types wherever the game accepts text.");
+        if (!hs.keyboardAsController)
+            hint("The keyboard is the PS2's USB keyboard: it types wherever the game accepts text.");
+        else
+        {
+            static const char *kPlayers[] = {"Player 1", "Player 2", "Player 3", "Player 4"};
+            int kp = std::clamp(hs.keyboardPlayer, 0, 3);
+            if (ImGui::Combo("Keyboard plays as", &kp, kPlayers, IM_ARRAYSIZE(kPlayers)))
+            {
+                hs.keyboardPlayer = kp;
+                changed = true;
+            }
+            hint("Click a key to change it, then press the new key (Delete clears it). It types while the game's on-screen "
+                 "keyboard is open; F3 switches by hand.");
+            static const char *kLabels[HostSettings::kKeyBindButtons] = {
+                "Up", "Down", "Left", "Right", "Cross", "Circle", "Square", "Triangle",
+                "L1", "R1", "L2", "R2", "L3", "R3", "Start", "Select"};
+            const float scale = ImGui::GetFontSize() / 18.0f;
+            if (ImGui::BeginTable("##keys", 6, ImGuiTableFlags_SizingFixedFit))
+            {
+                for (int b = 0; b < HostSettings::kKeyBindButtons; ++b)
+                {
+                    if (b % 2 == 0)
+                        ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted(kLabels[b]);
+                    for (int k = 0; k < 2; ++k)
+                    {
+                        ImGui::TableNextColumn();
+                        ImGui::PushID(b * 2 + k);
+                        const bool capturing = g_keyCapture == b * 2 + k;
+                        std::string label = capturing ? std::string("press a key...") : ps2KeyName(hs.keyBindings[b][k]);
+                        if (label.empty())
+                            label = "-";
+                        if (capturing)
+                            ImGui::PushStyleColor(ImGuiCol_Button, kAccentDim);
+                        if (ImGui::Button((label + "##key").c_str(), ImVec2(120.0f * scale, 0.0f)))
+                            g_keyCapture = capturing ? -1 : b * 2 + k;
+                        if (capturing)
+                            ImGui::PopStyleColor();
+                        ImGui::PopID();
+                    }
+                }
+                ImGui::EndTable();
+            }
+            if (g_keyCapture >= 0)
+            {
+                // Any key but the menu's own (F1/F2/F12, F3 switches typing); Delete or Backspace clears.
+                for (int key = 1; key < 512; ++key)
+                {
+                    if (!IsKeyPressed(key) || key == KEY_F1 || key == KEY_F2 || key == KEY_F3 || key == KEY_F12)
+                        continue;
+                    int &slot = hs.keyBindings[g_keyCapture / 2][g_keyCapture % 2];
+                    slot = (key == KEY_DELETE || key == KEY_BACKSPACE) ? 0 : key;
+                    if (slot != 0) // one key, one button
+                        for (auto &keys : hs.keyBindings)
+                            for (int &other : keys)
+                                if (&other != &slot && other == slot)
+                                    other = 0;
+                    g_keyCapture = -1;
+                    g_keyCaptureEnded = true;
+                    changed = true;
+                    break;
+                }
+                if (g_keyCapture >= 0 && ImGui::Button("Cancel"))
+                    g_keyCapture = -1;
+            }
+            else if (ImGui::Button("Default keys"))
+            {
+                hostDefaultKeyBindings(hs.keyBindings);
+                changed = true;
+            }
+        }
 
         heading("Shortcuts");
         hint("F1 or the controller's Home / Guide button: this menu.  Escape: quit (asks first).  Alt+Enter: fullscreen.  "
@@ -798,6 +958,21 @@ namespace
 bool ps2HostMenuUpdate()
 {
     loadFonts();
+    {
+        // Session 28: the key that ended a rebind stays out of navigation until it is released.
+        static int s_endedFrames = 0;
+        if (g_keyCaptureEnded && ++s_endedFrames > 1)
+        {
+            bool anyDown = false;
+            for (int key = 1; key < 512 && !anyDown; ++key)
+                anyDown = IsKeyDown(key);
+            if (!anyDown)
+            {
+                g_keyCaptureEnded = false;
+                s_endedFrames = 0;
+            }
+        }
+    }
     ps2HostMenuSetAvailable(true);
     ImGuiIO &io = ImGui::GetIO();
     {
@@ -876,8 +1051,8 @@ bool ps2HostMenuUpdate()
         }
     }
     // Escape with nothing open: quit? Not while the game's on-screen keyboard has it (a real Esc for
-    // the game) or when the keyboard is a controller (Esc is Circle there).
-    if (!g_open && !g_quitOpen && IsKeyPressed(KEY_ESCAPE) && !ps2GameTextEntryActive() && !hostSettings().keyboardAsController)
+    // the game) or when the keyboard is a controller and Esc one of its keys (Circle by default).
+    if (!g_open && !g_quitOpen && IsKeyPressed(KEY_ESCAPE) && !ps2GameTextEntryActive() && !ps2KeyboardKeyIsPadButton(KEY_ESCAPE))
     {
         g_quitOpen = true;
         g_quitJustOpened = true;
@@ -902,6 +1077,9 @@ bool ps2HostMenuUpdate()
     {
         // Keyboard + SDL-fed navigation; never raylib's own pad reading (ps2_disc_setup.cpp #194).
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+        // Session 28: a key being rebound is not navigation.
+        if (g_keyCapture >= 0 || g_keyCaptureEnded)
+            io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;
         io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
     }
 
@@ -1020,7 +1198,7 @@ void ps2HostMenuDraw()
             g_quitOpen = true;
             g_quitJustOpened = true;
         }
-        if (closeRequestedByKey() && !g_quitOpen && !g_setup.active)
+        if (closeRequestedByKey() && !g_quitOpen && !g_setup.active && g_keyCapture < 0 && !g_keyCaptureEnded)
             closeMenu();
         ImGui::End();
     }

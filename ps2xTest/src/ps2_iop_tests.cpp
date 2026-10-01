@@ -1,6 +1,7 @@
 #include "MiniTest.h"
 #include "ps2x/iop/iop_subsystem.h"
 #include "ps2x/iop/host_usbkb.h"
+#include "ps2x/iop/host_mtap.h"
 
 #include <algorithm>
 #include <array>
@@ -461,6 +462,47 @@ void register_ps2_iop_tests()
             call(6u, 0u, 0u, 16u);
             t.Equals(call(2u, 0u, 0u, 80u)[1], uint8_t{0}, "ClearRbuf drops queued reports");
             ps2x::usbkb::setHostLocks(0u);
+        });
+
+        tc.Run("Amplitude's multitap service answers libmtap like MTAPMAN.IRX", [](TestCase &t)
+        {
+            // Session 28: five servers, function 1, word 0 = port in, word 1 = result out.
+            FakeIopHost host;
+            ps2x::iop::IopSubsystem subsystem(host);
+            std::string error;
+            t.IsTrue(subsystem.configure({"SCUS_972.58", 0u, 0u}, &error), "Amplitude profile should configure");
+            t.IsNotNull(findService(subsystem.debugSnapshot(), "MTAPMAN"), "Amplitude profile should register MTAPMAN");
+
+            constexpr uint32_t kBuf = 0x3000u;
+            auto call = [&](uint32_t sid, int32_t port) {
+                int32_t words[32] = {port};
+                host.writeGuest(kBuf, words, sizeof(words));
+                ps2x::iop::RpcRequest request{};
+                request.sid = sid;
+                request.function = 1u;
+                request.send.address = kBuf;
+                request.send.size = 128u;
+                request.receive.address = kBuf;
+                request.receive.size = 128u;
+                t.IsTrue(subsystem.handleRpc(request).handled, "MTAPMAN should handle its RPCs");
+                int32_t reply[2] = {};
+                host.readGuest(kBuf, reply, sizeof(reply));
+                return reply[1];
+            };
+
+            t.Equals(call(0x80000905u, 0) >> 8, 3, "GetModVersion: major 3, as libmtap 3.0 wants");
+            t.Equals(call(0x80000901u, 0), 1, "PortOpen succeeds");
+            ps2x::mtap::setPresent(0, false);
+            t.Equals(call(0x80000903u, 0), 0, "no multitap: GetConnection 0");
+            t.IsFalse(ps2x::mtap::gameSees(0), "the game was told there is none");
+            ps2x::mtap::setPresent(0, true);
+            t.IsFalse(ps2x::mtap::gameSees(0), "plugged in, but the game has not asked yet");
+            t.Equals(call(0x80000903u, 0), 1, "multitap in port 1: GetConnection 1");
+            t.IsTrue(ps2x::mtap::gameSees(0), "the game now deals the multitap's slots");
+            t.Equals(call(0x80000903u, 1), 0, "nothing in port 2");
+            ps2x::mtap::setPresent(0, false);
+            t.Equals(call(0x80000903u, 0), 0, "taken out again");
+            t.IsFalse(ps2x::mtap::gameSees(0), "the game was told");
         });
 
         tc.Run("two subsystem instances isolate profile state and reset deterministically", [](TestCase &t)

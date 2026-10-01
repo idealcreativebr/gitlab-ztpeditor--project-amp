@@ -39,6 +39,19 @@ struct HostSettings
     // pad too, and types only while the game's on-screen keyboard is open (F3 flips it).
     bool keyboardAsController = false;
     bool vibration = true; // the game's actuators drive the controller's motors
+    // Session 28 (v1.01). The SDL drivers controllers are read through (HostPadDriver: 0 automatic,
+    // 1 XInput, 2 DirectInput); the controllers' player order as last arranged by hand (GUIDs,
+    // ';'-separated); the multitap (0 = when a third player is there, 1 = always, 2 = never); which
+    // player the keyboard plays as (0..3) with keyboardAsController; its keys, two per PS2 button
+    // (raylib key codes, 0 = none, in kKeyBindNames' order); motor changes delayed this much (ms,
+    // -1 = automatic: the audio output path's length, so the buzz lands with the music as heard).
+    int padDriver = 0;
+    std::string padOrder;
+    int multitap = 0;
+    int keyboardPlayer = 0;
+    static constexpr int kKeyBindButtons = 16;
+    int keyBindings[kKeyBindButtons][2] = {};
+    int rumbleDelayMs = -1;
     // Audio (session 21). The SPU2's own mix is the console's - these only turn the result down, as
     // a TV's volume knob would: 0..100 (the gain is the square, so the slider feels even), and
     // silence while the window is in the background.
@@ -60,6 +73,18 @@ struct HostSettings
     // Empty = the host's own resolver only. PS2X_ONLINE_DNS overrides it.
     std::string onlineDns = "67.222.156.250";
 };
+
+// Session 28: the PS2 buttons the keyboard can press, in HostSettings::keyBindings order, and their
+// pad bits; hostDefaultKeyBindings fills the defaults (session 19's keys).
+extern const char *const kKeyBindNames[HostSettings::kKeyBindButtons];
+extern const uint16_t kKeyBindPadBits[HostSettings::kKeyBindButtons];
+void hostDefaultKeyBindings(int bindings[HostSettings::kKeyBindButtons][2]);
+
+// Session 28: how much later than the game sets them the controller's motors should run (ms):
+// rumble_delay_ms, or automatically what puts the buzz where a console puts it beside the music -
+// our music reaches the speaker later than the console's (output path less the synth's early
+// start), and the console's pad sends motor data at the next VBlank.
+int hostRumbleDelayMs();
 
 HostSettings &hostSettings();
 void hostSettingsLoad();

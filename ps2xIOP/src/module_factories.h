@@ -160,6 +160,7 @@ namespace ps2x::iop::detail
     // ezNetCnf / ezNetCtl: one built-in network configuration, host networking (online play).
     std::unique_ptr<IopService> createEzNetService(IopHost &host);
     std::unique_ptr<IopService> createUsbKbService(IopHost &host);
+    std::unique_ptr<IopService> createMtapService(IopHost &host);
     std::unique_ptr<IopService> createTsnddrvService(IopHost &host, TsnddrvBindings bindings);
     std::unique_ptr<IopService> createCriDtxService(IopHost &host, CriDtxBindings bindings);
     std::unique_ptr<IopService> createClFileService(IopHost &host, ClFileBindings bindings);
