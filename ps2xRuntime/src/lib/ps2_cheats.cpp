@@ -71,6 +71,21 @@ namespace
     std::atomic<uint8_t *> g_rdram{nullptr};
     std::atomic<bool> g_isAmplitude{false};
     std::mutex g_mutex;
+
+    // Amplitude is recognised by the autopilot cheat's message (the format string sub_110390
+    // prints, 25 bytes at 0x3D9068 in SCUS-97258), compared by FNV-1a hash so none of the game's
+    // text is copied here.
+    constexpr uint32_t kSignatureAddress = 0x3D9068u;
+    constexpr size_t kSignatureSize = 25u;
+    constexpr uint64_t kSignatureHash = 0xA250D5E9909F8F02ull;
+
+    uint64_t fnv1a64(const uint8_t *data, size_t size)
+    {
+        uint64_t hash = 0xCBF29CE484222325ull;
+        for (size_t i = 0; i < size; ++i)
+            hash = (hash ^ data[i]) * 0x100000001B3ull;
+        return hash;
+    }
     std::vector<size_t> g_pending; // indices to apply at the next VBlank
 
     constexpr uint32_t kRam = 0x02000000u;
@@ -167,9 +182,7 @@ void ps2CheatsOnVBlank(uint8_t *rdram)
     g_rdram.store(rdram, std::memory_order_release);
     if (!g_isAmplitude.load(std::memory_order_relaxed))
     {
-        // Amplitude's own "CHEAT: autopilot mode %s\n" (sub_110390) where it is in SCUS-97258.
-        static const char kSignature[] = "CHEAT: autopilot mode %s\n";
-        if (std::memcmp(rdram + 0x3D9068u, kSignature, sizeof(kSignature) - 1u) == 0)
+        if (fnv1a64(rdram + kSignatureAddress, kSignatureSize) == kSignatureHash)
             g_isAmplitude.store(true, std::memory_order_release);
         else
             return;

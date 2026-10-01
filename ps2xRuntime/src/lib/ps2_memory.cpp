@@ -2785,7 +2785,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     };
                     bool drainWaiting = false;
 
-                    auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
+                    // `ringData`: the bytes follow their tag in the ring (CNT/NEXT/CALL/RET/END) and
+                    // wrap with it. A REF-class tag's address is absolute memory and never wraps.
+                    auto appendData = [&](uint32_t srcAddr, uint32_t qwCount, bool ringData = true)
                     {
                         if (ps2xgfx::chainSegmentsEnabled()) // TEMP diag (session 15)
                             chainSegs.push_back({static_cast<unsigned int>(chainBuf.size()), srcAddr, qwCount * 16u});
@@ -2799,7 +2801,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             }
                             (void)probe;
                         }
-                        if (inRing(srcAddr))
+                        if (ringData && inRing(srcAddr))
                         {
                             // Contiguous up to the ring's end, then again from its base.
                             const uint32_t ringSize = ringMask + 16u;
@@ -3009,7 +3011,18 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             tagTransferEnable &&
                             (channelBase == 0x10009000u || channelBase == 0x10008000u) &&
                             (id == 1u || id == 2u || id == 5u || id == 6u || id == 7u);
-                        if (drainsRing && hasPayload && inRing(dataAddr))
+                        // Session 26: data that FOLLOWS its tag is ring data and wraps with it (the
+                        // tag may sit near the ring's end, hence inRing()'s two ring lengths). A REF
+                        // / REFE / REFS (ids 3, 0, 4) address is absolute: it wraps only if it starts
+                        // INSIDE the ring (PCSX2's rule), and never waits for SPR0. Before, any REF
+                        // within two ring lengths was wrapped: a texture right after the ring was
+                        // read from ring bytes and the walk waited for ring space it did not need.
+                        // Hidden while the ring sat at 0x680000 with no DMA source above it; one
+                        // song more in the database moved it to 0xA80000, with a bitmap at 0xB00010
+                        // (VU1 ran garbage, the EE hung in its graphics-idle wait at 0x30EB68).
+                        const bool dataFollowsTag = id == 1u || id == 2u || id == 5u || id == 6u || id == 7u;
+                        const bool ringData = dataFollowsTag || (drainsRing && (dataAddr & ~ringMask) == ringBase);
+                        if (drainsRing && hasPayload && dataFollowsTag && inRing(dataAddr))
                         {
                             const uint64_t needed = 16ull + static_cast<uint64_t>(tagQwc) * 16ull;
                             if (needed > ringAvailable)
@@ -3030,7 +3043,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             if (compactVifLocalTag)
                                 appendData(currentTagAddr + 16u, tagQwc);
                             else
-                                appendData(dataAddr, tagQwc);
+                                appendData(dataAddr, tagQwc, ringData);
                         }
                         if (irq && tieEnabled)
                             endChain = true;

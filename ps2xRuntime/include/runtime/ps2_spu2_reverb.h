@@ -9,7 +9,7 @@
 // the same filter (x2) on the way out. The formula and filters are PCSX2's / no$psx's.
 //
 // What the registers hold is libsd's business (sceSdSetEffectAttr, LIBSD.IRX sub_C2C): a preset
-// per mode (the PS1 libspu table, copied verbatim - byte_4A60 in the disc's LIBSD.IRX), address
+// per mode (the standard presets - the same values as ps2sdk's open-source libsd), address
 // registers written as 4 x the preset value (sub_110: PS1 8-byte units -> SPU2 16-bit words), a work
 // area of 8 x areaSize[mode] bytes ending at EEA, and for ECHO/DELAY the delay and feedback
 // rewritten into the preset. setAttr() does exactly that; the ring is private (nothing else in

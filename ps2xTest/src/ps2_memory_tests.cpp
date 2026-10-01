@@ -1811,6 +1811,100 @@ void register_ps2_memory_tests()
             t.Equals(rdram[kRingBase], static_cast<uint8_t>(0xA5u), "second QW should wrap to the ring start");
         });
 
+        tc.Run("DMAC memory FIFO: a REF tag's data right past the ring is read where it is, not wrapped", [](TestCase &t)
+        {
+            // Session 26: one song more in Amplitude's database moved the ring from 0x680000 to 0xA80000,
+            // with a bitmap at 0xB00010. inRing() spans twice the ring (packets may run past its end),
+            // so the REF was read from ring bytes - or the drain waited for ring space it never needed.
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            constexpr uint32_t kGifCh = 0x1000A000u;
+            constexpr uint32_t kSpr0Ch = 0x1000D000u;
+            constexpr uint32_t kRingBase = 0x00A80000u;
+            constexpr uint32_t kRingMask = 0x0007FFF0u;
+            constexpr uint32_t kTexture = kRingBase + kRingMask + 0x20u; // 0xB00010
+            constexpr uint32_t kSprBlock = 0x40u;
+
+            uint8_t *rdram = mem.getRDRAM();
+            uint8_t *scratch = mem.getScratchpad();
+            for (uint32_t i = 0; i < 32u; ++i)
+            {
+                rdram[kTexture + i] = static_cast<uint8_t>(0x10u + i);                    // the real data
+                rdram[kRingBase + ((kTexture - kRingBase) & kRingMask) + i] = 0xEEu; // what a wrap would read
+            }
+            std::vector<std::vector<uint8_t>> captured;
+            mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+            {
+                captured.emplace_back(data, data + sizeBytes);
+            });
+
+            t.IsTrue(mem.writeIORegister(0x1000E050u, kRingBase), "write D_RBOR should succeed");
+            t.IsTrue(mem.writeIORegister(0x1000E040u, kRingMask), "write D_RBSR should succeed");
+            t.IsTrue(mem.writeIORegister(0x1000E000u, 0xDu), "write D_CTRL (DMAE, MFD=GIF) should succeed");
+            t.IsTrue(mem.writeIORegister(kSpr0Ch + 0x10u, kRingBase), "write SPR0 MADR should succeed");
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x30u, kRingBase), "write GIF TADR should succeed");
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x00u, 0x104u), "start the GIF chain on the empty ring should succeed");
+
+            writeDmaTag(scratch, kSprBlock, makeDmaTag(2u, 3u, kTexture, false)); // REF: 2 QW at kTexture
+            writeDmaTag(scratch, kSprBlock + 0x10u, makeDmaTag(0u, 7u, 0u, false)); // END
+            t.IsTrue(mem.writeIORegister(kSpr0Ch + 0x80u, 0x80000000u | kSprBlock), "write SPR0 SADR should succeed");
+            t.IsTrue(mem.writeIORegister(kSpr0Ch + 0x20u, 2u), "write SPR0 QWC should succeed");
+            t.IsTrue(mem.writeIORegister(kSpr0Ch + 0x00u, 0x101u), "start SPR0 transfer should succeed");
+            mem.processPendingTransfers();
+
+            t.Equals(mem.readIORegister(kGifCh + 0x30u), kRingBase + 0x20u, "the drain should pass both tags, not wait");
+            t.Equals(captured.size(), static_cast<size_t>(1u), "one GIF packet");
+            bool real = !captured.empty() && captured[0].size() == 32u;
+            for (uint32_t i = 0; real && i < 32u; ++i)
+                real = captured[0][i] == static_cast<uint8_t>(0x10u + i);
+            t.IsTrue(real, "the REF data comes from its own address, not from the ring");
+        });
+
+        tc.Run("DMAC memory FIFO: a REF tag's data that starts inside the ring wraps at its end", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            constexpr uint32_t kGifCh = 0x1000A000u;
+            constexpr uint32_t kSpr0Ch = 0x1000D000u;
+            constexpr uint32_t kRingBase = 0x00A80000u;
+            constexpr uint32_t kRingMask = 0x0007FFF0u;
+            constexpr uint32_t kTags = 0x100u;   // the tags sit in the ring's middle...
+            constexpr uint32_t kSprBlock = 0x40u;
+
+            uint8_t *rdram = mem.getRDRAM();
+            uint8_t *scratch = mem.getScratchpad();
+            std::memset(rdram + kRingBase + kRingMask, 0x11, 16); // ...the REF's data in the ring's last slot
+            std::memset(rdram + kRingBase + kRingMask + 16u, 0xEE, 16); // (past the end: not ring data)
+            std::vector<std::vector<uint8_t>> captured;
+            mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+            {
+                captured.emplace_back(data, data + sizeBytes);
+            });
+
+            t.IsTrue(mem.writeIORegister(0x1000E050u, kRingBase), "write D_RBOR should succeed");
+            t.IsTrue(mem.writeIORegister(0x1000E040u, kRingMask), "write D_RBSR should succeed");
+            t.IsTrue(mem.writeIORegister(0x1000E000u, 0xDu), "write D_CTRL (DMAE, MFD=GIF) should succeed");
+            t.IsTrue(mem.writeIORegister(kSpr0Ch + 0x10u, kRingBase + kTags), "write SPR0 MADR should succeed");
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x30u, kRingBase + kTags), "write GIF TADR should succeed");
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x00u, 0x104u), "start the GIF chain should succeed");
+
+            writeDmaTag(scratch, kSprBlock, makeDmaTag(2u, 3u, kRingBase + kRingMask, false)); // REF: last slot + 1
+            writeDmaTag(scratch, kSprBlock + 0x10u, makeDmaTag(0u, 7u, 0u, false));           // END
+            t.IsTrue(mem.writeIORegister(kSpr0Ch + 0x80u, 0x80000000u | kSprBlock), "write SPR0 SADR should succeed");
+            t.IsTrue(mem.writeIORegister(kSpr0Ch + 0x20u, 2u), "write SPR0 QWC should succeed");
+            t.IsTrue(mem.writeIORegister(kSpr0Ch + 0x00u, 0x101u), "start SPR0 transfer should succeed");
+            // the ring's first slot, written after the tags were copied in
+            std::memset(rdram + kRingBase, 0x22, 16);
+            mem.processPendingTransfers();
+
+            t.Equals(captured.size(), static_cast<size_t>(1u), "one GIF packet");
+            const bool wrapped = !captured.empty() && captured[0].size() == 32u && captured[0][0] == 0x11u &&
+                                 captured[0][16] != 0xEEu;
+            t.IsTrue(wrapped, "the second quadword comes from the ring's start, not from past its end");
+        });
+
         tc.Run("GIF DMA chain CALL sources payload from TADR+16", [](TestCase &t)
         {
             PS2Memory mem;

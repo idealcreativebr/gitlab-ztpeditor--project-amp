@@ -83,18 +83,21 @@ namespace
                       kPanTable[126] == 90 && kPanTable[127] == 89 && kPanTable[254] == 0 && kPanTable[255] == 127,
                   "pan law");
 
-    // The module's volume table (word_9A00): round(v x 1023 / 127). Session 21: sub_2330's product
-    // is now computed exactly as the module does, in its own truncating integer steps.
-    constexpr uint16_t kVolumeTable[128] = {
-        0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 81, 89, 97, 105, 113, 121,
-        129, 137, 145, 153, 161, 169, 177, 185, 193, 201, 209, 217, 226, 234, 242, 250,
-        258, 266, 274, 282, 290, 298, 306, 314, 322, 330, 338, 346, 354, 362, 371, 379,
-        387, 395, 403, 411, 419, 427, 435, 443, 451, 459, 467, 475, 483, 491, 499, 507,
-        516, 524, 532, 540, 548, 556, 564, 572, 580, 588, 596, 604, 612, 620, 628, 636,
-        644, 652, 661, 669, 677, 685, 693, 701, 709, 717, 725, 733, 741, 749, 757, 765,
-        773, 781, 789, 797, 806, 814, 822, 830, 838, 846, 854, 862, 870, 878, 886, 894,
-        902, 910, 918, 926, 934, 942, 951, 959, 967, 975, 983, 991, 999, 1007, 1015, 1023,
-    };
+    // The module's volume table (word_9A00) is round(v x 1023 / 127) for every entry - computed here
+    // from that formula. Session 21: sub_2330's product is now computed exactly as the module does,
+    // in its own truncating integer steps.
+    constexpr std::array<uint16_t, 128> makeVolumeTable()
+    {
+        std::array<uint16_t, 128> table{};
+        for (uint32_t v = 0; v < 128u; ++v)
+            table[v] = static_cast<uint16_t>((v * 1023u * 2u + 127u) / 254u);
+        return table;
+    }
+
+    constexpr std::array<uint16_t, 128> kVolumeTable = makeVolumeTable();
+    static_assert(kVolumeTable[0] == 0 && kVolumeTable[1] == 8 && kVolumeTable[10] == 81 && kVolumeTable[64] == 516 &&
+                      kVolumeTable[126] == 1015 && kVolumeTable[127] == 1023,
+                  "volume table");
 
     uint32_t volumeTerm(uint32_t midiValue)
     {
@@ -135,19 +138,39 @@ namespace
     // = unison; word_5158: 1/128 of a semitone), as the disassembly has it - including that an
     // interval of three octaves or more comes back unshifted (the SPU2 clamps at 0x3FFF anyway).
     // Both are equal temperament: kSemitoneTable[n] = floor(32768 x 2^(n/12)) and
-    // kFineTable[k] = floor(32768 x 2^(k/1536)), exactly, for every entry.
-    constexpr uint16_t kSemitoneTable[12] = {32768, 34716, 36780, 38967, 41285, 43740,
-                                             46340, 49096, 52015, 55108, 58385, 61857};
-    constexpr uint16_t kFineTable[128] = {
-        32768, 32782, 32797, 32812, 32827, 32842, 32856, 32871, 32886, 32901, 32916, 32931, 32945, 32960, 32975, 32990,
-        33005, 33020, 33035, 33050, 33065, 33080, 33094, 33109, 33124, 33139, 33154, 33169, 33184, 33199, 33214, 33229,
-        33244, 33259, 33274, 33289, 33304, 33319, 33334, 33349, 33364, 33379, 33394, 33410, 33425, 33440, 33455, 33470,
-        33485, 33500, 33515, 33530, 33546, 33561, 33576, 33591, 33606, 33621, 33636, 33652, 33667, 33682, 33697, 33712,
-        33728, 33743, 33758, 33773, 33789, 33804, 33819, 33834, 33850, 33865, 33880, 33896, 33911, 33926, 33941, 33957,
-        33972, 33987, 34003, 34018, 34033, 34049, 34064, 34080, 34095, 34110, 34126, 34141, 34157, 34172, 34187, 34203,
-        34218, 34234, 34249, 34265, 34280, 34296, 34311, 34327, 34342, 34358, 34373, 34389, 34404, 34420, 34435, 34451,
-        34466, 34482, 34497, 34513, 34528, 34544, 34560, 34575, 34591, 34606, 34622, 34638, 34653, 34669, 34685, 34700,
-    };
+    // kFineTable[k] = floor(32768 x 2^(k/1536)), exactly, for every entry - computed here from
+    // those formulas. 2^x is e^(x ln 2) by its series (x < 0.64); the error is ~1e-11 and no entry
+    // is nearer than 0.002 to an integer, so the floors are exact.
+    constexpr uint16_t equalTempered(uint32_t steps, uint32_t division)
+    {
+        const double x = 0.69314718055994530942 * static_cast<double>(steps) / static_cast<double>(division);
+        double term = 1.0;
+        double sum = 1.0;
+        for (int i = 1; i < 30; ++i)
+        {
+            term *= x / i;
+            sum += term;
+        }
+        return static_cast<uint16_t>(32768.0 * sum);
+    }
+
+    template <size_t N>
+    constexpr std::array<uint16_t, N> makePitchTable(uint32_t division)
+    {
+        std::array<uint16_t, N> table{};
+        for (uint32_t i = 0; i < N; ++i)
+            table[i] = equalTempered(i, division);
+        return table;
+    }
+
+    constexpr std::array<uint16_t, 12> kSemitoneTable = makePitchTable<12>(12u);
+    constexpr std::array<uint16_t, 128> kFineTable = makePitchTable<128>(1536u);
+    static_assert(kSemitoneTable[0] == 32768 && kSemitoneTable[1] == 34716 && kSemitoneTable[6] == 46340 &&
+                      kSemitoneTable[11] == 61857,
+                  "semitone table");
+    static_assert(kFineTable[0] == 32768 && kFineTable[1] == 32782 && kFineTable[43] == 33410 &&
+                      kFineTable[64] == 33728 && kFineTable[127] == 34700,
+                  "fine pitch table");
 
     // word_5140 and word_5158 are adjacent in the module: an index past the semitone table reads on
     // into the fine one, as the module's own lookup would.

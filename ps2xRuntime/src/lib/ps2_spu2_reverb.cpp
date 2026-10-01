@@ -5,13 +5,15 @@
 
 namespace
 {
-    // LIBSD.IRX (Amplitude's disc), dword_4A38: each mode's work area in PS1 8-byte units.
+    // Each mode's work area in PS1 8-byte units: ps2sdk's EffectSizes (16-byte units) x 2.
     constexpr uint32_t kAreaSize[Spu2Reverb::ModeCount] = {
         0x0002u, 0x04D8u, 0x03E8u, 0x0908u, 0x0DFCu, 0x15BCu, 0x1ED8u, 0x3008u, 0x3008u, 0x0780u,
     };
 
-    // LIBSD.IRX byte_4A60: 68-byte records, a zero header then these 32 registers (the PS1 libspu
-    // presets). Order: dAPF1 dAPF2 vIIR vCOMB1 vCOMB2 vCOMB3 vCOMB4 vWALL vAPF1 vAPF2 mLSAME mRSAME
+    // The standard SPU2 reverb presets, 32 registers per mode: the values of ps2sdk's open-source
+    // libsd (freesd, iop/sound/libsd/src/effect.c, EffectParams - (c) 2004 TyRaNiD and Lukasz Bruun,
+    // AFL-2.0), which are also the ones the game's libsd uses.
+    // Order: dAPF1 dAPF2 vIIR vCOMB1 vCOMB2 vCOMB3 vCOMB4 vWALL vAPF1 vAPF2 mLSAME mRSAME
     // mLCOMB1 mRCOMB1 mLCOMB2 mRCOMB2 dLSAME dRSAME mLDIFF mRDIFF mLCOMB3 mRCOMB3 mLCOMB4 mRCOMB4
     // dLDIFF dRDIFF mLAPF1 mRAPF1 mLAPF2 mRAPF2 vLIN vRIN.
     constexpr uint16_t kPresets[Spu2Reverb::ModeCount][32] = {
