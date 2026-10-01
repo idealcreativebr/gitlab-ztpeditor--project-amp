@@ -50,6 +50,7 @@ void ps2EnableVif1Async(); // ps2_memory.cpp: turns the VIF1 worker on for the g
 #include <thread>
 #include "runtime/gs/gs_gpu_backend.h"
 #include "runtime/ps2_host_settings.h"
+#include "rlgl.h" // rlGetShaderIdDefault (the Area filter, session 28)
 #include "runtime/ps2_disc.h"
 #include <iterator>
 #include <unordered_map>
@@ -743,6 +744,56 @@ namespace catchuptrace
                          ms(f.waitMaxStart));
         }
     }
+}
+
+// Session 28: the "Area" scaling filter - a box filter over the exact footprint of each screen pixel
+// in the source texture (screen-space derivatives give it, textureSize the texel grid), so it scales
+// down without shimmer (5x on a 1440p screen) and up with crisp, anti-aliased pixel edges. Loaded on
+// first use; nullptr if it does not compile (the picture is then drawn bilinear).
+static const Shader *hostAreaScaleShader()
+{
+    static Shader s_shader{};
+    static bool s_tried = false, s_ok = false;
+    if (!s_tried)
+    {
+        s_tried = true;
+        static const char *kFragment = R"(#version 330
+in vec2 fragTexCoord;
+in vec4 fragColor;
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+uniform vec2 region; // the displayed part of the texture, as a fraction of it
+out vec4 finalColor;
+void main()
+{
+    vec2 size = vec2(textureSize(texture0, 0));
+    vec2 p = fragTexCoord * size;
+    vec2 ext = max(vec2(abs(dFdx(p.x)) + abs(dFdy(p.x)), abs(dFdx(p.y)) + abs(dFdy(p.y))), vec2(1e-4));
+    vec2 p0 = p - 0.5 * ext;
+    vec2 p1 = p + 0.5 * ext;
+    ivec2 t0 = ivec2(floor(p0));
+    ivec2 t1 = min(ivec2(ceil(p1)) - 1, t0 + ivec2(15));
+    ivec2 maxT = max(ivec2(region * size) - 1, ivec2(0));
+    vec4 sum = vec4(0.0);
+    float wsum = 0.0;
+    for (int y = t0.y; y <= t1.y; ++y)
+    {
+        float wy = max(min(p1.y, float(y + 1)) - max(p0.y, float(y)), 0.0);
+        for (int x = t0.x; x <= t1.x; ++x)
+        {
+            float w = wy * max(min(p1.x, float(x + 1)) - max(p0.x, float(x)), 0.0);
+            sum += w * texelFetch(texture0, clamp(ivec2(x, y), ivec2(0), maxT), 0);
+            wsum += w;
+        }
+    }
+    finalColor = (sum / max(wsum, 1e-6)) * fragColor * colDiffuse;
+}
+)";
+        s_shader = LoadShaderFromMemory(nullptr, kFragment);
+        s_ok = IsShaderValid(s_shader) && s_shader.id != rlGetShaderIdDefault();
+        std::fprintf(stderr, "[display] area scaling filter %s\n", s_ok ? "ready" : "failed to compile - bilinear instead");
+    }
+    return s_ok ? &s_shader : nullptr;
 }
 
 // When the last swap (and, with vsync, its glFinish) returned - PS2X_PRESENT_TRACE's reference.
@@ -3991,15 +4042,18 @@ void PS2Runtime::run()
             dstHeight = screenHeight;
             dstWidth = screenHeight * displayAspect;
         }
+        const int scaleFilter = std::clamp(hostSettings().scaleFilter, 0, 2);
+        const Shader *areaShader = scaleFilter == 2 ? hostAreaScaleShader() : nullptr;
         {
             static unsigned int s_filteredTex = 0u;
-            static bool s_filteredBilinear = false;
-            const bool bilinear = hostSettings().bilinear;
-            if (drawTex.id != s_filteredTex || bilinear != s_filteredBilinear)
+            static int s_filteredMode = -1;
+            const int mode = (scaleFilter == 2 && areaShader == nullptr) ? 1 : scaleFilter;
+            if (drawTex.id != s_filteredTex || mode != s_filteredMode)
             {
-                SetTextureFilter(drawTex, bilinear ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
+                // Area reads exact texels itself (texelFetch); without its shader, bilinear.
+                SetTextureFilter(drawTex, mode == 1 ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
                 s_filteredTex = drawTex.id;
-                s_filteredBilinear = bilinear;
+                s_filteredMode = mode;
             }
         }
         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
@@ -4008,7 +4062,22 @@ void PS2Runtime::run()
             (screenHeight - dstHeight) * 0.5f,
             dstWidth,
             dstHeight};
+        if (areaShader != nullptr)
+        {
+            // The displayed part of the texture (the GPU's presentation texture is 640x512 x scale,
+            // the picture its top-left srcWidth x srcHeight GS pixels): the filter never averages in
+            // what lies past it.
+            static int s_regionLoc = -2;
+            if (s_regionLoc == -2)
+                s_regionLoc = GetShaderLocation(*areaShader, "region");
+            const float region[2] = {srcWidth / static_cast<float>(std::max(1, drawTex.width)),
+                                     srcHeight / static_cast<float>(std::max(1, drawTex.height))};
+            SetShaderValue(*areaShader, s_regionLoc, region, SHADER_UNIFORM_VEC2);
+            BeginShaderMode(*areaShader);
+        }
         DrawTexturePro(drawTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        if (areaShader != nullptr)
+            EndShaderMode();
         ps2KeyboardDrawOverlay(screenWidth, screenHeight);
         if (ps2disc::Disc *disc = ps2disc::current(); disc != nullptr && disc->waitingForMedia())
         {
@@ -4046,6 +4115,32 @@ void PS2Runtime::run()
         GSGpuBackendGpuTimerEnd(); // before the swap: the swap's own wait for VBlank is not work
         const int64_t latencySwapBegin = latency::on() ? latency::nowNs() : 0;
         catchuptrace::g_cur.swapBegin = latency::nowNs();
+        {
+            // PS2X_BACKBUFFER_SHOT=<png>@<seconds> (tests, session 28): this window's own picture,
+            // read back from its backbuffer just before the swap - never the desktop.
+            static const char *s_shot = std::getenv("PS2X_BACKBUFFER_SHOT");
+            static bool s_shotDone = false;
+            if (s_shot != nullptr && !s_shotDone)
+            {
+                const std::string spec(s_shot);
+                const size_t at = spec.rfind('@');
+                const double when = at != std::string::npos ? std::atof(spec.c_str() + at + 1) : 10.0;
+                if (GetTime() >= when)
+                {
+                    s_shotDone = true;
+                    const int w = GetRenderWidth(), h = GetRenderHeight();
+                    rlDrawRenderBatchActive(); // raylib batches the picture until EndDrawing
+                    if (unsigned char *pixels = rlReadScreenPixels(w, h))
+                    {
+                        Image image{pixels, w, h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+                        const std::string path = spec.substr(0, at);
+                        std::fprintf(stderr, "[shot] backbuffer %dx%d -> %s (%s)\n", w, h, path.c_str(),
+                                     ExportImage(image, path.c_str()) ? "saved" : "FAILED");
+                        UnloadImage(image);
+                    }
+                }
+            }
+        }
         EndDrawing();
         catchuptrace::g_cur.swapEnd = latency::nowNs();
         catchuptrace::commit();

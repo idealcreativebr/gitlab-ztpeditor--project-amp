@@ -427,8 +427,18 @@ namespace
         }
         if (hs.widescreenCamera)
             hint("The 3D view shows more at the sides; menus and the HUD are stretched.");
-        if (ImGui::Checkbox("Smooth scaling (bilinear)", &hs.bilinear))
+        static const char *kFilters[] = {"Sharp (nearest)", "Bilinear", "Area"};
+        int filter = std::clamp(hs.scaleFilter, 0, 2);
+        if (ImGui::Combo("Scaling filter", &filter, kFilters, IM_ARRAYSIZE(kFilters)))
+        {
+            hs.scaleFilter = filter;
+            hs.bilinear = filter != 0;
             changed = true;
+        }
+        hint(filter == 2   ? "Area: each screen pixel averages exactly the picture pixels it covers - smooth, no shimmer "
+                             "when rendering above the window's resolution, crisp when below it."
+             : filter == 1 ? "Bilinear: smooth; can shimmer when the internal resolution is much higher than the window's."
+                           : "Sharp: nearest pixel; blocky, uneven when the scale is not a whole number.");
 
         heading("Frame pacing");
         if (ImGui::Checkbox("VSync", &hs.vsync))

@@ -104,7 +104,15 @@ void hostSettingsLoad()
         else if (key == "window_mode")
             s.windowMode = static_cast<HostSettings::WindowMode>(std::clamp(number, 0, 2));
         else if (key == "bilinear")
+        {
             s.bilinear = number != 0;
+            s.scaleFilter = s.bilinear ? std::max(1, s.scaleFilter) : 0;
+        }
+        else if (key == "scale_filter")
+        {
+            s.scaleFilter = std::clamp(number, 0, 2);
+            s.bilinear = s.scaleFilter != 0;
+        }
         else if (key == "vsync")
             s.vsync = number != 0;
         else if (key == "window_width")
@@ -202,7 +210,9 @@ void hostSettingsSave()
         << "widescreen_camera=" << (s.widescreenCamera ? 1 : 0) << "\n"
         << "# window_mode: 0 = windowed, 1 = borderless fullscreen, 2 = exclusive fullscreen\n"
         << "window_mode=" << static_cast<int>(s.windowMode) << "\n"
-        << "bilinear=" << (s.bilinear ? 1 : 0) << "\n"
+        << "bilinear=" << (s.scaleFilter != 0 ? 1 : 0) << "\n"
+        << "# scale_filter: 0 = sharp (nearest), 1 = bilinear, 2 = area\n"
+        << "scale_filter=" << s.scaleFilter << "\n"
         << "vsync=" << (s.vsync ? 1 : 0) << "\n"
         << "window_width=" << s.windowWidth << "\n"
         << "window_height=" << s.windowHeight << "\n"

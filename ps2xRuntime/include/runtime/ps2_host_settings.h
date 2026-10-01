@@ -29,6 +29,11 @@ struct HostSettings
     bool widescreenCamera = false;
     WindowMode windowMode = WindowMode::Windowed;
     bool bilinear = true;   // filter the final image when it is scaled to the window
+    // Session 28: how the final image is scaled to the window - 0 sharp (nearest), 1 bilinear,
+    // 2 area (every source pixel under a screen pixel, weighted by its overlap: no shimmer when the
+    // internal resolution is above the window's, crisp anti-aliased pixels below it). Supersedes
+    // `bilinear`, which is kept in step (scale_filter != 0) for older readers of the file.
+    int scaleFilter = 1;
     // Swap interval 1 - no tearing - and, at a refresh that is a whole multiple of ~60 Hz, the
     // guest's VBlank locked to the display's own (hostDisplayClock*), so every frame is shown once.
     bool vsync = true;

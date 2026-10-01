@@ -2232,8 +2232,16 @@ void PS2DebugPanel::drawSettings()
         }
         if (hs.widescreenCamera)
             ImGui::TextDisabled("The 3D view shows more at the sides; menus and HUD are stretched.");
-        if (ImGui::Checkbox("Smooth scaling (bilinear)", &hs.bilinear))
-            changed = true;
+        {
+            static const char *kFilters[] = {"Sharp (nearest)", "Bilinear", "Area"};
+            int filter = std::clamp(hs.scaleFilter, 0, 2);
+            if (ImGui::Combo("Scaling filter", &filter, kFilters, IM_ARRAYSIZE(kFilters)))
+            {
+                hs.scaleFilter = filter;
+                hs.bilinear = filter != 0;
+                changed = true;
+            }
+        }
         if (ImGui::Checkbox("VSync", &hs.vsync))
             changed = true;
         if (hs.vsync)
