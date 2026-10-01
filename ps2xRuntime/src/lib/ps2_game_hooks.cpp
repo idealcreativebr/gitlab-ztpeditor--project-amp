@@ -5,6 +5,7 @@
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
+#include "game_overrides.h"
 #include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_perf_report.h"
 
@@ -500,8 +501,46 @@ void ps2LauncherOnTitleEnter(uint8_t *rdram, uint32_t screen)
                      g_attractDelayMs / 1000.0);
 }
 
+namespace
+{
+    // PS2X_PREVIEW_LOG=1 (session 28): the menu music / song preview state (sub_1967F0's globals) -
+    // state 0x3AF890 (0/1 menu music starting/playing, 2-4 stopping for a song), the preview stream
+    // 0x3AF894, the pending preview name's length 0x4368A8, the fade step 0x3AF89C and level 0x3AF898
+    // - whenever one of the first four changes.
+    void previewDiag(uint8_t *rdram)
+    {
+        static const bool s_on = []()
+        {
+            const char *value = std::getenv("PS2X_PREVIEW_LOG");
+            return value != nullptr && *value != 0 && *value != '0';
+        }();
+        if (!s_on || rdram == nullptr)
+            return;
+        uint32_t state = 0, stream = 0, nameLength = 0;
+        float step = 0.0f, level = 0.0f;
+        std::memcpy(&state, rdram + 0x3AF890u, 4);
+        std::memcpy(&stream, rdram + 0x3AF894u, 4);
+        std::memcpy(&level, rdram + 0x3AF898u, 4);
+        std::memcpy(&step, rdram + 0x3AF89Cu, 4);
+        std::memcpy(&nameLength, rdram + 0x4368A8u, 4);
+        static uint32_t s_state = ~0u, s_stream = ~0u, s_name = ~0u;
+        static int s_dir = 2;
+        const int dir = step > 0.0f ? 1 : (step < 0.0f ? -1 : 0);
+        if (state == s_state && stream == s_stream && nameLength == s_name && dir == s_dir)
+            return;
+        s_state = state;
+        s_stream = stream;
+        s_name = nameLength;
+        s_dir = dir;
+        std::fprintf(stderr, "[preview] t=%.3f state=%u stream=0x%X pending-name=%u fade=%s level=%.2f\n",
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - g_processStart).count(), state,
+                     stream, nameLength, dir > 0 ? "in" : (dir < 0 ? "out" : "-"), level);
+    }
+}
+
 void ps2LauncherOnVBlank(uint8_t *rdram)
 {
+    previewDiag(rdram);
     const uint32_t screen = g_titleScreen.load(std::memory_order_acquire);
     if (rdram == nullptr || screen == 0u)
         return;
@@ -647,3 +686,54 @@ bool ps2GameTextEntryActive()
 {
     return g_textEntryActive.load(std::memory_order_relaxed);
 }
+
+// ---- The song preview's late callbacks (session 28, v1.01) ------------------------------------
+//
+// The user: "When choosing an arena, the song preview tries to load, the main synth background music
+// stops as it should, but if you back out at the right moment, the background music doesn't resume."
+// The menu music / preview state (0x3AF890, sub_1967F0 runs it every frame): entering the song
+// select (sub_196570) sets 0 and queues sub_196560 on the synth's job queue (synth vtable +300,
+// sub_24F700) - it sets 1 ("preview mode ready": the screen then names its preview and the stream
+// starts) once the jobs before it are done, ~1.6 s later (a bank load). Backing out (sub_196668)
+// sets 2; with no stream left, the restore runs (menu effects, state 3) and queues sub_196550, which
+// sets 4 (menu music). Backing out inside that ~1.6 s left sub_196560 still queued: it then set 1
+// over the 3, the leaving screen named its preview, the stream started ON THE ARENA SCREEN with the
+// music muted under it, and sub_196550 set 4 - a state in which nothing stops that stream. Silence
+// until a later preview ran a whole cycle (PS2X_PREVIEW_LOG run s28sweep: 139-145 s silent). The
+// window is a disc load long on a console too. Each callback now acts only on the state it was
+// queued for; a stale one does nothing.
+namespace
+{
+    void previewCallback(uint8_t *rdram, R5900Context *ctx, uint32_t from, uint32_t to, const char *name)
+    {
+        uint32_t state = 0;
+        std::memcpy(&state, rdram + 0x3AF890u, 4);
+        if (state == from)
+            std::memcpy(rdram + 0x3AF890u, &to, 4);
+        else
+            std::fprintf(stderr, "[preview] stale %s callback ignored (state %u)\n", name, state);
+        setReturnU32(ctx, to);
+        ctx->pc = getRegU32(ctx, 31);
+    }
+
+    void previewReadyCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
+    {
+        previewCallback(rdram, ctx, 0u, 1u, "preview-ready"); // sub_196560
+    }
+
+    void menuMusicRestoredCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
+    {
+        previewCallback(rdram, ctx, 3u, 4u, "menu-music"); // sub_196550
+    }
+
+    void installPreviewGuards(PS2Runtime &runtime)
+    {
+        if (const char *value = std::getenv("PS2X_PREVIEW_GUARD"); value != nullptr && *value == '0')
+            return;
+        runtime.replaceFunction(0x196560u, &previewReadyCallback);
+        runtime.replaceFunction(0x196550u, &menuMusicRestoredCallback);
+    }
+}
+
+PS2_REGISTER_GAME_OVERRIDE("Amplitude: song preview callbacks act only on their own state", "SCUS_972.58", 0u, 0u,
+                           installPreviewGuards)
