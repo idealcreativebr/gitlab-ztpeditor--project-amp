@@ -61,8 +61,7 @@ namespace perfreport
             return s;
         }
 
-        // An OpenGL renderer string ("NVIDIA GeForce RTX 3070 Ti Laptop GPU/PCIe/SSE2") names this
-        // adapter ("NVIDIA GeForce RTX 3070 Ti Laptop GPU").
+        // An OpenGL renderer string ("<vendor> <model>/PCIe/SSE2") names this adapter ("<vendor> <model>").
         bool sameGpu(const std::string &renderer, const std::string &adapter)
         {
             if (adapter.empty())
@@ -265,7 +264,7 @@ namespace perfreport
 
         // Session 28: a laptop with two GPUs. Windows names its high-performance and its
         // power-saving adapter; when they differ, OpenGL may still be created on the integrated
-        // one (the user's RTX 3070 Ti laptop ran on its iGPU) - the NvOptimusEnablement /
+        // one (seen on a hybrid laptop) - the NvOptimusEnablement /
         // AmdPowerXpressRequestHighPerformance exports are only hints that newer hybrid drivers
         // may overrule with Windows' own per-app choice.
         g_highPerformanceGpu = adapterByPreference(true);

@@ -24,7 +24,7 @@
 #if defined(_WIN32)
 // Laptops with two GPUs (session 22): the drivers run a program on the discrete NVIDIA / AMD GPU
 // when its EXE exports these - otherwise an OpenGL program usually lands on the integrated GPU,
-// which keeps up at 2-3x internal resolution and falls apart above (the user's RTX 3070 Ti laptop).
+// which keeps up at 2-3x internal resolution and falls apart above.
 extern "C"
 {
     __declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
