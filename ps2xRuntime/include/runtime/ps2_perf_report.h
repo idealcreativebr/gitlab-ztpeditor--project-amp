@@ -25,6 +25,10 @@ namespace perfreport
     void logSystem();                                               // adapters, power, Windows version
     void setGpu(const char *vendor, const char *renderer, const char *version); // the GL context's
     void setDisplay(int width, int height, int refreshHz, const char *monitorName);
+    // Session 28: the GL context's GPU ("renderer | version | vendor"), and a sentence for the player
+    // when a two-GPU machine created it on the power-saving GPU ("" otherwise).
+    std::string gpuInUse();
+    std::string gpuWarning();
 
     // The current configuration (main thread, every host frame; logged when it changes).
     void setConfig(const char *windowMode, int width, int height, uint32_t scale, bool vsync);

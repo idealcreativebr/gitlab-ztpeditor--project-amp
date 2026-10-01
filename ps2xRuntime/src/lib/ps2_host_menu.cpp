@@ -9,6 +9,7 @@
 #include "runtime/ps2_cheats.h"
 #include "runtime/ps2_disc.h"
 #include "runtime/ps2_keyboard.h"
+#include "runtime/ps2_perf_report.h"
 #include "runtime/gs/gs_gpu_backend.h"
 
 #include "imgui.h"
@@ -352,6 +353,8 @@ namespace
             }
             centeredText(line.c_str(), color);
         }
+        if (!perfreport::gpuWarning().empty())
+            centeredText("Running on the power-saving graphics chip - Settings > Video says how to switch.", kWarm);
         centeredText("Cross / Enter: select      Home / F1: settings      Esc: quit",
                      ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
         ImGui::PopFont();
@@ -373,6 +376,23 @@ namespace
             changed = true;
         }
         hint("Exclusive fullscreen has the lowest latency. Alt+Enter switches between a window and fullscreen.");
+
+        // Session 28: which GPU draws the game (and a warning when a two-GPU PC picked the slow one).
+        {
+            const std::string gpu = perfreport::gpuInUse();
+            if (!gpu.empty())
+            {
+                std::string text = "Graphics card: " + gpu.substr(0, gpu.find(" | "));
+                hint(text.c_str());
+            }
+            const std::string warning = perfreport::gpuWarning();
+            if (!warning.empty())
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, kWarm);
+                ImGui::TextWrapped("%s", warning.c_str());
+                ImGui::PopStyleColor();
+            }
+        }
 
         heading("Picture");
         static const char *kScales[] = {"Match window",       "1x native (640x448)", "2x (1280x896)",

@@ -17,8 +17,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <dxgi1_6.h>
 #pragma comment(lib, "advapi32.lib")
 #endif
+#include <cctype>
 
 namespace perfreport
 {
@@ -51,6 +53,64 @@ namespace perfreport
         bool g_haveDrift = false;
         double g_driftLast = 0.0, g_driftMin = 0.0, g_driftMax = 0.0;
         std::chrono::steady_clock::time_point g_lastWrite = std::chrono::steady_clock::now();
+        std::string g_highPerformanceGpu, g_powerSavingGpu, g_gpuWarning;
+
+        std::string lower(std::string s)
+        {
+            std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return s;
+        }
+
+        // An OpenGL renderer string ("NVIDIA GeForce RTX 3070 Ti Laptop GPU/PCIe/SSE2") names this
+        // adapter ("NVIDIA GeForce RTX 3070 Ti Laptop GPU").
+        bool sameGpu(const std::string &renderer, const std::string &adapter)
+        {
+            if (adapter.empty())
+                return false;
+            std::string r = lower(renderer.substr(0, renderer.find('/')));
+            const std::string a = lower(adapter);
+            while (!r.empty() && r.back() == ' ')
+                r.pop_back();
+            return r.find(a) != std::string::npos || a.find(r) != std::string::npos;
+        }
+
+#if defined(_WIN32)
+        // The adapter Windows ranks first for high performance / for power saving (DXGI 1.6),
+        // hardware only; "" without DXGI 1.6 (before Windows 10 1803).
+        std::string adapterByPreference(bool highPerformance)
+        {
+            HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
+            if (dxgi == nullptr)
+                return {};
+            std::string name;
+            using CreateFactory = HRESULT(WINAPI *)(REFIID, void **);
+            if (auto create = reinterpret_cast<CreateFactory>(GetProcAddress(dxgi, "CreateDXGIFactory1")))
+            {
+                IDXGIFactory6 *factory = nullptr;
+                if (SUCCEEDED(create(__uuidof(IDXGIFactory6), reinterpret_cast<void **>(&factory))) && factory != nullptr)
+                {
+                    const DXGI_GPU_PREFERENCE pref = highPerformance ? DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE : DXGI_GPU_PREFERENCE_MINIMUM_POWER;
+                    for (UINT i = 0; name.empty(); ++i)
+                    {
+                        IDXGIAdapter1 *adapter = nullptr;
+                        if (FAILED(factory->EnumAdapterByGpuPreference(i, pref, __uuidof(IDXGIAdapter1), reinterpret_cast<void **>(&adapter))))
+                            break;
+                        DXGI_ADAPTER_DESC1 desc{};
+                        if (SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0)
+                        {
+                            const int bytes = WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, nullptr, 0, nullptr, nullptr);
+                            name.assign(static_cast<size_t>(std::max(bytes, 1) - 1), '\0');
+                            WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name.data(), bytes, nullptr, nullptr);
+                        }
+                        adapter->Release();
+                    }
+                    factory->Release();
+                }
+            }
+            FreeLibrary(dxgi);
+            return name;
+        }
+#endif
 
         Segment &current()
         {
@@ -203,24 +263,51 @@ namespace perfreport
             }
         }
 
+        // Session 28: a laptop with two GPUs. Windows names its high-performance and its
+        // power-saving adapter; when they differ, OpenGL may still be created on the integrated
+        // one (the user's RTX 3070 Ti laptop ran on its iGPU) - the NvOptimusEnablement /
+        // AmdPowerXpressRequestHighPerformance exports are only hints that newer hybrid drivers
+        // may overrule with Windows' own per-app choice.
+        g_highPerformanceGpu = adapterByPreference(true);
+        g_powerSavingGpu = adapterByPreference(false);
+        const bool hybrid = !g_highPerformanceGpu.empty() && !g_powerSavingGpu.empty() && g_highPerformanceGpu != g_powerSavingGpu;
+
         // Windows' per-app GPU choice (Settings > Display > Graphics) for this exe, if any.
         wchar_t module[MAX_PATH * 4] = {};
         const DWORD length = GetModuleFileNameW(nullptr, module, static_cast<DWORD>(std::size(module)));
         if (length > 0u && length < std::size(module))
         {
+            constexpr const wchar_t *kKey = L"Software\\Microsoft\\DirectX\\UserGpuPreferences";
             wchar_t value[256] = {};
             DWORD size = sizeof(value);
-            if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\DirectX\\UserGpuPreferences", module,
-                             RRF_RT_REG_SZ, nullptr, value, &size) == ERROR_SUCCESS)
+            if (RegGetValueW(HKEY_CURRENT_USER, kKey, module, RRF_RT_REG_SZ, nullptr, value, &size) == ERROR_SUCCESS)
             {
                 const std::wstring v(value);
                 preference = v.find(L"GpuPreference=2") != std::wstring::npos   ? "high performance"
                              : v.find(L"GpuPreference=1") != std::wstring::npos ? "POWER SAVING"
                                                                                 : "let Windows decide";
             }
+            else if (hybrid && !(std::getenv("PS2X_GPU_PREFERENCE") && *std::getenv("PS2X_GPU_PREFERENCE") == '0'))
+            {
+                // Nothing chosen for this exe yet: choose the high-performance GPU, as the player
+                // would in Settings > Display > Graphics (and can change there). Read when the
+                // OpenGL driver loads - the window is made after this.
+                HKEY key = nullptr;
+                if (RegCreateKeyExW(HKEY_CURRENT_USER, kKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS)
+                {
+                    const wchar_t *data = L"GpuPreference=2;";
+                    if (RegSetValueExW(key, module, 0, REG_SZ, reinterpret_cast<const BYTE *>(data),
+                                       static_cast<DWORD>((wcslen(data) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS)
+                        preference = "high performance (set now by Project Amp)";
+                    RegCloseKey(key);
+                }
+            }
         }
 #endif
         std::fprintf(stderr, "[system] adapters: %s\n", adapters.empty() ? "?" : adapters.c_str());
+        if (!g_highPerformanceGpu.empty() && g_highPerformanceGpu != g_powerSavingGpu)
+            std::fprintf(stderr, "[system] two GPUs: high performance %s, power saving %s\n", g_highPerformanceGpu.c_str(),
+                         g_powerSavingGpu.c_str());
         std::fprintf(stderr, "[system] power: %s | Windows %s%s%s\n", power.empty() ? "?" : power.c_str(),
                      windows.empty() ? "?" : windows.c_str(), preference.empty() ? "" : " | Windows graphics setting: ",
                      preference.c_str());
@@ -235,8 +322,32 @@ namespace perfreport
         const std::string text = std::string(renderer ? renderer : "?") + " | " + (version ? version : "?") + " | " +
                                  (vendor ? vendor : "?");
         std::fprintf(stderr, "[system] OpenGL renderer: %s\n", text.c_str());
+        // Session 28: on a two-GPU machine, did OpenGL land on the fast one?
+        std::string warning;
+        if (renderer != nullptr && !g_highPerformanceGpu.empty() && g_highPerformanceGpu != g_powerSavingGpu &&
+            sameGpu(renderer, g_powerSavingGpu) && !sameGpu(renderer, g_highPerformanceGpu))
+        {
+            warning = "The game is running on " + g_powerSavingGpu + ", not " + g_highPerformanceGpu +
+                      ". In Windows: Settings > System > Display > Graphics > Project Amp > High performance (or the "
+                      "NVIDIA / AMD control panel), then start the game again.";
+            std::fprintf(stderr, "[system] WARNING: OpenGL is on the power-saving GPU (%s), not %s\n",
+                         g_powerSavingGpu.c_str(), g_highPerformanceGpu.c_str());
+        }
         std::lock_guard<std::mutex> lock(g_mutex);
         g_gpu = text;
+        g_gpuWarning = warning;
+    }
+
+    std::string gpuWarning()
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        return g_gpuWarning;
+    }
+
+    std::string gpuInUse()
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        return g_gpu;
     }
 
     void setDisplay(int width, int height, int refreshHz, const char *monitorName)

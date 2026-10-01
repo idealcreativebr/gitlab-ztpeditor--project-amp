@@ -714,6 +714,11 @@ static void ApplyHostDisplaySettings()
             break;
         case Mode::Borderless:
             ToggleBorderlessWindowed();
+            // Session 28: raylib's borderless mode also makes the window always-on-top
+            // (GLFW_FLOATING), so it stayed over everything after an Alt+Tab. A borderless window
+            // is a window: other programs come in front of it.
+            if (IsWindowState(FLAG_WINDOW_TOPMOST))
+                ClearWindowState(FLAG_WINDOW_TOPMOST);
             break;
         case Mode::Exclusive:
             // raylib's exclusive mode takes the window's size as the video mode: make it the
