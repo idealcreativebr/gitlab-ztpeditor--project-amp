@@ -182,6 +182,18 @@ namespace
         }
     }
 
+    // PS2X_GPU_RTT_STALE=old: stale rows refreshed as before session 30 - a sampled target to the
+    // texture's declared height, and whichever rows the writes reached.
+    static bool oldRttStaleRows()
+    {
+        static const bool s_old = []()
+        {
+            const char *value = std::getenv("PS2X_GPU_RTT_STALE");
+            return value != nullptr && std::strcmp(value, "old") == 0;
+        }();
+        return s_old;
+    }
+
     // Read on first use, not at static initialisation: --diagnostics sets the variable in main().
     bool gpuStatsOn()
     {
@@ -623,6 +635,7 @@ void main()
         uint8_t aem;
         uint16_t sampW, sampH; // the sampled target's size in GS texels
         uint32_t zMax;
+        uint32_t rttTarget; // the sampled target's index + 1 (0 = none): its stale rows, per draw
     };
 
     struct DrawItem
@@ -653,6 +666,7 @@ void main()
         uint64_t colclampWrap = 0, lines = 0, points = 0, regionWrap = 0, droppedNoGl = 0;
         uint64_t backpressureWaits = 0, syncWaits = 0;
         uint64_t gpuPresents = 0, cpuPresents = 0, staleRefreshes = 0, rttDirect = 0, wbAvoided = 0;
+        uint64_t seedsApplied = 0;
         uint64_t seededInPlace = 0; // session 29: uploads into a target's clean blocks, re-seeded there
         // Writebacks by cause (diag): 0 other, 1 stale refresh, 2 texture, 3 CLUT, 4 transfer
         // source, 5 transfer destination, 6 local write over drawn rows, 7 masked clear, 8 all.
@@ -730,6 +744,12 @@ struct GSGpuBackend::Impl
         // if a later draw or the display reaches into them (4 #149).
         uint32_t drawnRows = 0;
         bool staleBelow = false;
+        // Session 30: the first row those writes reached (page-granular, so a lower bound) - rows
+        // between drawnRows and this still hold what was seeded and are current.
+        uint32_t staleFromRow = 0xFFFFFFFFu;
+        // Session 30: cells re-seeded from local memory when the target is next used (drawn into,
+        // sampled, cleared or shown) - see seedUploadInPlace. Never overlap the GPU-dirty rect.
+        std::vector<std::array<uint32_t, 4>> pendingSeeds;
     };
     std::vector<Target> targets;
     // Internal-resolution factor every GL target, depth buffer and the presentation texture is
@@ -745,14 +765,24 @@ struct GSGpuBackend::Impl
     };
     std::vector<DepthBuffer> depths;
     std::unordered_map<uint64_t, GLuint> fbos;
+    // Session 30: a texture the game rewrites while queued frames may still sample it is uploaded
+    // into another GL texture of a small ring (see resolveTexture) - `tex` is the current one.
+    static constexpr uint32_t kTexRing = 4u;
+    static constexpr uint64_t kTexBusyFrames = 3u; // sampled within this many presents: maybe in flight
     struct TexEntry
     {
         GLuint tex = 0;
         uint64_t gen = 0;
         uint32_t w = 0, h = 0;
         uint32_t page0 = 0, page1 = 0, clut0 = 0, clut1 = 0;
+        uint64_t lastUse = 0; // texFrame of the last draw that sampled it (session 30)
+        GLuint ring[kTexRing] = {};
+        uint64_t ringUse[kTexRing] = {};
+        uint32_t ringCount = 0, cur = 0;
     };
     std::unordered_map<TexKey, TexEntry, TexKeyHash> textures;
+    // Presents so far, and when the cache was last swept (evictUnusedTextures).
+    uint64_t texFrame = 0, texSweepFrame = 0;
     std::array<uint64_t, kPageCount> pageGen{};
     uint64_t genCounter = 1;
 
@@ -920,6 +950,15 @@ struct GSGpuBackend::Impl
         first = std::min<uint32_t>(base + (y0 / ph) * pagesPerRow, kPageCount);
         last = std::min<uint32_t>(base + ((std::max(y1, y0 + 1u) + ph - 1u) / ph) * pagesPerRow, kPageCount);
     }
+    // The first row of a target that a page holds (0 for a page at or before its base).
+    uint32_t firstRowOfPage(const Target &t, uint32_t page) const
+    {
+        uint32_t pw = 64u, ph = 32u;
+        pageDims(t.psm, pw, ph);
+        const uint32_t pagesPerRow = std::max<uint32_t>(1u, (std::max<uint32_t>(t.fbw, 1u) * 64u) / pw);
+        const uint32_t base = t.fbp % kPageCount;
+        return page <= base ? 0u : ((page - base) / pagesPerRow) * ph;
+    }
     void dirtyPages(const Target &t, uint32_t &first, uint32_t &last) const
     {
         if (oldPageRules())
@@ -1043,14 +1082,58 @@ struct GSGpuBackend::Impl
     // bringing back what only the GPU holds. Called before the draw is recorded into a segment.
     void refreshStaleRows(Target &t, uint32_t y1)
     {
-        if (!t.staleBelow || y1 <= t.drawnRows)
+        if (!t.staleBelow || y1 <= t.drawnRows || (y1 <= t.staleFromRow && !oldRttStaleRows()))
             return;
+        static const bool s_trace = []()
+        {
+            const char *value = std::getenv("PS2X_CATCHUP_TRACE");
+            return value != nullptr && *value != 0 && *value != '0';
+        }();
+        const auto r0 = std::chrono::steady_clock::now();
         endSegment();
         wbReason = 1;
         writeback(t);
         uploadTarget(t);
         t.staleBelow = false;
+        t.staleFromRow = 0xFFFFFFFFu;
         stats.staleRefreshes++;
+        if (s_trace)
+            std::fprintf(stderr, "[gs-stale] %.2f ms: fbp=%u fbw=%u psm=0x%X rows to %u, drawn %u\n",
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count(),
+                         t.fbp, t.fbw, t.psm, y1, t.drawnRows);
+    }
+
+    // The rows [0, n) of a texture a primitive samples, from its texture coordinates (+2: the
+    // texel under the last coordinate and its bilinear neighbour); the declared height when they
+    // repeat past it. Session 30: Slo-Mo's trail reads the other 640x448 display buffer as a
+    // 1024x1024 texture at v 3.6-445.4; refreshing to the declared 1024 rows brought the whole
+    // buffer back from the GPU and re-seeded it (~7 ms at 5x) whenever the game had uploaded
+    // anything into the memory below it - its overlay's textures, at each ramp in and out.
+    static uint32_t staleRowsSampled(const GSPrimitiveBatch &batch, const DrawState &ds)
+    {
+        const uint32_t h = ds.texH;
+        const bool repeats = ds.wrapModeV == 0u || ds.wrapModeV == 3u;
+        float maxT = 0.0f;
+        const uint32_t n = std::min<uint32_t>(batch.vertexCount, 3u);
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            const GSVertex &v = batch.vertices[i];
+            float t = ds.fst ? static_cast<float>(v.v) / 16.0f
+                             : v.t / (v.q != 0.0f ? v.q : 1.0f) * static_cast<float>(h);
+            if (!(t >= 0.0f)) // negative or NaN
+            {
+                if (repeats)
+                    return h;
+                t = 0.0f;
+            }
+            maxT = std::max(maxT, t);
+        }
+        if (maxT >= static_cast<float>(h))
+            return h;
+        uint32_t rows = static_cast<uint32_t>(maxT) + 2u;
+        if (ds.wrapModeV == 2u) // region clamp: never past MAXV
+            rows = std::min<uint32_t>(rows, static_cast<uint32_t>(ds.wrapMaxV) + 1u);
+        return std::min(rows, h);
     }
 
     // GPU -> local memory. Everything drawn so far must have been issued first.
@@ -1304,6 +1387,8 @@ struct GSGpuBackend::Impl
         }
         t.cpuDirty = false;
         t.staleBelow = false; // the whole GL copy now matches local memory
+        t.staleFromRow = 0xFFFFFFFFu;
+        t.pendingSeeds.clear();
         t.usedRows = std::max<uint32_t>(t.usedRows, h);
         stats.targetUploads++;
         appliedValid = false;
@@ -1396,13 +1481,72 @@ struct GSGpuBackend::Impl
         if (cells.empty())
             return true;
         // One rectangle when it holds nothing of the GPU's, else each block on its own.
-        if (!t.gpuDirty || bx0 >= t.dx1 || bx1 <= t.dx0 || by0 >= t.dy1 || by1 <= t.dy0)
-            seedRect(t, bx0, by0, bx1, by1);
+        // Session 30: queued, not seeded now. Mekon's intro uploads its three movie panels as 192
+        // 16x16 tiles a frame into memory that render targets of other screens (fbp 334/338/339)
+        // also cover: each tile re-seeded each of those idle GL targets (glTexSubImage2D, up to
+        // ~290 a frame later in a session, growing as the targets' drawn rows did) and at 4K
+        // exclusive the frame queue fell a refresh behind and stayed there. A target nobody uses
+        // now costs nothing; one that is used gets its cells at the next use, merged.
+        // PS2X_GPU_SEED_LAZY=0 = seeded at once, as before.
+        const bool oneRect = !t.gpuDirty || bx0 >= t.dx1 || bx1 <= t.dx0 || by0 >= t.dy1 || by1 <= t.dy0;
+        if (!lazySeedsEnabled())
+        {
+            if (oneRect)
+                seedRect(t, bx0, by0, bx1, by1);
+            else
+                for (const auto &c : cells)
+                    seedRect(t, c[0], c[1], c[2], c[3]);
+        }
         else
-            for (const auto &c : cells)
-                seedRect(t, c[0], c[1], c[2], c[3]);
+        {
+            if (oneRect)
+                queueSeed(t, {bx0, by0, bx1, by1});
+            else
+                for (const auto &c : cells)
+                    queueSeed(t, c);
+            haveLastGsState = false; // the next draw re-resolves (and applies them if it needs to)
+        }
         stats.seededInPlace++;
         return true;
+    }
+    static bool lazySeedsEnabled()
+    {
+        static const bool s_on = []()
+        {
+            const char *value = std::getenv("PS2X_GPU_SEED_LAZY");
+            return value == nullptr || *value != '0';
+        }();
+        return s_on;
+    }
+    // A rectangle already queued that holds this one absorbs it; the queue stays short (a full
+    // re-seed replaces it if it ever grows past 64).
+    void queueSeed(Target &t, const std::array<uint32_t, 4> &r)
+    {
+        for (const auto &q : t.pendingSeeds)
+            if (q[0] <= r[0] && q[1] <= r[1] && q[2] >= r[2] && q[3] >= r[3])
+                return;
+        if (t.pendingSeeds.size() >= 64u)
+        {
+            t.pendingSeeds.clear();
+            if (t.gpuDirty)
+            {
+                endSegment();
+                writeback(t);
+            }
+            t.cpuDirty = true;
+            return;
+        }
+        t.pendingSeeds.push_back(r);
+    }
+    void flushPendingSeeds(Target &t)
+    {
+        if (t.pendingSeeds.empty())
+            return;
+        endSegment();
+        for (const auto &r : t.pendingSeeds)
+            seedRect(t, r[0], r[1], r[2], r[3]);
+        t.pendingSeeds.clear();
+        ++stats.seedsApplied;
     }
     std::vector<std::array<uint32_t, 4>> seedCells;
 
@@ -1549,6 +1693,7 @@ struct GSGpuBackend::Impl
                 // uploads ~130 textures/CLUTs a frame into pages just below small render targets,
                 // and eagerly writing back + re-seeding for each was ~1,500 readbacks per 2 s.
                 t.staleBelow = true;
+                t.staleFromRow = std::min(t.staleFromRow, firstRowOfPage(t, first));
                 haveLastGsState = false; // the next draw re-resolves, and checks its scissor
                 continue;
             }
@@ -1686,7 +1831,10 @@ struct GSGpuBackend::Impl
                 endSegment();
                 uploadTarget(t);
             }
-            refreshStaleRows(t, h);
+            flushPendingSeeds(t);
+            // Its stale rows are refreshed per primitive, as far as its coordinates reach
+            // (staleRowsSampled) - not to the declared height (session 30, see addPrimitive).
+            ds.rttTarget = static_cast<uint32_t>(rtt) + 1u;
             ds.rtt = tex.psm == GS_PSM_CT32 ? 1u : tex.psm == GS_PSM_CT24 ? 2u : 3u;
             ds.ta0 = st.texa.ta0;
             ds.ta1 = st.texa.ta1;
@@ -1767,7 +1915,11 @@ struct GSGpuBackend::Impl
         const uint64_t gen = std::max(maxGen(page0, page1), palettised ? maxGen(clut0, clut1) : 0ull);
         auto it = textures.find(key);
         if (it != textures.end() && it->second.gen == gen)
+        {
+            it->second.lastUse = texFrame;
+            it->second.ringUse[it->second.cur] = texFrame;
             return it->second.tex;
+        }
 
         // (Re)decode. Any pending draw that used the old contents was issued when the segment
         // ended at the transfer or writeback that changed them.
@@ -1801,16 +1953,61 @@ struct GSGpuBackend::Impl
             entry.gen = gen;
             entry.w = w;
             entry.h = h;
+            entry.lastUse = texFrame;
+            entry.ring[0] = name;
+            entry.ringUse[0] = texFrame;
+            entry.ringCount = 1u;
             textures.emplace(key, entry);
         }
         else
         {
-            name = it->second.tex;
+            // Session 30: rewriting a texture that a queued frame still samples makes the driver
+            // wait for that frame - Mekon, late in a session, at 4K exclusive: a 512x512 re-decoded
+            // every frame blocked the main thread 7-13 ms in glTexSubImage2D, frames fell behind
+            // ("keeps falling behind"). If it was sampled within kTexBusyFrames presents, the new
+            // contents go into an idle texture of the entry's ring (a spare from the size pool;
+            // without one, in place as before). PS2X_GPU_TEX_RING=0 = always in place.
+            TexEntry &e = it->second;
+            uint32_t slot = e.cur;
+            if (texRingEnabled() && e.ringUse[e.cur] + kTexBusyFrames > texFrame)
+            {
+                uint32_t idle = kTexRing, oldest = kTexRing;
+                for (uint32_t i = 0; i < e.ringCount; ++i)
+                {
+                    if (i == e.cur)
+                        continue;
+                    if (e.ringUse[i] + kTexBusyFrames <= texFrame && idle == kTexRing)
+                        idle = i;
+                    if (oldest == kTexRing || e.ringUse[i] < e.ringUse[oldest])
+                        oldest = i;
+                }
+                if (idle == kTexRing && e.ringCount < kTexRing)
+                {
+                    if (const GLuint spare = takePooledTexture(w, h); spare != 0u)
+                    {
+                        idle = e.ringCount++;
+                        e.ring[idle] = spare;
+                        e.ringUse[idle] = 0u;
+                        ++texRingGrown;
+                    }
+                }
+                if (idle == kTexRing && e.ringCount == kTexRing)
+                    idle = oldest;
+                if (idle != kTexRing)
+                    slot = idle;
+                else
+                    ++texRingInPlace;
+            }
+            e.cur = slot;
+            e.tex = e.ring[slot];
+            name = e.tex;
             glBindTexture(GL_TEXTURE_2D, name);
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h),
                             GL_RGBA, GL_UNSIGNED_BYTE, scratch.data());
-            it->second.gen = gen;
+            e.gen = gen;
+            e.lastUse = texFrame;
+            e.ringUse[slot] = texFrame;
         }
         const auto upload1 = std::chrono::steady_clock::now();
         lastDecodeMs = std::chrono::duration<double, std::milli>(decode1 - decode0).count();
@@ -1839,6 +2036,7 @@ struct GSGpuBackend::Impl
                     other.cpuDirty = true;
             uploadTarget(targets[ds.target]);
         }
+        flushPendingSeeds(targets[ds.target]);
         ds.depth = ensureDepth(ctx.zbuf.zbp, targets[ds.target].width, targets[ds.target].height);
         ds.zMax = zMaxFor(ctx.zbuf.psm);
 
@@ -1976,6 +2174,55 @@ struct GSGpuBackend::Impl
         return name;
     }
 
+    // The texture cache (session 30) only ever grew: ~150 new entries per play of a song (the game
+    // places its textures and palettes a little differently each load), 426 -> 2,620 GL textures
+    // over 15 plays of Mekon, with GPU time, frame catch-ups and the audio thread's wake-up gaps
+    // all creeping up with it. Every 300 presents, textures no draw has sampled for 30 s are
+    // deleted - each is only a copy of GS memory, decoded again if it is ever needed - and the
+    // cached draw state is forgotten. PS2X_GPU_TEX_EVICT=0 = keep everything, as before.
+    uint64_t texEvicted = 0, texRingGrown = 0, texRingInPlace = 0;
+    static bool texRingEnabled()
+    {
+        static const bool s_on = []()
+        {
+            const char *value = std::getenv("PS2X_GPU_TEX_RING");
+            return value == nullptr || *value != '0';
+        }();
+        return s_on;
+    }
+    void evictUnusedTextures()
+    {
+        ++texFrame;
+        static const bool s_on = []()
+        {
+            const char *value = std::getenv("PS2X_GPU_TEX_EVICT");
+            return value == nullptr || *value != '0';
+        }();
+        constexpr uint64_t kSweepEvery = 300u, kUnusedFor = 1800u;
+        // Recorded draws may name a texture to evict: sweep only between segments (else next time).
+        if (!s_on || !glReady || texFrame - texSweepFrame < kSweepEvery || !items.empty())
+            return;
+        texSweepFrame = texFrame;
+        std::vector<GLuint> names;
+        for (auto it = textures.begin(); it != textures.end();)
+        {
+            if (texFrame - it->second.lastUse > kUnusedFor)
+            {
+                for (uint32_t i = 0; i < it->second.ringCount; ++i)
+                    names.push_back(it->second.ring[i]);
+                it = textures.erase(it);
+            }
+            else
+                ++it;
+        }
+        if (names.empty())
+            return;
+        glDeleteTextures(static_cast<GLsizei>(names.size()), names.data());
+        haveLastGsState = false;
+        appliedValid = false;
+        texEvicted += names.size();
+    }
+
     void refillTexturePool()
     {
         if (!glReady)
@@ -2054,6 +2301,27 @@ struct GSGpuBackend::Impl
                              (unsigned long long)(stats.writebacks - wbBefore), (unsigned long long)(stats.targetUploads - upBefore),
                              (unsigned long long)(stats.segments - segBefore), targets[ds.target].fbp, targets[ds.target].fbw,
                              targets[ds.target].psm);
+        }
+
+        // A render target sampled in place: rows it never drew but local memory has changed
+        // since must be re-seeded first - if this primitive reaches them.
+        if (ds.rttTarget != 0u && targets[ds.rttTarget - 1u].staleBelow)
+        {
+            const uint32_t rows = oldRttStaleRows() ? ds.texH : staleRowsSampled(batch, ds);
+            static const bool s_trace = []()
+            {
+                const char *value = std::getenv("PS2X_CATCHUP_TRACE");
+                return value != nullptr && *value != 0 && *value != '0';
+            }();
+            if (s_trace && rows > targets[ds.rttTarget - 1u].drawnRows)
+            {
+                const GSVertex &a = batch.vertices[0];
+                const GSVertex &b = batch.vertices[batch.vertexCount > 1u ? 1u : 0u];
+                std::fprintf(stderr, "[gs-stale] sampled to row %u (tex %ux%u fst=%u wrapV=%u, %u verts: t/q %.4f/%.4f %.4f/%.4f uv %u,%u %u,%u)\n",
+                             rows, ds.texW, ds.texH, ds.fst, ds.wrapModeV, batch.vertexCount, a.t, a.q, b.t, b.q,
+                             a.u, a.v, b.u, b.v);
+            }
+            refreshStaleRows(targets[ds.rttTarget - 1u], rows);
         }
 
         const GSDrawState &st = batch.state;
@@ -2520,6 +2788,7 @@ struct GSGpuBackend::Impl
         }
         if (t.cpuDirty)
             uploadTarget(t);
+        flushPendingSeeds(t);
         refreshStaleRows(t, static_cast<uint32_t>(ctx.scissor.y1) + 1u);
         uint8_t a = static_cast<uint8_t>(rgba >> 24u);
         if ((ctx.fba & 1ull) != 0ull && ctx.frame.psm != GS_PSM_CT24)
@@ -2826,6 +3095,7 @@ struct GSGpuBackend::Impl
             Target &t = targets[c.target];
             if (t.cpuDirty)
                 uploadTarget(t); // a transfer wrote it (an FMV frame, say)
+            flushPendingSeeds(t);
             refreshStaleRows(t, c.oy + c.h);
         }
         glBindFramebuffer(GL_FRAMEBUFFER, presFbo);
@@ -2939,12 +3209,14 @@ struct GSGpuBackend::Impl
         lastStatsReport = now;
         std::fprintf(stderr,
                      "[gpu] prims=%llu items=%llu segs=%llu draws=%llu exec=%.1fms | tex decodes=%llu (%llu texels) "
-                     "cached=%zu | writebacks=%llu (%llu px) targetUploads=%llu | xfer=%llu up=%llu clear=%llu/%llu | "
+                     "cached=%zu evicted=%llu ring=%llu/%llu | writebacks=%llu (%llu px) targetUploads=%llu | xfer=%llu up=%llu clear=%llu/%llu | "
                      "unsupported: blend=%llu fbmsk=%llu pabe=%llu date=%llu Ad=%llu colclampWrap=%llu regionWrap=%llu "
-                     "lines=%llu points=%llu noGl=%llu | waits: backpressure=%llu sync=%llu | presents gpu=%llu cpu=%llu | staleRefreshes=%llu rttDirect=%llu wbAvoided=%llu seededInPlace=%llu | wb by cause: stale=%llu tex=%llu clut=%llu xsrc=%llu xdst=%llu cpuw=%llu mclear=%llu all=%llu | execCalls=%llu empty=%llu emptyMs=%.1f maxMs=%.2f\n",
+                     "lines=%llu points=%llu noGl=%llu | waits: backpressure=%llu sync=%llu | presents gpu=%llu cpu=%llu | staleRefreshes=%llu rttDirect=%llu wbAvoided=%llu seededInPlace=%llu applied=%llu | wb by cause: stale=%llu tex=%llu clut=%llu xsrc=%llu xdst=%llu cpuw=%llu mclear=%llu all=%llu | execCalls=%llu empty=%llu emptyMs=%.1f maxMs=%.2f\n",
                      (unsigned long long)stats.prims, (unsigned long long)stats.items, (unsigned long long)stats.segments,
                      (unsigned long long)stats.drawCalls, stats.execMs,
                      (unsigned long long)stats.texDecodes, (unsigned long long)stats.texTexels, textures.size(),
+                     (unsigned long long)texEvicted, (unsigned long long)texRingGrown,
+                     (unsigned long long)texRingInPlace,
                      (unsigned long long)stats.writebacks, (unsigned long long)stats.writebackPixels,
                      (unsigned long long)stats.targetUploads, (unsigned long long)stats.transfers,
                      (unsigned long long)stats.uploads, (unsigned long long)stats.clears, (unsigned long long)stats.clearFallbacks,
@@ -2955,7 +3227,7 @@ struct GSGpuBackend::Impl
                      (unsigned long long)stats.backpressureWaits, (unsigned long long)stats.syncWaits,
                      (unsigned long long)stats.gpuPresents, (unsigned long long)stats.cpuPresents,
                      (unsigned long long)stats.staleRefreshes, (unsigned long long)stats.rttDirect, (unsigned long long)stats.wbAvoided,
-                     (unsigned long long)stats.seededInPlace,
+                     (unsigned long long)stats.seededInPlace, (unsigned long long)stats.seedsApplied,
                      (unsigned long long)stats.wbBy[1],
                      (unsigned long long)stats.wbBy[2], (unsigned long long)stats.wbBy[3], (unsigned long long)stats.wbBy[4],
                      (unsigned long long)stats.wbBy[5], (unsigned long long)stats.wbBy[6], (unsigned long long)stats.wbBy[7],
@@ -3523,6 +3795,7 @@ uint32_t GSGpuBackendScale()
 
 void GSGpuBackend::AfterPresent()
 {
+    m_impl->evictUnusedTextures();
     m_impl->refillTexturePool();
 }
 
