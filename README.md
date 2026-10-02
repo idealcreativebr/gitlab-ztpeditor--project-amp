@@ -9,7 +9,8 @@ hardware (graphics, sound, video, controllers, memory card, disc, network). It i
 contributors.
 
 > **You need your own copy of Amplitude (USA, SCUS-97258):** the disc in a DVD drive, or an `.iso`
-> made from it. This project contains no game data: no music, graphics, video, or game code.
+> made from it. This repository contains no game data and no game code. The downloads hold the
+> recompiled program; the music, graphics, video and text are all read from your disc.
 
 ## Features
 
