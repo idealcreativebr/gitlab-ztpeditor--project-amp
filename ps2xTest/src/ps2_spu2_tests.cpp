@@ -404,4 +404,78 @@ void register_ps2_spu2_tests()
             t.IsTrue(out[300u * 2u + 1u] > 16000, "right positive");
         });
     });
+
+    MiniTest::Case("SoftFx", [](TestCase &tc)
+                   {
+        // Session 30: SOFTFX_S.IRX mode 6 (sub_1488) - Weezer's two-tap flanger. 'k' [2] dry,
+        // [3] feedback, [4]/[6] tap delays in samples, [5]/[7] tap gains (low halves), all 3.13.
+        const auto frame = [](const std::vector<int16_t> &out, size_t i, size_t side) {
+            return static_cast<int32_t>(out[i * 2u + side]);
+        };
+        tc.Run("mode 6: dry, then each tap at its delay; both sides the same", [frame](TestCase &t)
+               {
+            std::vector<int16_t> in(512, 0);
+            in[0] = in[1] = 8000; // L/2 + R/2 = 8000
+            const int32_t none[16] = {};
+            const int32_t k[16] = {0, 0, 4096, 0, 10, 8192, 20, 4096};
+            const std::vector<int16_t> out = PS2AudioMixer::softFxForTest(6u, none, k, in, 1u);
+            t.Equals(frame(out, 0, 0), 4000, "dry x 0.5");
+            t.Equals(frame(out, 0, 1), 4000, "right = left");
+            t.Equals(frame(out, 10, 0), 8000, "tap 1: 10 samples back x 1.0");
+            t.Equals(frame(out, 20, 0), 4000, "tap 2: 20 samples back x 0.5");
+            t.Equals(frame(out, 5, 0), 0, "nothing in between");
+        });
+        tc.Run("mode 6: the taps x feedback go back into the line", [frame](TestCase &t)
+               {
+            std::vector<int16_t> in(512, 0);
+            in[0] = in[1] = 8000;
+            const int32_t none[16] = {};
+            const int32_t k[16] = {0, 0, 4096, 4096, 10, 8192, 20, 4096};
+            const std::vector<int16_t> out = PS2AudioMixer::softFxForTest(6u, none, k, in, 1u);
+            // line[10] = 8000 x 0.5 = 4000 -> out[20] = 4000 (tap 1) + 8000 x 0.5 (tap 2);
+            // line[20] = (4000 + 4000) x 0.5 -> out[30] = 4000 + 4000 x 0.5.
+            t.Equals(frame(out, 20, 0), 8000, "fed back once");
+            t.Equals(frame(out, 30, 0), 6000, "fed back twice");
+        });
+        tc.Run("mode 6: a sum wraps to 16 bits before the +-16383 clamp; halves round towards zero", [frame](TestCase &t)
+               {
+            std::vector<int16_t> in(512, 0);
+            in[0] = in[1] = 16000;   // mono 16000; x 16383 >> 13 = 31998, + tap 16000 wraps negative
+            in[2] = in[3] = -3;      // (-3 + 1) >> 1 twice = -2
+            const int32_t none[16] = {};
+            const int32_t k[16] = {0, 0, 16383, 0, 0, 8192, 0, 0};
+            const std::vector<int16_t> out = PS2AudioMixer::softFxForTest(6u, none, k, in, 1u);
+            t.Equals(frame(out, 0, 0), -16383, "31998 + 16000 -> -17538 -> clamped low");
+            const int32_t unity[16] = {0, 0, 8192, 0, 300, 0, 300, 0};
+            const std::vector<int16_t> half = PS2AudioMixer::softFxForTest(6u, none, unity, in, 1u);
+            t.Equals(frame(half, 1, 0), -2, "-3/2 + -3/2 = -1 + -1");
+        });
+        tc.Run("mode 6: a tap reaches into the previous blocks", [frame](TestCase &t)
+               {
+            std::vector<int16_t> in(1024, 0);
+            in[200] = in[201] = 6000; // frame 100
+            const int32_t none[16] = {};
+            const int32_t k[16] = {0, 0, 0, 0, 300, 8192, 0, 0};
+            const std::vector<int16_t> out = PS2AudioMixer::softFxForTest(6u, none, k, in, 2u);
+            t.Equals(frame(out, 400, 0), 6000, "frame 100 + 300, in the second block");
+        });
+        tc.Run("the filter modes run on the 'k' before the latest", [frame](TestCase &t)
+               {
+            std::vector<int16_t> in(512, 0);
+            for (size_t i = 0; i < in.size(); i += 2)
+                in[i] = in[i + 1] = static_cast<int16_t>(i % 64 < 32 ? 8000 : -8000);
+            const int32_t none[16] = {};
+            const int32_t filter[16] = {0, 0, 4168, 7139, 0, 0, 0, 0, 0, 0, 4168, 7139};
+            const std::vector<int16_t> previousZero = PS2AudioMixer::softFxForTest(7u, none, filter, in, 1u);
+            const std::vector<int16_t> previousSet = PS2AudioMixer::softFxForTest(7u, filter, none, in, 1u);
+            int32_t peakZero = 0, peakSet = 0;
+            for (size_t i = 0; i < 256u; ++i)
+            {
+                peakZero = std::max(peakZero, std::abs(frame(previousZero, i, 0)));
+                peakSet = std::max(peakSet, std::abs(frame(previousSet, i, 1)));
+            }
+            t.Equals(peakZero, 0, "cutoff 0 in the previous 'k': silent");
+            t.IsTrue(peakSet > 1000, "the previous 'k' set: it passes");
+        });
+    });
 }

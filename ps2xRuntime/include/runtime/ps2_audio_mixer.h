@@ -27,6 +27,7 @@
 #include <atomic>
 #include <mutex>
 #include <cstdint>
+#include <vector>
 
 #include "runtime/ps2_spu2_reverb.h"
 
@@ -131,12 +132,15 @@ public:
     // SOFTFX_S.IRX's DSP (session 20, the synth Freestyle). softFX reads core 0's WET voice mix
     // out of sound RAM 256 samples at a time (IRQ + sceSdBlockTrans read of words 0x1400-0x17FF),
     // processes it by mode ('j') and writes it into core 0's AutoDMA input (0x4000) - heard at
-    // BVOL ('o') through MMIX's input bits ('m'). Modes 2/5/7: a resonant 2-pole filter
-    // (sub_291C); 9: the same, clipped (sub_2A58); 0 or stopped: silence (sub_1DDC). 1 is the .str
-    // stream (ps2_stream_audio); 3/4/6/8 are not modelled (silence). 'k' sends the filter's
-    // cutoff/resonance per side (3.13); softFX uses the PREVIOUS 'k' (sub_11C8 keeps old values).
+    // BVOL ('o') through MMIX's input bits ('m'). The mode is the song's bus_1 filter type
+    // (EE sub_27B7A8). Modes 2/5/7: a resonant 2-pole filter (sub_291C); 9: the same, clipped
+    // (sub_2A58); 6: a mono two-tap flanger with feedback (sub_1488, Weezer's - session 30); 0 or
+    // stopped: silence (sub_1DDC). 1 is the .str stream (ps2_stream_audio); 3/4/8 are not modelled
+    // (silence; no song uses them). 'k' = 16 dwords, sent every frame: the filter reads [2]/[3]
+    // (left) and [10]/[11] (right) of the PREVIOUS 'k' (sub_11C8 keeps the old values), the flanger
+    // [2]..[7] of the latest.
     void setSoftFx(uint32_t mode, bool running);
-    void setSoftFxParams(int32_t cutoffLeft, int32_t resonanceLeft, int32_t cutoffRight, int32_t resonanceRight);
+    void setSoftFxParams(const int32_t (&k)[16]);
     // PS2X_SPU2_FX=0: no effects and every voice dry, as before session 20.
     bool effectsEnabled() const { return m_effectsEnabled; }
 
@@ -185,7 +189,7 @@ public:
         // Peak |level| per SPU2 stage since the last call (#184): core 0 voices dry / wet, core 1
         // voices dry / wet (before each core's 16-bit clamp), core 0's output, the two effect
         // returns, the final sum (before the clamp).
-        float stagePeak[8] = {};
+        float stagePeak[9] = {};
     };
     OutputTiming takeOutputTiming();
 
@@ -197,6 +201,10 @@ public:
     // Test hook (ps2x_tests): render `frames` stereo frames into `out` without a device, as the
     // callback would. Only valid while the mixer is not running.
     void renderForTest(int16_t *out, uint32_t frames);
+    // Test hook: softFX's DSP alone - `blocks` x 256 stereo frames through `mode` with one 'k' sent
+    // before the first block (and `kBefore` before that), out the processed frames in order.
+    static std::vector<int16_t> softFxForTest(uint32_t mode, const int32_t (&kBefore)[16], const int32_t (&k)[16],
+                                              const std::vector<int16_t> &in, uint32_t blocks);
     // Test hook: reset every voice and register to the power-on state, and enable the command
     // path without a device (so noteOn etc. queue commands for renderForTest).
     void resetForTest();
@@ -275,7 +283,7 @@ private:
         int16_t effectLeft = 0;       // EffectVolume
         int16_t effectRight = 0;
         uint16_t mixSwitches = 0;     // MixSwitches
-        int32_t softFx[4] = {};       // SoftFx: mode, running; SoftFxParams: f/q L, f/q R
+        int32_t softFx[16] = {};      // SoftFx: mode, running; SoftFxParams: the 'k' dwords
     };
 
     // softFX's stage (audio thread): the block it is filling from core 0's wet voices, and what it
@@ -284,9 +292,10 @@ private:
     {
         uint32_t mode = 0;
         bool running = false;
-        int32_t coef[4] = {};    // in use: f L, q L, f R, q R (0 until two 'k's, as the IRX's BSS)
-        int32_t pending[4] = {};
+        int32_t k[16] = {};      // the latest 'k' (0 until the first, as the IRX's BSS)
+        int32_t kPrev[16] = {};  // the one before it
         int16_t state[2][3] = {};  // per side: d, y, prev (sub_291C's word_533C/533A/533E ...)
+        int16_t line[2304] = {};   // mode 6: 2048 samples of history + this block (unk_5348)
         int16_t in[256][2] = {};
         uint32_t inCount = 0;
         int16_t out[1024][2] = {};
@@ -365,7 +374,7 @@ private:
     std::atomic<int64_t> m_timingDeficitMaxQ{INT64_MIN};
     std::atomic<uint32_t> m_timingMinFrames{UINT32_MAX};
     std::atomic<uint32_t> m_timingMaxFrames{0};
-    std::atomic<float> m_stagePeak[8] = {};
+    std::atomic<float> m_stagePeak[9] = {};
     std::atomic<uint32_t> m_timingMaxApplied{0};
     std::atomic<uint32_t> m_timingMaxPending{0};
     std::atomic<uint32_t> m_timingMaxSegments{0};

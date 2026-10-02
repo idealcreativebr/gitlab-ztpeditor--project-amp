@@ -2290,9 +2290,9 @@ namespace ps2xgfx
                 if (mixer.effectsEnabled())
                     std::fprintf(stderr,
                                  "[audio-out] peaks: core0 dry %.0f wet %.0f | core1 dry %.0f wet %.0f | core0 out %.0f "
-                                 "fx0 %.0f fx1 %.0f | final %.0f\n",
+                                 "fx0 %.0f fx1 %.0f softfx %.0f | final %.0f\n",
                                  out.stagePeak[0], out.stagePeak[1], out.stagePeak[2], out.stagePeak[3], out.stagePeak[4],
-                                 out.stagePeak[5], out.stagePeak[6], out.stagePeak[7]);
+                                 out.stagePeak[5], out.stagePeak[6], out.stagePeak[8], out.stagePeak[7]);
                 const HarmonixSynth::Stats synth = ps2HarmonixSynth().stats();
                 std::fprintf(stderr,
                              "[synth] banks=%u cmds=%llu midi=%llu on=%llu off=%llu voices=%llu "

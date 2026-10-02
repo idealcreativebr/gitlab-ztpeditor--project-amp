@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 
 #if !defined(PLATFORM_VITA)
 #include "raylib.h"
@@ -460,17 +461,13 @@ void PS2AudioMixer::setSoftFx(uint32_t mode, bool running)
     push(command);
 }
 
-void PS2AudioMixer::setSoftFxParams(int32_t cutoffLeft, int32_t resonanceLeft, int32_t cutoffRight,
-                                    int32_t resonanceRight)
+void PS2AudioMixer::setSoftFxParams(const int32_t (&k)[16])
 {
     if (!m_running.load(std::memory_order_acquire))
         return;
     Command command;
     command.kind = CommandKind::SoftFxParams;
-    command.softFx[0] = cutoffLeft;
-    command.softFx[1] = resonanceLeft;
-    command.softFx[2] = cutoffRight;
-    command.softFx[3] = resonanceRight;
+    std::memcpy(command.softFx, k, sizeof(command.softFx));
     push(command);
 }
 
@@ -492,7 +489,47 @@ void PS2AudioMixer::SoftFxStage::process()
 {
     int16_t block[256][2];
     const bool filter = running && (mode == 2u || mode == 5u || mode == 7u || mode == 9u);
-    if (!filter)
+    static const bool s_flanger = []()
+    {
+        const char *value = std::getenv("PS2X_SOFTFX_MODE6"); // 0 = silent, as before session 30
+        return value == nullptr || *value != '0';
+    }();
+    if (running && mode == 6u && s_flanger)
+    {
+        // sub_1488 (session 30; Weezer's bus_1 "taps", the guitar Freestyle's chorus): the line
+        // moves on a block, the left input is copied in, then per sample L/2 + R/2 (each halved
+        // towards zero) replaces it; out = mono x k[2] >> 13 plus two taps - the line k[4] / k[6]
+        // samples back x the low half of k[5] / k[7] >> 13 - each sum wrapped to 16 bits and
+        // clamped to +-16383; the taps x k[3] >> 13 (summed, wrapped, clamped the same way) are
+        // fed back into the current sample. One output, the same on both sides.
+        const auto clamp14 = [](int32_t v) -> int16_t
+        { return static_cast<int16_t>(v < -16383 ? -16383 : (v >= 0x4000 ? 0x3FFF : v)); };
+        std::memmove(line, line + 256, 2048u * sizeof(int16_t));
+        for (uint32_t i = 0; i < 256u; ++i)
+            line[2048u + i] = in[i][0];
+        const int16_t dry = static_cast<int16_t>(k[2]);
+        const int16_t feedback = static_cast<int16_t>(k[3]);
+        for (uint32_t i = 0; i < 256u; ++i)
+        {
+            const int32_t l = in[i][0], r = in[i][1];
+            const int16_t mono = static_cast<int16_t>(((l + (l < 0 ? 1 : 0)) >> 1) + ((r + (r < 0 ? 1 : 0)) >> 1));
+            line[2048u + i] = mono;
+            int16_t outValue = static_cast<int16_t>(mulLo(mono, dry) >> 13);
+            int16_t fed = 0;
+            for (uint32_t j = 0; j < 2u; ++j)
+            {
+                // The IRX reads wherever the delay points; the game keeps it inside the history.
+                const int64_t at = 2048 + static_cast<int64_t>(i) - static_cast<int64_t>(k[4u + 2u * j]);
+                const int16_t sample = at >= 0 && at < 2304 ? line[at] : static_cast<int16_t>(0);
+                const int16_t tap = static_cast<int16_t>(mulLo(sample, static_cast<int16_t>(k[5u + 2u * j])) >> 13);
+                outValue = clamp14(static_cast<int16_t>(tap + outValue));
+                fed = clamp14(static_cast<int16_t>(fed + (mulLo(tap, feedback) >> 13)));
+            }
+            block[i][0] = block[i][1] = outValue;
+            line[2048u + i] = clamp14(static_cast<int16_t>(fed + line[2048u + i]));
+        }
+    }
+    else if (!filter)
     {
         std::memset(block, 0, sizeof(block)); // sub_1DDC
     }
@@ -504,8 +541,8 @@ void PS2AudioMixer::SoftFxStage::process()
         // mode 9 then clips anything at or above 5729 to +-0x3FFF (the stored state is not clipped).
         for (uint32_t side = 0; side < 2u; ++side)
         {
-            const int32_t f = coef[side * 2u];
-            const int32_t q = coef[side * 2u + 1u];
+            const int32_t f = kPrev[side * 8u + 2u];
+            const int32_t q = kPrev[side * 8u + 3u];
             int32_t d = state[side][0];
             int32_t y = state[side][1];
             int16_t prev = state[side][2];
@@ -832,12 +869,9 @@ void PS2AudioMixer::apply(const Command &command)
         m_softFx.running = command.softFx[1] != 0;
         break;
     case CommandKind::SoftFxParams:
-        // sub_11C8: the filter keeps running on the parameters of the 'k' BEFORE this one.
-        for (uint32_t i = 0; i < 4u; ++i)
-        {
-            m_softFx.coef[i] = m_softFx.pending[i];
-            m_softFx.pending[i] = command.softFx[i];
-        }
+        // sub_11C8: the old values move aside (the filter keeps running on them), the new ones in.
+        std::memcpy(m_softFx.kPrev, m_softFx.k, sizeof(m_softFx.k));
+        std::memcpy(m_softFx.k, command.softFx, sizeof(m_softFx.k));
         break;
     }
 }
@@ -1176,7 +1210,7 @@ PS2AudioMixer::OutputTiming PS2AudioMixer::takeOutputTiming()
         timing.deficitMinMs = static_cast<double>(lo) * msPerQ;
         timing.deficitMaxMs = static_cast<double>(hi) * msPerQ;
     }
-    for (uint32_t i = 0; i < 8u; ++i)
+    for (uint32_t i = 0; i < 9u; ++i)
         timing.stagePeak[i] = m_stagePeak[i].exchange(0.0f, std::memory_order_relaxed);
     timing.maxApplied = m_timingMaxApplied.exchange(0u, std::memory_order_relaxed);
     timing.maxPending = m_timingMaxPending.exchange(0u, std::memory_order_relaxed);
@@ -1278,7 +1312,7 @@ void PS2AudioMixer::renderSegment(int16_t *out, uint32_t frames, uint64_t firstF
         const uint16_t mmix0 = m_mmix[0];
         const uint16_t mmix1 = m_mmix[1];
         auto gate = [](uint16_t mmix, uint16_t bit, int32_t value) { return (mmix & bit) != 0u ? value : 0; };
-        float stagePeak[8] = {};
+        float stagePeak[9] = {};
         auto note = [&](uint32_t stage, int32_t a, int32_t b)
         {
             const float v = static_cast<float>(std::max(std::abs(a), std::abs(b)));
@@ -1311,6 +1345,7 @@ void PS2AudioMixer::renderSegment(int16_t *out, uint32_t frames, uint64_t firstF
                 }
                 const int16_t *processed = sfx.out[sfx.outRead & 1023u];
                 ++sfx.outRead;
+                note(8u, processed[0], processed[1]);
                 sampleL += processed[0];
                 sampleR += processed[1];
             }
@@ -1358,7 +1393,7 @@ void PS2AudioMixer::renderSegment(int16_t *out, uint32_t frames, uint64_t firstF
                 out[(done + frame) * 2u + side] = static_cast<int16_t>(clamp16((clamp16(value) * m_masterVol[1][side]) >> 15));
             }
         }
-        for (uint32_t i = 0; i < 8u; ++i)
+        for (uint32_t i = 0; i < 9u; ++i)
             atomicMax(m_stagePeak[i], stagePeak[i]);
         done += count;
     }
@@ -1495,4 +1530,33 @@ void PS2AudioMixer::resetForTest()
 void PS2AudioMixer::renderForTest(int16_t *out, uint32_t frames)
 {
     mix(out, frames);
+}
+
+std::vector<int16_t> PS2AudioMixer::softFxForTest(uint32_t mode, const int32_t (&kBefore)[16], const int32_t (&k)[16],
+                                                  const std::vector<int16_t> &in, uint32_t blocks)
+{
+    std::unique_ptr<SoftFxStage> stage(new SoftFxStage());
+    stage->mode = mode;
+    stage->running = true;
+    std::memcpy(stage->kPrev, kBefore, sizeof(stage->kPrev));
+    std::memcpy(stage->k, k, sizeof(stage->k));
+    std::vector<int16_t> out;
+    out.reserve(static_cast<size_t>(blocks) * 512u);
+    for (uint32_t b = 0; b < blocks; ++b)
+    {
+        for (uint32_t i = 0; i < 256u; ++i)
+            for (uint32_t side = 0; side < 2u; ++side)
+            {
+                const size_t at = (static_cast<size_t>(b) * 256u + i) * 2u + side;
+                stage->in[i][side] = at < in.size() ? in[at] : static_cast<int16_t>(0);
+            }
+        const uint32_t first = stage->outWrite;
+        stage->process();
+        for (uint32_t i = 0; i < 256u; ++i)
+        {
+            out.push_back(stage->out[(first + i) & 1023u][0]);
+            out.push_back(stage->out[(first + i) & 1023u][1]);
+        }
+    }
+    return out;
 }

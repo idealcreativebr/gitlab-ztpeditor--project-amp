@@ -334,12 +334,13 @@ namespace
             return;
         case 'k':
         {
-            // sub_11C8: two sets of eight dwords; the filter reads [2]/[3] of each (left, right).
+            // sub_11C8: two sets of eight dwords; the filter reads [2]/[3] of each (left, right),
+            // mode 6's flanger [2]..[7] of the first.
             if (size < 64u)
                 return;
             int32_t v[16];
             std::memcpy(v, data, sizeof(v));
-            ps2AudioMixer().setSoftFxParams(v[2], v[3], v[10], v[11]);
+            ps2AudioMixer().setSoftFxParams(v);
             return;
         }
         case 'm':

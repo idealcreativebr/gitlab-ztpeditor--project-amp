@@ -208,6 +208,9 @@ void ps2CheatsOnVBlank(uint8_t *rdram)
                 write32(rdram, 0x43B020u + 0x64u, 1u);
                 s_blurDone = true;
             }
+            // pupcodes: the Power-up codes cheat on, so a scripted D-pad code fires a power-up.
+            if (s_test.find("pupcodes") != std::string::npos && read32(rdram, defs()[3].address) == 0u)
+                write32(rdram, defs()[3].address, 1u);
             if (s_test.find("unlock") != std::string::npos)
             {
                 const uint32_t game = read32(rdram, 0x440D44u) & 0x01FFFFFFu;
