@@ -6,6 +6,7 @@
 
 #include "runtime/gs/gs_gpu_backend.h"
 #include "runtime/ps2_perf_report.h"
+#include "runtime/ps2_capture.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_types.h"
 #include "runtime/ps2_gfx_census.h" // TEMP diag: the [gfx] prims counter
@@ -813,6 +814,8 @@ struct GSGpuBackend::Impl
     uint64_t uploadsSparedWriteback = 0;
 
     GpuStats stats;
+    // Session 32: what reportStats has reset so far - the capture reads running totals.
+    GpuStats statsTotal;
     std::chrono::steady_clock::time_point lastStatsReport = std::chrono::steady_clock::now();
 
     // ======================================================================================
@@ -912,6 +915,59 @@ struct GSGpuBackend::Impl
         perfreport::setGpu(reinterpret_cast<const char *>(glGetString(GL_VENDOR)),
                            reinterpret_cast<const char *>(glGetString(GL_RENDERER)),
                            reinterpret_cast<const char *>(glGetString(GL_VERSION)));
+        if (capture::enabled())
+        {
+            // Session 32: the GPU's own memory figures (NVIDIA / AMD extensions) and a few
+            // extensions, once - a glGet can wait for a threaded driver, never per frame.
+            std::string extras;
+            GLint extensionCount = 0;
+            glGetIntegerv(GL_NUM_EXTENSIONS, &extensionCount);
+            bool nvx = false, ati = false;
+            std::string listed;
+            for (GLint i = 0; i < extensionCount && glad_glGetStringi != nullptr; ++i)
+            {
+                const char *name = reinterpret_cast<const char *>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+                if (name == nullptr)
+                    continue;
+                nvx = nvx || std::strcmp(name, "GL_NVX_gpu_memory_info") == 0;
+                ati = ati || std::strcmp(name, "GL_ATI_meminfo") == 0;
+                for (const char *wanted : {"GL_ARB_buffer_storage", "GL_ARB_texture_barrier", "GL_ARB_clip_control",
+                                           "GL_ARB_sparse_texture", "GL_KHR_debug", "GL_ARB_timer_query"})
+                    if (std::strcmp(name, wanted) == 0)
+                        listed += std::string(listed.empty() ? "" : " ") + name;
+            }
+            extras += "Extensions: " + std::to_string(extensionCount) + " (" + listed + ")\n";
+            if (nvx)
+            {
+                GLint dedicated = 0, total = 0, available = 0, evictions = 0, evicted = 0;
+                glGetIntegerv(0x9047, &dedicated); // GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX (KB)
+                glGetIntegerv(0x9048, &total);     // ..._TOTAL_AVAILABLE_MEMORY_NVX
+                glGetIntegerv(0x9049, &available); // ..._CURRENT_AVAILABLE_VIDMEM_NVX
+                glGetIntegerv(0x904A, &evictions); // ..._EVICTION_COUNT_NVX
+                glGetIntegerv(0x904B, &evicted);   // ..._EVICTED_MEMORY_NVX
+                char line[256];
+                std::snprintf(line, sizeof(line),
+                              "NVIDIA memory: dedicated %d MB, total available %d MB, free now %d MB, evictions %d (%d MB)\n",
+                              dedicated / 1024, total / 1024, available / 1024, evictions, evicted / 1024);
+                extras += line;
+            }
+            if (ati)
+            {
+                GLint texture[4] = {};
+                glGetIntegerv(0x87FC, texture); // TEXTURE_FREE_MEMORY_ATI (KB)
+                char line[160];
+                std::snprintf(line, sizeof(line), "AMD memory: %d MB free for textures (largest block %d MB)\n",
+                              texture[0] / 1024, texture[1] / 1024);
+                extras += line;
+            }
+            while (glGetError() != GL_NO_ERROR)
+            {
+            }
+            capture::noteGl(reinterpret_cast<const char *>(glGetString(GL_VENDOR)),
+                            reinterpret_cast<const char *>(glGetString(GL_RENDERER)),
+                            reinterpret_cast<const char *>(glGetString(GL_VERSION)),
+                            reinterpret_cast<const char *>(glGetString(GL_SHADING_LANGUAGE_VERSION)), extras);
+        }
         return true;
     }
 
@@ -3199,6 +3255,37 @@ struct GSGpuBackend::Impl
         return s_dump;
     }
 
+    void addToTotals()
+    {
+        statsTotal.drawCalls += stats.drawCalls;
+        statsTotal.prims += stats.prims;
+        statsTotal.texDecodes += stats.texDecodes;
+        statsTotal.texTexels += stats.texTexels;
+        statsTotal.writebacks += stats.writebacks;
+        statsTotal.targetUploads += stats.targetUploads;
+        statsTotal.seededInPlace += stats.seededInPlace;
+        statsTotal.transfers += stats.transfers;
+        statsTotal.uploads += stats.uploads;
+        statsTotal.syncWaits += stats.syncWaits;
+        statsTotal.staleRefreshes += stats.staleRefreshes;
+        statsTotal.execMs += stats.execMs;
+    }
+
+    // Session 32 (the performance capture): the running totals, main thread.
+    void captureTotals(uint64_t *out, size_t count, double &execMs) const
+    {
+        const uint64_t values[capture::GsCount] = {
+            statsTotal.drawCalls + stats.drawCalls,         statsTotal.prims + stats.prims,
+            statsTotal.texDecodes + stats.texDecodes,       statsTotal.texTexels + stats.texTexels,
+            statsTotal.writebacks + stats.writebacks,       statsTotal.targetUploads + stats.targetUploads,
+            statsTotal.seededInPlace + stats.seededInPlace, statsTotal.transfers + stats.transfers,
+            statsTotal.uploads + stats.uploads,             statsTotal.syncWaits + stats.syncWaits,
+            statsTotal.staleRefreshes + stats.staleRefreshes};
+        for (size_t i = 0; i < count && i < static_cast<size_t>(capture::GsCount); ++i)
+            out[i] = values[i];
+        execMs = statsTotal.execMs + stats.execMs;
+    }
+
     void reportStats()
     {
         if (!gpuStatsOn())
@@ -3234,6 +3321,7 @@ struct GSGpuBackend::Impl
                      (unsigned long long)stats.wbBy[8], (unsigned long long)stats.execCalls,
                      (unsigned long long)stats.execEmpty, stats.execEmptyMs, stats.execMaxMs);
         perfreport::addReadbacks(stats.writebacks, stats.writebackPixels, stats.syncWaits);
+        addToTotals();
         stats = GpuStats{};
     }
 
@@ -3622,6 +3710,8 @@ namespace
     constexpr int kGpuTimerRing = 8;
     GLuint g_gpuTimerQueries[kGpuTimerRing] = {};
     bool g_gpuTimerPending[kGpuTimerRing] = {};
+    uint64_t g_gpuTimerSlotSerial[kGpuTimerRing] = {}; // session 32: the host frame each one measured
+    uint64_t g_gpuTimerSerial = 0;                    // host frames begun
     int g_gpuTimerNext = 0;
     bool g_gpuTimerOpen = false;
     uint32_t g_gpuTimerFrames = 0, g_gpuTimerOver16 = 0, g_gpuTimerOver33 = 0;
@@ -3629,8 +3719,14 @@ namespace
     std::chrono::steady_clock::time_point g_gpuTimerWindow = std::chrono::steady_clock::now();
 }
 
+uint64_t GSGpuBackendGpuTimerSerial()
+{
+    return g_gpuTimerSerial;
+}
+
 void GSGpuBackendGpuTimerBegin()
 {
+    ++g_gpuTimerSerial;
     gpuprof::frame();
     if (!gpuTimerEnabled() || glad_glGenQueries == nullptr || g_gpuTimerOpen)
         return;
@@ -3650,6 +3746,7 @@ void GSGpuBackendGpuTimerBegin()
         glGetQueryObjectui64v(g_gpuTimerQueries[slot], GL_QUERY_RESULT, &ns);
         g_gpuTimerPending[slot] = false;
         const double ms = static_cast<double>(ns) / 1.0e6;
+        capture::gpuTime(g_gpuTimerSlotSerial[slot], ms);
         ++g_gpuTimerFrames;
         g_gpuTimerSumMs += ms;
         g_gpuTimerMaxMs = std::max(g_gpuTimerMaxMs, ms);
@@ -3672,6 +3769,7 @@ void GSGpuBackendGpuTimerBegin()
     if (g_gpuTimerPending[g_gpuTimerNext])
         return; // ring full (the GPU is 8 frames behind): skip this frame's measurement
     glBeginQuery(GL_TIME_ELAPSED, g_gpuTimerQueries[g_gpuTimerNext]);
+    g_gpuTimerSlotSerial[g_gpuTimerNext] = g_gpuTimerSerial;
     g_gpuTimerOpen = true;
 }
 
@@ -3864,6 +3962,21 @@ void GSGpuBackendPumpMainThread()
 {
     if (GSGpuBackend *backend = g_activeGpuBackend.load())
         backend->PumpMainThread();
+}
+
+void GSGpuBackend::CaptureTotals(uint64_t *out, size_t count, double &execMs) const
+{
+    m_impl->captureTotals(out, count, execMs);
+}
+
+void GSGpuBackendCaptureTotals(uint64_t *out, size_t count, double &execMs)
+{
+    execMs = 0.0;
+    if (GSGpuBackend *backend = g_activeGpuBackend.load())
+        backend->CaptureTotals(out, count, execMs);
+    else
+        for (size_t i = 0; i < count; ++i)
+            out[i] = 0u;
 }
 
 // gs_frontend.cpp's lockStateFromHost: brackets a BLOCKING acquisition of GS::m_stateMutex on the

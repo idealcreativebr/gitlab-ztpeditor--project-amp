@@ -414,6 +414,7 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_disc.cpp
     src/lib/ps2_save_import.cpp
     src/lib/ps2_perf_report.cpp
+    src/lib/ps2_capture.cpp
     src/lib/ps2_latency.cpp
     src/lib/ps2_audio_wasapi.cpp
     src/lib/ps2_host_menu_state.cpp

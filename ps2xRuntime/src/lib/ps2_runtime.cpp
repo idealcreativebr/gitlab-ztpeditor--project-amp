@@ -1,6 +1,7 @@
 #include "ps2_runtime.h"
 #include "runtime/ps2_gfx_census.h" // TEMP diag
 #include "runtime/ps2_perf_report.h"
+#include "runtime/ps2_capture.h"
 #include "runtime/ps2_latency.h"
 #include "runtime/ps2_host_menu.h"
 
@@ -689,6 +690,8 @@ namespace catchuptrace
                 swapEnd = 0, vblank = 0, refreshPhase = 0, refreshPeriod = 0;
         bool prevFenceSignaled = true;
         int64_t pumpMax = 0, pumpMaxStart = 0, waitMax = 0, waitMaxStart = 0; // longest pump / loop wait while waiting
+        int64_t pumpSum = 0; // session 32 (the capture): all of them
+        uint32_t pumps = 0;
     };
     Frame g_ring[16];
     unsigned g_next = 0;
@@ -711,6 +714,11 @@ namespace catchuptrace
     }
     void timed(int64_t start, int64_t end, bool pump)
     {
+        if (pump)
+        {
+            g_cur.pumpSum += end - start;
+            ++g_cur.pumps;
+        }
         int64_t &mx = pump ? g_cur.pumpMax : g_cur.waitMax;
         int64_t &at = pump ? g_cur.pumpMaxStart : g_cur.waitMaxStart;
         if (end - start > mx)
@@ -748,6 +756,35 @@ namespace catchuptrace
                          ms(f.waitMaxStart));
         }
     }
+}
+
+// Session 32: the performance capture's record of this host frame (runtime/ps2_capture.h) - the
+// catch-up trace's timeline (--capture turns it on) plus the GPU backend's counters.
+static void captureFrame(bool skipped)
+{
+    if (!capture::enabled())
+        return;
+    const catchuptrace::Frame &c = catchuptrace::g_cur;
+    capture::Frame f;
+    f.serial = GSGpuBackendGpuTimerSerial();
+    f.tick = c.tick;
+    f.loopTop = c.loopTop;
+    f.tickSeen = c.tickSeen;
+    f.flip = c.flip;
+    f.stage0 = c.stage0;
+    f.uploaded = c.uploaded;
+    f.drawn = c.drawn;
+    f.fenceDone = c.fenceDone;
+    f.swapBegin = c.swapBegin;
+    f.swapEnd = c.swapEnd;
+    f.vblank = c.vblank;
+    f.pumpNs = c.pumpSum;
+    f.pumpMaxNs = c.pumpMax;
+    f.pumps = c.pumps;
+    f.prevFenceDone = c.prevFenceSignaled;
+    f.skipped = skipped;
+    GSGpuBackendCaptureTotals(f.gs, capture::GsCount, f.gsExecMs);
+    capture::frame(f);
 }
 
 // Session 28: the "Area" scaling filter - a box filter over the exact footprint of each screen pixel
@@ -3903,6 +3940,7 @@ void PS2Runtime::run()
     ps2_stubs::resetAudioStubState();
     ps2_stubs::resetMpegStubState();
     initializeEeKernelState(m_memory.getRDRAM());
+    capture::setGuestRam(m_memory.getRDRAM()); // session 32: the song being played, for the capture
     m_cpuContext.r[4] = _mm_setzero_si128();
     m_cpuContext.r[5] = _mm_setzero_si128();
     m_cpuContext.r[29] = _mm_set_epi64x(0, static_cast<int64_t>(PS2_RAM_SIZE - 0x10u));
@@ -4085,7 +4123,10 @@ void PS2Runtime::run()
                     break;
                 }
                 frameDoneProbe();
+                const int64_t p0 = catchuptrace::on() ? latency::nowNs() : 0;
                 GSGpuBackendPumpMainThread();
+                if (catchuptrace::on())
+                    catchuptrace::timed(p0, latency::nowNs(), true);
                 hostLoopWait(frameDoneProbeWaitNs(1000000)); // woken by the flip
             }
             latency::stage(0);
@@ -4212,6 +4253,7 @@ void PS2Runtime::run()
                             s_recoveries[i] = s_recoveries[i - 1];
                         s_recoveries[0] = now;
                         std::fprintf(stderr, "[present] frame queue a refresh behind - one frame not shown to catch up\n");
+                        captureFrame(true);
                         catchuptrace::commit();
                         catchuptrace::dump("catch-up");
                         continue;
@@ -4275,6 +4317,36 @@ void PS2Runtime::run()
         if (areaShader != nullptr)
             EndShaderMode();
         ps2KeyboardDrawOverlay(screenWidth, screenHeight);
+        if (capture::enabled())
+        {
+            // Session 32: F9 = "a stutter just now" in the capture; a note says the capture is on.
+            // PS2X_CAPTURE_MARK_AT=<s>,... (tests): F9 at those times.
+            static std::vector<double> s_markAt = []()
+            {
+                std::vector<double> times;
+                if (const char *value = std::getenv("PS2X_CAPTURE_MARK_AT"))
+                    for (const char *p = value; *p != 0;)
+                    {
+                        times.push_back(std::atof(p));
+                        const char *comma = std::strchr(p, ',');
+                        p = comma != nullptr ? comma + 1 : p + std::strlen(p);
+                    }
+                return times;
+            }();
+            const bool markTest = !s_markAt.empty() && GetTime() >= s_markAt.front();
+            if (markTest)
+                s_markAt.erase(s_markAt.begin());
+            if (IsKeyPressed(KEY_F9) || markTest)
+                capture::mark();
+            if (const char *note = capture::overlayText())
+            {
+                const int size = std::max(16, GetRenderHeight() / 45);
+                const int width = MeasureText(note, size);
+                const int x = static_cast<int>(screenWidth) - width - 24;
+                DrawRectangle(x - 10, 8, width + 20, size + 12, Color{0, 0, 0, 180});
+                DrawText(note, x, 14, size, Color{255, 200, 90, 255});
+            }
+        }
         if (ps2disc::Disc *disc = ps2disc::current(); disc != nullptr && disc->waitingForMedia())
         {
             // Session 22: a drive that cannot read (the disc was taken out, or is dirty) - the game
@@ -4424,6 +4496,7 @@ void PS2Runtime::run()
         }
         EndDrawing();
         catchuptrace::g_cur.swapEnd = latency::nowNs();
+        captureFrame(false);
         catchuptrace::commit();
         {
             const int64_t swapEnd = latency::nowNs();

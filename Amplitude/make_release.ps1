@@ -21,8 +21,9 @@ $name = "Project-Amp"
 $dest = Join-Path $Out $name
 if ($Version -notmatch '^\d+(\.\d+){0,3}$') { throw "-Version must be numbers (e.g. 1.0.0); put RC2 and the like in -Label" }
 $fileVersion = if ($Label) { "$Version-$Label" } else { $Version }
-# A userdata folder here may hold someone's saves (the package is playable in place): kept, never packed.
-if (Test-Path $dest) { Get-ChildItem $dest | Where-Object Name -ne "userdata" | Remove-Item -Recurse -Force }
+# A userdata folder here may hold someone's saves (the package is playable in place), a captures
+# folder someone's performance captures: both kept, never packed.
+if (Test-Path $dest) { Get-ChildItem $dest | Where-Object { $_.Name -ne "userdata" -and $_.Name -ne "captures" } | Remove-Item -Recurse -Force }
 New-Item -ItemType Directory -Force $dest | Out-Null
 
 function Get-Dependents([string]$file) {
@@ -58,6 +59,7 @@ while ($queue.Count -gt 0) {
 
 Copy-Item (Join-Path $release "README.txt") $dest
 Copy-Item (Join-Path $release "Diagnostics.bat") $dest
+Copy-Item (Join-Path $release "Capture Performance.bat") $dest # session 32: the performance capture
 Copy-Item (Join-Path $release "licenses") (Join-Path $dest "licenses") -Recurse
 $notices = [System.IO.File]::ReadAllText((Join-Path $release "THIRD_PARTY_NOTICES.txt"))
 if (-not $SourceUrl) {
@@ -69,7 +71,8 @@ if (-not $SourceUrl) {
 [System.IO.File]::WriteAllText((Join-Path $dest "THIRD_PARTY_NOTICES.txt"), $notices.Replace("`r`n", "`n").Replace("`n", "`r`n"))
 New-Item -ItemType Directory -Force (Join-Path $dest "userdata") | Out-Null
 
-$files = Get-ChildItem $dest -File -Recurse | Where-Object { $_.FullName -notlike (Join-Path $dest "userdata\*") }
+$files = Get-ChildItem $dest -File -Recurse | Where-Object { $_.FullName -notlike (Join-Path $dest "userdata\*") -and
+                                                             $_.FullName -notlike (Join-Path $dest "captures\*") }
 $files | Where-Object { $_.DirectoryName -eq $dest } | Sort-Object Name | ForEach-Object { "{0,-30} {1,12:N0}" -f $_.Name, $_.Length }
 "licenses\                      {0} files" -f ($files | Where-Object { $_.DirectoryName -ne $dest }).Count
 "package: $dest ({0:N1} MB)" -f (($files | Measure-Object -Property Length -Sum).Sum / 1MB)

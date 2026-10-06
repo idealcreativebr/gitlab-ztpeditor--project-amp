@@ -1,4 +1,5 @@
 #include "ps2_debug_panel.h"
+#include "runtime/ps2_capture.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "ps2_log.h"
@@ -2320,6 +2321,7 @@ void PS2DebugPanel::drawSettings()
                     if (ps2disc::relaunch("--import-saves"))
                     {
                         std::fprintf(stderr, "[saves] restarting to import saves\n");
+                        capture::finish();
                         std::fflush(nullptr);
                         std::_Exit(0);
                     }

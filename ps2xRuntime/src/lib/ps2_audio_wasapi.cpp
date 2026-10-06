@@ -2,6 +2,7 @@
 // This file must not include raylib (its names collide with <windows.h>).
 
 #include "runtime/ps2_audio_wasapi.h"
+#include "runtime/ps2_capture.h"
 
 #if defined(_WIN32)
 
@@ -651,6 +652,7 @@ namespace
 
     void threadMain(std::atomic<int> *result)
     {
+        capture::nameThisThread("AudioOut");
         const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         IMMDeviceEnumerator *enumerator = nullptr;
         Stream s;

@@ -64,6 +64,8 @@ public:
     bool PresentedTexture(uint32_t &glTexture, uint32_t &width, uint32_t &height) const;
     // Main thread, just after a present: top up the pool of ready-made textures (session 28).
     void AfterPresent();
+    // Session 32 (runtime/ps2_capture.h): the backend's running counters, main thread.
+    void CaptureTotals(uint64_t *out, size_t count, double &execMs) const;
 
     struct Impl;
 

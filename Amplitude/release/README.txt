@@ -86,6 +86,11 @@ IF IT RUNS SLOWLY
   play the part that runs badly for a minute or two - try the settings you want to compare, each
   gets its own line - then close the game and send project-amp-perf.txt (short) and
   project-amp.log from your saves folder.
+* Stutter or hitching: start "Capture Performance.bat", play the songs that hitch and press F9
+  right after you see a stutter, then close the game. The window packs everything into one .zip
+  in the "captures" folder next to ProjectAmp.exe - send that file. It holds this PC's hardware
+  and Windows settings, the timing of every frame, CPU / GPU / memory use once a second, the
+  game's log and the names of other programs that were busy while you played.
 
 
 ONLINE

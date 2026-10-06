@@ -1,4 +1,5 @@
 #include "runtime/ps2_perf_report.h"
+#include "runtime/ps2_capture.h"
 
 #include <algorithm>
 #include <chrono>
@@ -378,6 +379,7 @@ namespace perfreport
             return;
         s_committed = key;
         std::fprintf(stderr, "[settings] %s\n", key.c_str());
+        capture::config(key);
         if (!enabled())
             return;
         std::lock_guard<std::mutex> lock(g_mutex);

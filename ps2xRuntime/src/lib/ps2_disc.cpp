@@ -1,4 +1,5 @@
 #include "runtime/ps2_disc.h"
+#include "runtime/ps2_capture.h"
 
 #include <algorithm>
 #include <atomic>
@@ -218,6 +219,7 @@ namespace ps2disc
 
         void workerLoop()
         {
+            capture::nameThisThread("DiscReader");
 #if defined(_WIN32)
             // The drive read buffer: page-aligned, as some optical drivers insist.
             uint8_t *buffer = static_cast<uint8_t *>(
@@ -509,6 +511,19 @@ namespace ps2disc
     {
         if (size == 0u)
             return true;
+        // Session 32: how long each read takes, for the performance capture (a slow drive stalls
+        // whichever game thread asked).
+        struct Timed
+        {
+            size_t bytes;
+            std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+            ~Timed()
+            {
+                if (capture::enabled())
+                    capture::discRead(bytes, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                 std::chrono::steady_clock::now() - start).count());
+            }
+        } timed{size};
         Impl &d = *m_impl;
         const uint64_t end = d.sectors * kSectorSize;
         if (offset >= end)

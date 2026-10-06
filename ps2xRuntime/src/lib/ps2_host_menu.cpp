@@ -2,6 +2,7 @@
 // debug panel (it owns the ImGui context); the state the runtime needs is ps2_host_menu_state.cpp.
 
 #include "runtime/ps2_host_menu.h"
+#include "runtime/ps2_capture.h"
 #include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_host_gamepad.h"
 #include "runtime/ps2_audio_mixer.h"
@@ -931,6 +932,7 @@ namespace
                     if (ps2disc::relaunch("--import-saves"))
                     {
                         std::fprintf(stderr, "[saves] restarting to import saves\n");
+                        capture::finish();
                         std::fflush(nullptr);
                         std::_Exit(0);
                     }

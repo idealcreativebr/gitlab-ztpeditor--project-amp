@@ -20,6 +20,8 @@
 #include <vector>
 #include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_perf_report.h"
+#include "runtime/ps2_capture.h"
+#include <ctime>
 
 #if defined(_WIN32)
 // Laptops with two GPUs (session 22): the drivers run a program on the discrete NVIDIA / AMD GPU
@@ -136,6 +138,7 @@ namespace
                                        std::cerr << "[terminate] non-std exception" << std::endl;
                                    }
                                }
+                               capture::finish(); // session 32: the capture's files complete
                                std::abort(); });
     }
 
@@ -197,9 +200,13 @@ int main(int argc, char *argv[])
         // "--choose-disc" shows the disc choices even when a remembered disc is fine; "--import-saves"
         // opens the save import first (F2's "Import saves" restarts the game with it).
         // "--diagnostics" turns on the frame/GPU statistics and the pasteable summary (ps2_perf_report.h).
+        // "--capture[=<folder>]" (session 32) = --diagnostics + the performance capture
+        // (ps2_capture.h): a folder with the machine, every frame, a sample a second and the log.
         bool forceDiscChoice = false;
         bool importSaves = false;
         bool diagnostics = false;
+        bool captureOn = false;
+        std::string captureFolder;
         std::vector<char *> args(argv, argv + argc);
         for (auto it = args.begin() + (args.empty() ? 0 : 1); it != args.end();)
         {
@@ -209,12 +216,42 @@ int main(int argc, char *argv[])
                 (arg == "--choose-disc" ? forceDiscChoice : arg == "--import-saves" ? importSaves : diagnostics) = true;
                 it = args.erase(it);
             }
+            else if (arg == "--capture" || arg.rfind("--capture=", 0) == 0)
+            {
+                captureOn = diagnostics = true;
+                if (arg.size() > 10u)
+                {
+                    // The wide command line's copy: argv is in the ANSI code page.
+                    captureFolder = capture::argumentAfter("--capture=");
+                    if (captureFolder.empty())
+                        captureFolder = arg.substr(10);
+                }
+                it = args.erase(it);
+            }
             else
                 ++it;
+        }
+        if (const std::string env = capture::environment("PS2X_CAPTURE"); !env.empty() && !captureOn)
+        {
+            captureOn = diagnostics = true;
+            captureFolder = env == "1" ? std::string() : env;
         }
         if (diagnostics)
         {
             for (const char *name : {"PS2X_DIAGNOSTICS", "PS2X_PRESENT_STATS", "PS2X_GPU_STATS", "PS2X_VBLANK_STATS"})
+            {
+#if defined(_WIN32)
+                _putenv_s(name, "1");
+#else
+                setenv(name, "1", 1);
+#endif
+            }
+        }
+        if (captureOn)
+        {
+            // The per-frame timeline (catchuptrace) with its slow-event lines, the audio pull rate
+            // and every screen change - all into the capture's stamped log.
+            for (const char *name : {"PS2X_CATCHUP_TRACE", "PS2X_AUDIO_STATS", "PS2X_SCREEN_LOG"})
             {
 #if defined(_WIN32)
                 _putenv_s(name, "1");
@@ -265,6 +302,56 @@ int main(int argc, char *argv[])
 #endif
             }
             perfreport::setOutputPath(userData + "\\project-amp-perf.txt");
+        }
+        if (captureOn)
+        {
+            // Session 32: the capture's folder - the one asked for, else captures\capture-<time> beside
+            // the program (the zip's folder), else in the user data folder.
+            char stamp[32] = {};
+            const std::time_t now = std::time(nullptr);
+            std::tm tm{};
+#if defined(_WIN32)
+            localtime_s(&tm, &now);
+#else
+            localtime_r(&now, &tm);
+#endif
+            std::strftime(stamp, sizeof(stamp), "capture-%Y%m%d-%H%M%S", &tm);
+            std::vector<std::string> candidates;
+            if (!captureFolder.empty())
+                candidates.push_back(captureFolder);
+            std::error_code ec;
+            std::filesystem::path exeDir = developerLayout ? std::filesystem::current_path(ec) : std::filesystem::path();
+            if (!developerLayout)
+            {
+                const std::string folder = capture::programFolder();
+                if (!folder.empty())
+                    exeDir = std::filesystem::path(std::u8string(folder.begin(), folder.end()));
+            }
+            if (!exeDir.empty())
+            {
+                const std::u8string dir = (exeDir / "captures" / stamp).u8string();
+                candidates.emplace_back(dir.begin(), dir.end());
+            }
+            if (!userData.empty())
+                candidates.push_back(userData + "\\captures\\" + stamp);
+            bool started = false;
+            for (const std::string &candidate : candidates)
+                if ((started = capture::start(candidate)))
+                {
+                    perfreport::setOutputPath(candidate + "\\perf-summary.txt");
+                    // "Capture Performance.bat" packs the folder this names when the game closes.
+                    if (const std::string where = capture::environment("PS2X_CAPTURE_WHERE"); !where.empty())
+                        capture::writeForBatchFile(where, candidate);
+                    break;
+                }
+            if (started)
+            {
+                const char *settings = std::getenv("PS2X_SETTINGS");
+                capture::noteSettingsFile(settings != nullptr && *settings != 0 ? std::string(settings) : "ps2x_settings.ini");
+                if (developerLayout)
+                    if (const char *image = std::getenv("PS2X_CD_IMAGE"); image != nullptr && *image != 0)
+                        capture::noteDisc(false, image);
+            }
         }
         // The machine (always logged: GPUs, power, Windows) - the first thing a bug report needs.
         perfreport::logSystem();
@@ -339,6 +426,7 @@ int main(int argc, char *argv[])
             if (!ps2DiscSetupRun(forceDiscChoice, importSaves))
             {
                 perfreport::flush();
+                capture::finish();
                 std::cout.flush();
                 std::cerr.flush();
                 std::_Exit(0); // the player closed the window
@@ -372,6 +460,7 @@ int main(int argc, char *argv[])
                 paths.cdImage = std::filesystem::path(std::u8string(image.begin(), image.end()));
             }
             PS2Runtime::setIoPaths(paths);
+            capture::noteDisc(ps2disc::current()->kind() == ps2disc::Disc::Kind::Drive, ps2disc::current()->description());
             std::cerr << "[disc] playing from " << ps2disc::current()->description() << "; user data in " << userData
                       << std::endl;
         }
@@ -410,6 +499,7 @@ int main(int argc, char *argv[])
 
         runtime.run();
         perfreport::flush();
+        capture::finish();
 
 #ifdef _DEBUG
         ps2_log::print_saved_location();
@@ -426,6 +516,7 @@ int main(int argc, char *argv[])
     {
         std::cerr << "[main] fatal exception: unknown" << std::endl;
     }
+    capture::finish();
 
     std::cout.flush();
     std::cerr.flush();

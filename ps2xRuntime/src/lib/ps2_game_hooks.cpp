@@ -8,6 +8,7 @@
 #include "game_overrides.h"
 #include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_perf_report.h"
+#include "runtime/ps2_capture.h"
 
 #include <atomic>
 #include <chrono>
@@ -671,6 +672,7 @@ void ps2GameScreenRedirect(uint8_t *rdram, R5900Context *ctx)
     if (rdram == nullptr || name == 0u || name + 16u > 0x02000000u)
         return;
     const char *text = reinterpret_cast<const char *>(rdram + name);
+    capture::screen(text);
     if (s_log)
         std::fprintf(stderr, "[screen] %.2f s: go to '%.40s'\n",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - g_processStart).count(), text);

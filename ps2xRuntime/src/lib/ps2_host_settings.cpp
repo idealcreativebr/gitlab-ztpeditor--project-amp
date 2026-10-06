@@ -1,4 +1,5 @@
 #include "runtime/ps2_host_settings.h"
+#include "runtime/ps2_capture.h"
 #include "runtime/ps2_audio_mixer.h"
 #include "runtime/ps2_harmonix_synth.h"
 #include "runtime/ps2_audio_wasapi.h"
@@ -532,6 +533,7 @@ namespace
 
     void vblankThread()
     {
+        capture::nameThisThread("VBlankClock");
         HMODULE gdi = LoadLibraryW(L"gdi32.dll");
         using OpenFn = LONG(APIENTRY *)(KmtOpenFromHdc *);
         using WaitFn = LONG(APIENTRY *)(const KmtWaitVblank *);

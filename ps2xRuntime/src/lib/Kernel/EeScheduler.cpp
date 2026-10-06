@@ -1,5 +1,6 @@
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_perf_report.h"
+#include "runtime/ps2_capture.h"
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
@@ -119,6 +120,7 @@ namespace
         if (g_vblank.windowStart.time_since_epoch().count() == 0)
             g_vblank.windowStart = now;
         const double late = std::chrono::duration<double, std::milli>(now - hostDeadline).count();
+        capture::vblank(late);
         ++g_vblank.count;
         g_vblank.late2 += late > 2.0;
         g_vblank.late8 += late > 8.0;
@@ -3016,6 +3018,7 @@ void EeScheduler::scheduleEvent(uint64_t deadlineCycle,
 // under-counts), raises m_checkpointPending so the EE's next checkpoint delivers it.
 void EeScheduler::vblankPacerLoop()
 {
+    capture::nameThisThread("VBlankPacer");
     while (!m_stopRequested.load(std::memory_order_acquire))
     {
         const int64_t deadline = m_vblankHostDeadlineNs.load(std::memory_order_acquire);
