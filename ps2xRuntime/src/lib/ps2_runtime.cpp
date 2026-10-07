@@ -4391,6 +4391,7 @@ void PS2Runtime::run()
             return value != nullptr && *value != 0 && *value != '0';
         }();
         const bool pacedSwap = hostSettings().vsync && !s_uncappedRun;
+        GSGpuBackendSetFlipThrottle(!s_uncappedRun); // session 33: the game waits for a GPU behind it
         latency::stage(3);
         const int64_t drawnNs = latency::nowNs();
         if (pacedSwap)
@@ -4766,6 +4767,16 @@ void PS2Runtime::run()
     }
 
     requestStop();
+    // Session 33: keep executing the GS work while the game thread winds down. It may be waiting
+    // for this thread - Submit at the recording cap (a GPU far behind: the queue was full), or a GS
+    // sync - and a bare join then waited forever (a GPU-bound run hung at its close).
+    const auto stopAt = std::chrono::steady_clock::now();
+    while (!gameThreadFinished.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() - stopAt < std::chrono::seconds(10))
+    {
+        GSGpuBackendPumpMainThread();
+        hostLoopWait(1000000);
+    }
     if (gameThread.joinable())
     {
         gameThread.join();

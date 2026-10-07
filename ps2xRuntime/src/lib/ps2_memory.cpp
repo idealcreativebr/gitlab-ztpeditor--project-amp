@@ -7,6 +7,7 @@
 #include "runtime/ps2_address.h"
 #include "runtime/ps2_ipu.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_gpu_backend.h"
 #include "ps2_log.h"
 #include <atomic>
 #include <chrono>
@@ -47,6 +48,17 @@ namespace
     constexpr uint32_t kDmacRingBufferOffset = 0x1000E050u; // D_RBOR (ring base)
     constexpr uint32_t kDmacMfdVif1 = 2u;
     constexpr uint32_t kDmacMfdGif = 3u;
+
+    // The game wrote DISPFB1/2 - its flip (session 23). Session 33: where it waits while the GPU
+    // is too far behind (GSGpuBackendNoteGuestFlip).
+    void dispfbWritten()
+    {
+        const uint64_t before = latency::flipCount();
+        latency::dispfbWrite();
+        const uint64_t after = latency::flipCount();
+        if (after != before)
+            GSGpuBackendNoteGuestFlip(after);
+    }
 
     inline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
     {
@@ -2406,7 +2418,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
             uint64_t newVal = (*reg & ~mask) | ((uint64_t)value << (off * 8));
             *reg = newVal;
             if (regOff == 0x70u || regOff == 0x90u)
-                latency::dispfbWrite(); // the game's flip (session 23)
+                dispfbWritten();
         }
         return;
     }
@@ -2466,7 +2478,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
         {
             *reg = value;
             if (regOff == 0x70u || regOff == 0x90u)
-                latency::dispfbWrite(); // the game's flip (session 23)
+                dispfbWritten();
         }
         return;
     }

@@ -94,6 +94,15 @@ void GSGpuBackendFenceFrame();
 void GSGpuBackendWaitFrameFence();
 // Session 23: has the previous frame left the queue (its fence signalled)? Never blocks.
 bool GSGpuBackendFrameFenceSignaled();
+// Session 33: GPU back-pressure on the guest's flips. A PC whose GPU cannot draw the game's frames
+// as fast as the EE makes them used to queue more and more GS work (the frame fence gave up after
+// 100 ms, so nothing bounded it): presents fell to a few a second, each one far behind. Now the
+// main thread fences the GS work up to each flip, and the flip waits - on the thread that writes
+// DISPFB - while the GPU is more than PS2X_GPU_FLIP_LAG (default 2, 0 = off) flips behind: the
+// game makes fewer frames, each one shown. A no-op unless a GPU backend is active and the throttle
+// is on (GSGpuBackendSetFlipThrottle: the host loop, when it is not running uncapped).
+void GSGpuBackendNoteGuestFlip(uint64_t flip);
+void GSGpuBackendSetFlipThrottle(bool on);
 // PS2X_PRESENT_STATS=1: GPU time per host frame, printed as [gputime] every ~2 s (session 19).
 void GSGpuBackendGpuTimerBegin();
 void GSGpuBackendGpuTimerEnd();

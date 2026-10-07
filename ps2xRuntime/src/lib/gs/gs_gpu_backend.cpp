@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -36,6 +37,83 @@ namespace
 {
     std::atomic<GSGpuBackend *> g_activeGpuBackend{nullptr};
     std::atomic<uint32_t> g_hostViewportSerial{1u}; // GSGpuBackendInvalidateHostViewport
+
+    // ---- GPU back-pressure on the guest's flips (session 33, GSGpuBackendNoteGuestFlip) ----------
+    std::atomic<uint64_t> g_guestFlip{0};     // the newest flip the guest has made (its thread)
+    std::atomic<uint64_t> g_gpuDoneFlip{0};   // the newest whose GS work the GPU has finished
+    std::atomic<int64_t> g_gpuDoneFlipNs{0};  // when that last moved (steady clock)
+    std::atomic<bool> g_flipThrottleOn{false}; // GSGpuBackendSetFlipThrottle
+    std::atomic<uint64_t> g_flipWaitUsTotal{0}; // how long the guest has waited (capture's gpu_wait_ms)
+    std::deque<std::pair<GLsync, uint64_t>> g_flipFences; // main thread: a fence per fenced flip
+    uint64_t g_lastFencedFlip = 0;                         // main thread
+
+    int64_t steadyNs()
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    // 2 (session 33, a GPU-bound Pink route: shown fps 45.9 / 44.3 / 41.6 and frame interval p99
+    // 35 / 47 / 61 ms at 1 / 2 / 3; off: 9-21 fps, p99 206-256 ms). Not 1: a flip's fence is queued
+    // behind the previous frame's vsync'd swap, so it signals with the DISPLAY - with an idle GPU,
+    // 1 still held 30-50% of flips for 1.6-3.6 ms, which a CPU-bound PC would pay in game frames.
+    uint64_t flipLagLimit()
+    {
+        static const uint64_t s_lag = []()
+        {
+            const char *value = std::getenv("PS2X_GPU_FLIP_LAG");
+            return value != nullptr && *value != 0 ? std::strtoull(value, nullptr, 10) : 2ull;
+        }();
+        return s_lag;
+    }
+
+    bool flipFencesWanted()
+    {
+        return flipLagLimit() != 0u && g_flipThrottleOn.load(std::memory_order_relaxed) && glad_glFenceSync != nullptr;
+    }
+
+    // Main thread: retire the flip fences the GPU has passed (never blocks).
+    void pollFlipFences()
+    {
+        uint64_t done = 0;
+        while (!g_flipFences.empty() && glClientWaitSync(g_flipFences.front().first, 0u, 0u) != GL_TIMEOUT_EXPIRED)
+        {
+            done = g_flipFences.front().second;
+            glDeleteSync(g_flipFences.front().first);
+            g_flipFences.pop_front();
+        }
+        if (done != 0u)
+        {
+            g_gpuDoneFlipNs.store(steadyNs(), std::memory_order_relaxed);
+            g_gpuDoneFlip.store(done, std::memory_order_release);
+        }
+    }
+
+    // Main thread, after executing the GS work recorded up to flip <flip>: fence it.
+    void fenceFlip(uint64_t flip)
+    {
+        if (flip <= g_lastFencedFlip || !flipFencesWanted())
+            return;
+        g_lastFencedFlip = flip;
+        if (g_flipFences.empty() && g_gpuDoneFlip.load(std::memory_order_relaxed) == 0u)
+            g_gpuDoneFlipNs.store(steadyNs(), std::memory_order_relaxed);
+        g_flipFences.emplace_back(glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0), flip);
+        glFlush(); // or the driver may hold it (and the work before it) back
+    }
+
+    // PS2X_TEST_GPU_BURN=<n> (test only, session 33): after each execution, keep the GPU busy for
+    // n shader-loop iterations per primitive executed - a fast GPU made as slow per GS primitive as
+    // a low-end integrated one, to reproduce GPU-bound play (and the back-pressure) on any PC.
+    uint32_t gpuBurnPerPrim()
+    {
+        static const uint32_t s_burn = []()
+        {
+            const char *value = std::getenv("PS2X_TEST_GPU_BURN");
+            return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
+        }();
+        return s_burn;
+    }
 
     // PS2X_GPU_PUMP=old: the pre-session-20 pump - every call executes (GL state setup and a
     // viewport glGet) even with nothing recorded. The A/B for the empty-pump / viewport-cache fix.
@@ -3197,6 +3275,88 @@ struct GSGpuBackend::Impl
         }
     }
 
+    // PS2X_TEST_GPU_BURN (see gpuBurnPerPrim): a dependent sin chain per fragment of a 64 x 64
+    // target - latency-bound, so its GPU time follows the iteration count, not the GPU's width.
+    GLuint burnProgram = 0, burnVao = 0, burnTex = 0, burnFbo = 0;
+    GLint uBurnIter = -1;
+    bool burnTried = false;
+    void burnGpu(uint64_t prims)
+    {
+        if (prims == 0u)
+            return;
+        if (!burnTried)
+        {
+            burnTried = true;
+            static const char *kBurnFragmentShader = R"(#version 330 core
+uniform int uIter;
+out vec4 color;
+void main()
+{
+    float v = gl_FragCoord.x * 0.001 + gl_FragCoord.y * 0.002;
+    for (int i = 0; i < uIter; ++i)
+        v = sin(v) * 1.0001 + 0.25;
+    color = vec4(v, v, v, 1.0);
+}
+)";
+            const GLuint vs = compile(GL_VERTEX_SHADER, kPresentVertexShader);
+            const GLuint fs = compile(GL_FRAGMENT_SHADER, kBurnFragmentShader);
+            if (vs && fs)
+            {
+                burnProgram = glCreateProgram();
+                glAttachShader(burnProgram, vs);
+                glAttachShader(burnProgram, fs);
+                glLinkProgram(burnProgram);
+                GLint ok = 0;
+                glGetProgramiv(burnProgram, GL_LINK_STATUS, &ok);
+                if (!ok)
+                {
+                    glDeleteProgram(burnProgram);
+                    burnProgram = 0;
+                }
+            }
+            if (vs)
+                glDeleteShader(vs);
+            if (fs)
+                glDeleteShader(fs);
+            if (burnProgram != 0u)
+            {
+                uBurnIter = glGetUniformLocation(burnProgram, "uIter");
+                glGenVertexArrays(1, &burnVao);
+                glGenTextures(1, &burnTex);
+                glBindTexture(GL_TEXTURE_2D, burnTex);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                glBindTexture(GL_TEXTURE_2D, 0);
+                glGenFramebuffers(1, &burnFbo);
+                glBindFramebuffer(GL_FRAMEBUFFER, burnFbo);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, burnTex, 0);
+            }
+            std::fprintf(stderr, "[gpu] PS2X_TEST_GPU_BURN=%u iterations per primitive: %s\n", gpuBurnPerPrim(),
+                         burnProgram != 0u ? "on" : "shader failed - off");
+        }
+        if (burnProgram == 0u)
+            return;
+        glBindFramebuffer(GL_FRAMEBUFFER, burnFbo);
+        glViewport(0, 0, 64, 64);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_BLEND);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glUseProgram(burnProgram);
+        glBindVertexArray(burnVao);
+        uint64_t iterations = prims * gpuBurnPerPrim();
+        while (iterations != 0u) // in draws of at most 2^18 iterations (a few ms each)
+        {
+            const uint64_t chunk = std::min<uint64_t>(iterations, 1ull << 18);
+            glUniform1i(uBurnIter, static_cast<GLint>(chunk));
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            iterations -= chunk;
+        }
+        // Everything the draws assume about GL is stale now (endGlWork restores raylib's state).
+        appliedValid = false;
+        appliedFbo = 0xFFFFFFFFu;
+        shadowValid = false;
+    }
+
     void execute(CommandList &list, bool writebackAfter)
     {
         std::lock_guard<std::mutex> execLock(execMutex);
@@ -3221,6 +3381,7 @@ struct GSGpuBackend::Impl
         double kindMs[5] = {}, kindMaxMs[5] = {};
         uint32_t kindCount[5] = {};
         const uint64_t decodesBefore = stats.texDecodes, texelsBefore = stats.texTexels, segsBefore = stats.segments;
+        const uint64_t primsBefore = stats.prims;
         const size_t targetsBefore = targets.size();
         for (const uint32_t entry : list.order)
         {
@@ -3254,6 +3415,8 @@ struct GSGpuBackend::Impl
         endSegment();
         if (writebackAfter)
             writebackAll();
+        if (gpuBurnPerPrim() != 0u)
+            burnGpu(stats.prims - primsBefore);
         endGlWork(viewport);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         // Session 32: capturing, a long execution is still logged - its total, without the
@@ -3589,7 +3752,8 @@ struct GSGpuBackend::Impl
             statsTotal.writebacks + stats.writebacks,       statsTotal.targetUploads + stats.targetUploads,
             statsTotal.seededInPlace + stats.seededInPlace, statsTotal.transfers + stats.transfers,
             statsTotal.uploads + stats.uploads,             statsTotal.syncWaits + stats.syncWaits,
-            statsTotal.staleRefreshes + stats.staleRefreshes};
+            statsTotal.staleRefreshes + stats.staleRefreshes,
+            g_flipWaitUsTotal.load(std::memory_order_relaxed)};
         for (size_t i = 0; i < count && i < static_cast<size_t>(capture::GsCount); ++i)
             out[i] = values[i];
         execMs = statsTotal.execMs + stats.execMs;
@@ -3648,24 +3812,35 @@ struct GSGpuBackend::Impl
             mainThreadKnown.store(true, std::memory_order_release);
         }
         uint64_t serve = 0;
+        // Session 33: the guest's flips so far - read after the swap, so every primitive the guest
+        // recorded before them is in this list or an earlier one (GSGpuBackendNoteGuestFlip).
+        uint64_t flipOfList = 0;
         {
             std::lock_guard<std::mutex> lock(recMutex);
             std::swap(recording, executing);
             serve = syncRequested;
+            flipOfList = g_guestFlip.load(std::memory_order_acquire);
         }
         recCv.notify_all(); // room for Submit again
+        if (!g_flipFences.empty())
+            pollFlipFences();
         const bool syncPending = serve > syncServed;
         if (executing.order.empty() && !writebackAfter && !syncPending && !oldPump())
         {
             // Nothing recorded since the last pump - the host loop polls every ~250 us while it
             // waits for the next VBlank. No GL at all (session 20: each empty execution used to
-            // cost a driver sync).
+            // cost a driver sync) - but a flip with nothing new to draw still gets its fence, or
+            // the guest would wait for one that never comes.
             stats.execCalls++;
             stats.execEmpty++;
+            if (glReady)
+                fenceFlip(flipOfList);
             return;
         }
         execute(executing, writebackAfter || syncPending);
         executing.reset();
+        if (glReady)
+            fenceFlip(flipOfList);
         if (syncPending)
         {
             {
@@ -4153,12 +4328,16 @@ void GSGpuBackendWaitFrameFence()
         {
             std::this_thread::sleep_for(std::chrono::microseconds(250));
             result = glClientWaitSync(g_frameFence, 0u, 0u);
+            if (!g_flipFences.empty())
+                pollFlipFences(); // a guest held at its flip need not wait for this wait (session 33)
         }
     }
     if (result == GL_TIMEOUT_EXPIRED)
         glClientWaitSync(g_frameFence, 0u, 100000000ull); // at most 100 ms
     glDeleteSync(g_frameFence);
     g_frameFence = nullptr;
+    if (!g_flipFences.empty())
+        pollFlipFences();
 
     // PS2X_PRESENT_STATS: how long the frame fence held the main thread (session 20).
     static const bool s_stats = []()
@@ -4185,6 +4364,72 @@ void GSGpuBackendWaitFrameFence()
             s_sumMs = s_maxMs = 0.0;
             s_window = start;
         }
+    }
+}
+
+void GSGpuBackendSetFlipThrottle(bool on)
+{
+    g_flipThrottleOn.store(on, std::memory_order_relaxed);
+}
+
+// The guest's thread, as it writes DISPFB (its flip). See the header. The wait is bounded twice:
+// 100 ms at most, and none at all when the GPU's progress has not moved for 250 ms - then the
+// main thread is held by something else (a pause, a modal window, a driver reset), and waiting
+// for it gains nothing.
+void GSGpuBackendNoteGuestFlip(uint64_t flip)
+{
+    g_guestFlip.store(flip, std::memory_order_release);
+    const uint64_t lag = flipLagLimit();
+    if (lag == 0u || !g_flipThrottleOn.load(std::memory_order_relaxed) ||
+        g_activeGpuBackend.load(std::memory_order_relaxed) == nullptr ||
+        flip <= g_gpuDoneFlip.load(std::memory_order_acquire) + lag)
+        return;
+    const int64_t start = steadyNs();
+    hostLoopWake(); // execute what the frame recorded and fence it now
+    bool timedOut = false, gaveUp = false;
+    while (flip > g_gpuDoneFlip.load(std::memory_order_acquire) + lag)
+    {
+        const int64_t now = steadyNs();
+        if (now - g_gpuDoneFlipNs.load(std::memory_order_relaxed) > 250000000ll)
+        {
+            gaveUp = true;
+            break;
+        }
+        if (now - start > 100000000ll)
+        {
+            timedOut = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
+    }
+    const int64_t waitedNs = steadyNs() - start;
+    g_flipWaitUsTotal.fetch_add(static_cast<uint64_t>(waitedNs / 1000), std::memory_order_relaxed);
+
+    // [gpu-throttle] every ~2 s while it holds the guest: how often, how long, how far behind.
+    static uint32_t s_waits = 0, s_timeouts = 0, s_gaveUp = 0;
+    static int64_t s_sumNs = 0, s_maxNs = 0, s_window = 0;
+    static uint64_t s_flipsAtWindow = 0;
+    ++s_waits;
+    s_timeouts += timedOut ? 1u : 0u;
+    s_gaveUp += gaveUp ? 1u : 0u;
+    s_sumNs += waitedNs;
+    s_maxNs = std::max(s_maxNs, waitedNs);
+    if (s_window == 0)
+    {
+        s_window = start;
+        s_flipsAtWindow = flip;
+    }
+    else if (start - s_window >= 2000000000ll)
+    {
+        std::fprintf(stderr,
+                     "[gpu-throttle] %u of %llu flips waited for the GPU (lag limit %llu): mean %.2f ms, max %.2f ms, "
+                     "%.0f ms in all | timeouts %u, gave up %u\n",
+                     s_waits, (unsigned long long)(flip - s_flipsAtWindow), (unsigned long long)lag,
+                     s_sumNs * 1e-6 / s_waits, s_maxNs * 1e-6, s_sumNs * 1e-6, s_timeouts, s_gaveUp);
+        s_waits = s_timeouts = s_gaveUp = 0;
+        s_sumNs = s_maxNs = 0;
+        s_window = start;
+        s_flipsAtWindow = flip;
     }
 }
 

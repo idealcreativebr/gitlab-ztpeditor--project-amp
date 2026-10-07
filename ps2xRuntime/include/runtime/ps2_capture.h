@@ -67,6 +67,7 @@ namespace capture
         GsUploads,
         GsSyncWaits,
         GsStaleRefreshes,
+        GsFlipWaitUs,     // session 33: the guest waited at its flips for the GPU (GSGpuBackendNoteGuestFlip)
         GsCount
     };
 
