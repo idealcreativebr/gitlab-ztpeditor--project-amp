@@ -1,10 +1,11 @@
 diff --git a/sub_0018CEE8_0x18cee8.cpp b/sub_0018CEE8_0x18cee8.cpp
 --- a/sub_0018CEE8_0x18cee8.cpp
 +++ b/sub_0018CEE8_0x18cee8.cpp
-@@ -7,6 +7,19 @@
+@@ -6,6 +6,19 @@
+ 
  #include "ps2_syscalls.h"
  #include "ps2_stubs.h"
- 
++
 +// TEMP (session 8), see [attractwhy] below.
 +#include <cstdio>
 +#include <cstdlib>
@@ -17,11 +18,10 @@ diff --git a/sub_0018CEE8_0x18cee8.cpp b/sub_0018CEE8_0x18cee8.cpp
 +    return value != nullptr && *value != '0' && *value != 0;
 +}();
 +static unsigned s_attractWhySeen = 0u;
-+
+ 
  #ifdef PS2_FUNCTION_LOG_TRACKER
  #include "ps2_log.h"
- #endif
-@@ -63,6 +76,16 @@ void sub_0018CEE8_0x18cee8(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
+@@ -66,6 +79,16 @@
      }
  
      ctx->pc = 0x18cee8u;
@@ -38,7 +38,7 @@ diff --git a/sub_0018CEE8_0x18cee8.cpp b/sub_0018CEE8_0x18cee8.cpp
  
      // 0x18cee8: 0x27bdfe80  addiu       $sp, $sp, -0x180
      ctx->pc = 0x18cee8u;
-@@ -157,6 +180,21 @@ label_18cf3c:
+@@ -163,6 +186,21 @@
      // 0x18cf3c: 0x8fa30100  lw          $v1, 0x100($sp)
      ctx->pc = 0x18cf3cu;
      SET_GPR_S32(ctx, 3, (int32_t)READ32(ADD32(GPR_U32(ctx, 29), 256)));

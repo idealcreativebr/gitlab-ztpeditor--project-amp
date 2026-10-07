@@ -6,7 +6,7 @@ diff --git a/sub_0029A070_0x29a070.cpp b/sub_0029A070_0x29a070.cpp
  #include <stdexcept>
  #include "ps2_runtime_macros.h"
  #include "ps2_runtime.h"
-@@ -120,6 +121,22 @@ void sub_0029A070_0x29a070(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
+@@ -123,6 +124,22 @@
      ctx->pc = 0x29a0d4u;
      // NOP
  label_29a0d8:

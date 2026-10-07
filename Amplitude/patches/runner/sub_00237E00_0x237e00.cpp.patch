@@ -1,10 +1,11 @@
 diff --git a/sub_00237E00_0x237e00.cpp b/sub_00237E00_0x237e00.cpp
 --- a/sub_00237E00_0x237e00.cpp
 +++ b/sub_00237E00_0x237e00.cpp
-@@ -7,6 +7,18 @@
+@@ -6,6 +6,18 @@
+ 
  #include "ps2_syscalls.h"
  #include "ps2_stubs.h"
- 
++
 +// TEMP probe (session 8), see [resmiss] below.
 +#include <cstdio>
 +#include <cstdlib>
@@ -16,21 +17,20 @@ diff --git a/sub_00237E00_0x237e00.cpp b/sub_00237E00_0x237e00.cpp
 +    const char *value = std::getenv("PS2X_RESMISS");
 +    return value != nullptr && *value != '0' && *value != 0;
 +}();
-+
+ 
  #ifdef PS2_FUNCTION_LOG_TRACKER
  #include "ps2_log.h"
- #endif
-@@ -27,6 +39,9 @@ void sub_00237E00_0x237e00(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
+@@ -29,6 +41,9 @@
+     }
  
      ctx->pc = 0x237e00u;
- 
++
 +    // TEMP probe (session 8): remember the name so the exit can report a miss.
 +    s_resmissName = GPR_U32(ctx, 5) & 0x01FFFFFFu;
-+
+ 
      // 0x237e00: 0x27bdff80  addiu       $sp, $sp, -0x80
      ctx->pc = 0x237e00u;
-     SET_GPR_S32(ctx, 29, (int32_t)ADD32(GPR_U32(ctx, 29), 4294967168));
-@@ -247,6 +262,27 @@ label_237e94:
+@@ -252,6 +267,27 @@
      // 0x237ea0: 0x7bb30040  lq          $s3, 0x40($sp)
      ctx->pc = 0x237ea0u;
      SET_GPR_VEC(ctx, 19, READ128(ADD32(GPR_U32(ctx, 29), 64)));

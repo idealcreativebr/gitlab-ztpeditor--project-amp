@@ -1,13 +1,14 @@
 diff --git a/sub_0020D718_0x20d718.cpp b/sub_0020D718_0x20d718.cpp
 --- a/sub_0020D718_0x20d718.cpp
 +++ b/sub_0020D718_0x20d718.cpp
-@@ -25,6 +25,9 @@ void sub_0020D718_0x20d718(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
+@@ -28,6 +28,10 @@
      }
  
      ctx->pc = 0x20d718u;
 +    // [intro] session 24 hand edit: with skip intro on, the boot's logo screens ($a1 = the screen's
 +    // name) become "blank" (ps2_game_hooks.cpp).
 +    { void ps2GameScreenRedirect(uint8_t *, R5900Context *); ps2GameScreenRedirect(rdram, ctx); }
++    PS2RC_RELOAD(); // the hook may change $a1, and the guest registers live in locals (register_cache)
  
      // 0x20d718: 0x27bdffe0  addiu       $sp, $sp, -0x20
      ctx->pc = 0x20d718u;

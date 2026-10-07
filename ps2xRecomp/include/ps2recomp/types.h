@@ -186,6 +186,9 @@ namespace ps2recomp
         bool patchCache = true;
         // Unresolved JALR -> every instruction becomes a labelled entry (conservative default).
         bool jalrIndirectFallback = true;
+        // [general] register_cache: generated functions keep the guest GPRs in C++ locals, a
+        // write-through cache (register_cache_pass.h, ps2xRuntime's ps2_regcache.h). Off by default.
+        bool registerCache = false;
         std::vector<std::string> skipFunctions;
         std::unordered_map<uint32_t, std::string> patches;
         std::unordered_map<uint32_t, std::string> postInstructionHooks; // [patches] hooks

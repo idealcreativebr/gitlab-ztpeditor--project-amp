@@ -1,10 +1,11 @@
 diff --git a/sub_002915E8_0x2915e8.cpp b/sub_002915E8_0x2915e8.cpp
 --- a/sub_002915E8_0x2915e8.cpp
 +++ b/sub_002915E8_0x2915e8.cpp
-@@ -7,6 +7,14 @@
+@@ -6,6 +6,14 @@
+ 
  #include "ps2_syscalls.h"
  #include "ps2_stubs.h"
- 
++
 +// TEMP probe (session 8), see [ctrlset] below.
 +#include <cstdio>
 +#include <cstdlib>
@@ -12,14 +13,14 @@ diff --git a/sub_002915E8_0x2915e8.cpp b/sub_002915E8_0x2915e8.cpp
 +    const char *value = std::getenv("PS2X_CTRLSET");
 +    return value != nullptr && *value != '0' && *value != 0;
 +}();
-+
+ 
  #ifdef PS2_FUNCTION_LOG_TRACKER
  #include "ps2_log.h"
+@@ -22,6 +30,29 @@
  #endif
-@@ -20,6 +28,29 @@ void sub_002915E8_0x2915e8(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
  
      ctx->pc = 0x2915e8u;
- 
++
 +    if (s_ctrlsetOn)
 +    { // TEMP probe (session 8): who sets up this linear map, and with what?
 +        // $ra alone does not discriminate - every configuration arrives through the same virtual in
@@ -42,7 +43,6 @@ diff --git a/sub_002915E8_0x2915e8.cpp b/sub_002915E8_0x2915e8.cpp
 +                     (unsigned)GPR_U32(ctx, 31), frames);
 +        std::fflush(stderr);
 +    }
-+
+ 
      // 0x2915e8: 0x460e7881  sub.s       $f2, $f15, $f14
      ctx->pc = 0x2915e8u;
-     ctx->f[2] = FPU_SUB_S(ctx->f[15], ctx->f[14]);

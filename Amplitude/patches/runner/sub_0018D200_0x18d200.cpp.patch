@@ -1,10 +1,11 @@
 diff --git a/sub_0018D200_0x18d200.cpp b/sub_0018D200_0x18d200.cpp
 --- a/sub_0018D200_0x18d200.cpp
 +++ b/sub_0018D200_0x18d200.cpp
-@@ -7,6 +7,16 @@
+@@ -6,6 +6,16 @@
+ 
  #include "ps2_syscalls.h"
  #include "ps2_stubs.h"
- 
++
 +// TEMP (session 8), see [attract] below.
 +#include <cstdio>
 +#include <cstdlib>
@@ -14,11 +15,10 @@ diff --git a/sub_0018D200_0x18d200.cpp b/sub_0018D200_0x18d200.cpp
 +    return (value != nullptr && *value != 0) ? (float)std::atof(value) : 0.0f;
 +}();
 +static bool s_attractSaid = false;
-+
+ 
  #ifdef PS2_FUNCTION_LOG_TRACKER
  #include "ps2_log.h"
- #endif
-@@ -207,6 +217,24 @@ label_18d28c:
+@@ -215,6 +225,24 @@
      ctx->pc = 0x18d28cu;
      SET_GPR_S32(ctx, 4, (int32_t)READ32(ADD32(GPR_U32(ctx, 19), 3396)));
  label_18d290:
@@ -43,7 +43,7 @@ diff --git a/sub_0018D200_0x18d200.cpp b/sub_0018D200_0x18d200.cpp
      // 0x18d290: 0xc09bb26  jal         func_26EC98
      ctx->pc = 0x18D290u;
      SET_GPR_U32(ctx, 31, 0x18D298u);
-@@ -325,6 +353,8 @@ label_18d2e0:
+@@ -335,6 +363,8 @@
      ctx->branch_pc = 0x18D2FCu;
      // 0x18d300: 0xe6400070  swc1        $f0, 0x70($s2) (Delay Slot)
      { float f = ctx->f[0]; uint32_t bits; std::memcpy(&bits, &f, sizeof(bits)); WRITE32(ADD32(GPR_U32(ctx, 18), 112), bits); }

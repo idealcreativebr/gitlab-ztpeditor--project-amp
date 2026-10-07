@@ -1,8 +1,8 @@
 diff --git a/sub_0028C940_0x28c940.cpp b/sub_0028C940_0x28c940.cpp
 --- a/sub_0028C940_0x28c940.cpp
 +++ b/sub_0028C940_0x28c940.cpp
-@@ -141,6 +141,9 @@ label_28c968:
-     }
+@@ -147,6 +147,9 @@
+     PS2RC_RELOAD();
      ctx->pc = 0x28C9A4u;
  label_28c9a4:
 +    // [language] session 23 hand edit: a chosen language stands in for the config's system/language

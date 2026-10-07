@@ -24,6 +24,10 @@ patch_cache = true
 # for a JALR alone; its return pc (+8) stays a resume entry either way.
 jalr_indirect_fallback = false
 
+# Session 33: the generated functions keep the guest registers in C++ locals (a write-through cache,
+# ps2xRuntime/include/ps2_regcache.h) instead of reading every one from memory after every guest store.
+register_cache = true
+
 # Functions to stub (only names with runtime syscall/stub handlers)
 stubs = [
   "sceMpegDemuxPssRing@0x003073A8",

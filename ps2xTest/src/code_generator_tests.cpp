@@ -2,6 +2,7 @@
 #include "ps2recomp/code_generator.h"
 #include "ps2recomp/Emitters/control_flow_emitter.h"
 #include "ps2recomp/r5900_decoder.h"
+#include "ps2recomp/register_cache_pass.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/ps2_recompiler.h"
 #include "ps2recomp/types.h"
@@ -2281,6 +2282,53 @@ void register_code_generator_tests()
             t.Equals(PS2Recompiler::resolveStubTarget("_DefinitelyNotARealCall"), StubTarget::Unknown,
                      "unknown names must still stay unknown");
         });
-    
+
+        tc.Run("register cache pass: enter, reload after calls that may write registers only", [](TestCase &t) {
+            // Session 33: [general] register_cache. The guest GPRs live in locals; the generated code
+            // must re-read them after anything that can write ctx's registers, and nowhere else.
+            const std::string input =
+                "#include \"ps2_stubs.h\"\n"
+                "\n"
+                "void sub_1000_0x1000(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {\n"
+                "    ctx->pc = 0x1000u;\n"
+                "    if (!runtime->dispatchGuestBranch(rdram, ctx, 0x2000u, 0x1000u, 0x1008u, PS2Runtime::GuestBranchKind::DirectCall, \"JAL\")) {\n"
+                "        return;\n"
+                "    }\n"
+                "    runtime->handleSyscall(rdram, ctx, 0x0u);\n"
+                "    SET_GPR_U32(ctx, 2, runtime->Load32(rdram, ctx, 0x10000000u));\n"
+                "    if (GPR_S64(ctx, 4) < 0) { runtime->handleTrap(rdram, ctx); }\n"
+                "    { void hookFn(uint8_t *, R5900Context *, PS2Runtime *); hookFn(rdram, ctx, runtime); } // hook\n"
+                "    // runtime->handleBreak(rdram, ctx); in a comment\n"
+                "    sub_3000_0x3000(rdram, ctx, runtime); return;\n"
+                "}\n";
+            const std::string out = applyRegisterCache(input, true);
+            printGeneratedCode("register cache pass", out);
+
+            t.IsTrue(out.find("#include \"ps2_stubs.h\"\n\n#include \"ps2_regcache.h\"\n\nvoid sub_1000") != std::string::npos,
+                     "the cache header sits right above the function, below the other includes");
+            t.IsTrue(out.find("PS2Runtime *runtime) {\n    PS2RC_ENTER();\n") != std::string::npos,
+                     "PS2RC_ENTER is the function's first statement");
+            t.IsTrue(out.find("        return;\n    }\n    PS2RC_RELOAD();\n") != std::string::npos,
+                     "a guest call is followed by a reload, after its unwind block");
+            t.IsTrue(out.find("runtime->handleSyscall(rdram, ctx, 0x0u);\n    PS2RC_RELOAD();\n") != std::string::npos,
+                     "a syscall is followed by a reload");
+            t.IsTrue(out.find("0x10000000u));\n    if (GPR_S64") != std::string::npos,
+                     "a memory slow path (Load32) is not followed by a reload");
+            t.IsTrue(out.find("runtime->handleTrap(rdram, ctx); }\n    PS2RC_RELOAD();\n") != std::string::npos,
+                     "a trap is followed by a reload");
+            t.IsTrue(out.find("// hook\n    PS2RC_RELOAD();\n") != std::string::npos,
+                     "a [patches] hook is followed by a reload");
+            t.IsTrue(out.find("in a comment\n    sub_3000") != std::string::npos,
+                     "a comment never gets a reload");
+            t.IsTrue(out.find("return;\n}") != std::string::npos,
+                     "a tail jump gets no reload");
+            size_t reloads = 0;
+            for (size_t at = out.find("PS2RC_RELOAD"); at != std::string::npos; at = out.find("PS2RC_RELOAD", at + 1))
+                ++reloads;
+            t.Equals(reloads, static_cast<size_t>(4), "exactly four reloads: call, syscall, trap, hook");
+            t.IsTrue(applyRegisterCache(input, false).find("ps2_regcache.h") == std::string::npos,
+                     "no include when the caller adds it (single-file output)");
+        });
+
     });
 }

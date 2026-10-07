@@ -3,6 +3,7 @@
 #include "ps2recomp/types.h"
 #include "ps2recomp/elf_parser.h"
 #include "ps2recomp/r5900_decoder.h"
+#include "ps2recomp/register_cache_pass.h"
 #include "ps2_runtime_calls.h"
 #include <iostream>
 #include <fstream>
@@ -99,7 +100,7 @@ namespace ps2recomp
             return 1;
         }
 
-        void writeCombinedOutputPreamble(std::ostream &output)
+        void writeCombinedOutputPreamble(std::ostream &output, bool registerCache)
         {
             output << "#include <stdexcept>\n";
             output << "#include \"ps2_recompiled_functions.h\"\n\n";
@@ -108,6 +109,10 @@ namespace ps2recomp
             output << "#include \"ps2_recompiled_stubs.h\"\n";
             output << "#include \"ps2_syscalls.h\"\n";
             output << "#include \"ps2_stubs.h\"\n";
+            if (registerCache)
+            {
+                output << "#include \"ps2_regcache.h\"\n";
+            }
             output << "#ifdef _DEBUG\n";
             output << "#include \"ps2_log.h\"\n";
             output << "#endif\n";
@@ -1231,27 +1236,38 @@ namespace ps2recomp
             {
                 try
                 {
+                    std::string code;
                     if (function.isStub || function.isSkipped)
                     {
                         if (!useHeaders)
                         {
-                            return generatedStubs.at(function.start);
+                            code = generatedStubs.at(function.start);
                         }
-
-                        std::stringstream stubFile;
-                        stubFile << "#include \"ps2_runtime.h\"\n";
-                        stubFile << "#include \"ps2_syscalls.h\"\n";
-                        stubFile << "#include \"ps2_stubs.h\"\n";
-                        stubFile << "#ifdef _DEBUG\n";
-                        stubFile << "#include \"ps2_log.h\"\n";
-                        stubFile << "#endif\n";
-                        stubFile << "\n";
-                        stubFile << generatedStubs.at(function.start) << "\n";
-                        return stubFile.str();
+                        else
+                        {
+                            std::stringstream stubFile;
+                            stubFile << "#include \"ps2_runtime.h\"\n";
+                            stubFile << "#include \"ps2_syscalls.h\"\n";
+                            stubFile << "#include \"ps2_stubs.h\"\n";
+                            stubFile << "#ifdef _DEBUG\n";
+                            stubFile << "#include \"ps2_log.h\"\n";
+                            stubFile << "#endif\n";
+                            stubFile << "\n";
+                            stubFile << generatedStubs.at(function.start) << "\n";
+                            code = stubFile.str();
+                        }
                     }
-
-                    const auto &instructions = decodedFunctions.at(function.start);
-                    return codeGenerator.generateFunction(function, instructions, useHeaders);
+                    else
+                    {
+                        const auto &instructions = decodedFunctions.at(function.start);
+                        code = codeGenerator.generateFunction(function, instructions, useHeaders);
+                    }
+                    // [general] register_cache (session 33): the guest GPRs in locals.
+                    if (m_config.registerCache)
+                    {
+                        code = applyRegisterCache(code, useHeaders);
+                    }
+                    return code;
                 }
                 catch (const std::exception &e)
                 {
@@ -1273,7 +1289,7 @@ namespace ps2recomp
                     throw std::runtime_error("Failed to open combined output: " + outputPath.string());
                 }
 
-                writeCombinedOutputPreamble(combinedOutput);
+                writeCombinedOutputPreamble(combinedOutput, m_config.registerCache);
 
                 if (outputWorkerCount <= 1)
                 {
