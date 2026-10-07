@@ -438,9 +438,9 @@ __forceinline void VU1Interpreter::execUpper(uint32_t instr)
             }();
             if (s_noClip)
                 flags = 0u;
-            ++ps2xgfx::g_census.clipTotal; // TEMP diag
+            PS2X_VU_COUNT(++ps2xgfx::g_census.clipTotal); // TEMP diag
             if (flags != 0u)
-                ++ps2xgfx::g_census.clipOutside;
+                PS2X_VU_COUNT(++ps2xgfx::g_census.clipOutside);
             ps2xgfx::clipSample(m_state.vf[fs][0], m_state.vf[fs][1], m_state.vf[fs][2], m_state.vf[ft][3], flags);
             queueClip(flags);
             return;

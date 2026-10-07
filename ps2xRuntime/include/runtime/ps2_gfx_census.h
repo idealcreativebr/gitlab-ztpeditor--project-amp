@@ -6,6 +6,23 @@
 
 #include <cstdint>
 
+// Session 33: the VU arithmetic counters (DIV/RSQRT, CLIP - the "VU arithmetic" group below) are
+// bumped once per VU instruction, on the VIF1 worker for VU1 and the EE thread for VU0, which share
+// that cache line. They are diagnostics (session 15's degenerate-divide census, the [gfx] clip=
+// field), so they are compiled out unless the build sets PS2X_VU_CENSUS=1.
+#ifndef PS2X_VU_CENSUS
+#define PS2X_VU_CENSUS 0
+#endif
+#if PS2X_VU_CENSUS
+#define PS2X_VU_COUNT(statement) \
+    do                           \
+    {                            \
+        statement;               \
+    } while (0)
+#else
+#define PS2X_VU_COUNT(statement) ((void)0)
+#endif
+
 namespace ps2xgfx
 {
     // Grouped by the thread that bumps them, one cache line (or more) per group: the VIF1 worker

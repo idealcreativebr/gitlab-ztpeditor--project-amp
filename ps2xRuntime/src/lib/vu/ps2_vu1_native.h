@@ -31,6 +31,7 @@
 // compares the whole VU state and data memory against it after every sampled program.
 
 #include "ps2_vu1_recomp.h"
+#include "runtime/ps2_gfx_census.h" // PS2X_VU_COUNT
 
 #include <smmintrin.h> // SSE4.1: blendps, blendvps, pextrd. Every x64 CPU since 2008.
 #include <cmath>
@@ -163,6 +164,26 @@ namespace vun
         return true;
     }
 
+    // Session 33: the special-value tests of addFlags / mulFlags / maddFlags without the MAC flags,
+    // for FMACs whose flags nothing can read (vu_native.py mac_liveness).
+    template <int L>
+    __forceinline bool addFast(__m128 r)
+    {
+        return (mask(_mm_andnot_si128(isZero(r), irregular(r))) & L) == 0u;
+    }
+    template <int L>
+    __forceinline bool mulFast(__m128 r, __m128i zeroOperand)
+    {
+        return (mask(_mm_andnot_si128(zeroOperand, irregular(r))) & L) == 0u;
+    }
+    template <int L>
+    __forceinline bool maddFast(__m128 r, __m128 p, __m128i zeroOperand)
+    {
+        const __m128i badR = _mm_andnot_si128(_mm_and_si128(isZero(r), zeroOperand), irregular(r));
+        const __m128i badP = _mm_andnot_si128(zeroOperand, irregular(p));
+        return (mask(_mm_or_si128(badR, badP)) & L) == 0u;
+    }
+
     __forceinline __m128i zeroOperand(__m128 s, __m128 t)
     {
         return _mm_or_si128(isZero(s), isZero(t));
@@ -216,6 +237,7 @@ namespace vun
         workingClip = VU1RecompAccess::workingClip(vu);
     }
 
+
     // ITOFn: raw integer lanes -> float, then an exact power-of-two scale. cvtdq2ps rounds by
     // MXCSR exactly as static_cast<float> does (run() sets round-toward-zero for both).
     template <int Shift>
@@ -267,12 +289,12 @@ namespace vun
     // applies normalizeResult (idempotent, so the interpreter's double application is the same).
     __forceinline float div(float num, float den, uint32_t &statusDi)
     {
-        ++ps2xgfx::g_census.vuDivTotal; // TEMP diag (session 15): positive control
+        PS2X_VU_COUNT(++ps2xgfx::g_census.vuDivTotal); // TEMP diag (session 15): positive control
         statusDi = 0u;
         float result = 0.0f;
         if (den == 0.0f)
         {
-            ++ps2xgfx::g_census.vuDivZero; // TEMP diag (session 15)
+            PS2X_VU_COUNT(++ps2xgfx::g_census.vuDivZero); // TEMP diag (session 15)
             statusDi = num == 0.0f ? 0x10u : 0x20u;
             result = signBit(num) != signBit(den) ? -std::numeric_limits<float>::max()
                                                              : std::numeric_limits<float>::max();
@@ -281,7 +303,7 @@ namespace vun
         {
             result = num / den;
             if (result > 1.0e30f || result < -1.0e30f)
-                ++ps2xgfx::g_census.vuDivHuge; // TEMP diag (session 15)
+                PS2X_VU_COUNT(++ps2xgfx::g_census.vuDivHuge); // TEMP diag (session 15)
         }
         return result;
     }
@@ -295,18 +317,18 @@ namespace vun
     __forceinline float rsqrt(float num, float radicand, uint32_t &statusDi)
     {
         const float den = std::sqrt(std::fabs(radicand));
-        ++ps2xgfx::g_census.vuDivTotal; // TEMP diag (session 15): positive control
+        PS2X_VU_COUNT(++ps2xgfx::g_census.vuDivTotal); // TEMP diag (session 15): positive control
         statusDi = radicand < 0.0f ? 0x10u : 0u;
         float result = 0.0f;
         if (den != 0.0f)
         {
             result = num / den;
             if (result > 1.0e30f || result < -1.0e30f)
-                ++ps2xgfx::g_census.vuDivHuge; // TEMP diag (session 15)
+                PS2X_VU_COUNT(++ps2xgfx::g_census.vuDivHuge); // TEMP diag (session 15)
         }
         else
         {
-            ++ps2xgfx::g_census.vuRsqrtZero; // TEMP diag (session 15)
+            PS2X_VU_COUNT(++ps2xgfx::g_census.vuRsqrtZero); // TEMP diag (session 15)
             statusDi = num == 0.0f ? 0x10u : 0x20u;
             result = signBit(num) ? -std::numeric_limits<float>::max()
                                        : std::numeric_limits<float>::max();

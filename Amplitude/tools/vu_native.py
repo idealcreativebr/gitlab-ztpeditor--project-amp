@@ -384,6 +384,12 @@ class NativeEmitter(object):
         self.nat = {pc: Native(pairs[pc]) for pc in self.pcs}
         self.notes = []
         self.bails = {}
+        # Session 33: MAC-flag elision - allowed for the whole microcode by emit()
+        # (mac_elision_allowed), decided per overlay in analyse(), per FMAC by mac_liveness().
+        self.mac_elide_allowed = False
+        self.mac_elide = False
+        self.mac_live = set()
+        self.mac_elided = 0  # FMACs emitted without MAC flags (report)
 
     def w(self, text=""):
         self.out.append(text)
@@ -555,6 +561,50 @@ class NativeEmitter(object):
         # VU0 can run it too: no VU memory, no PATH1, no VIF TOP, no indirect jump (its PC mask
         # differs), and nothing handed to the interpreter.
         self.vu0_safe = not (kinds & (MEMORY_OPS | VU1_ONLY_OPS)) and not self.bails
+        # Session 33: VU0's flags are the EE's to read too (CFC2, sticky bits included), so an overlay
+        # VU0 may run keeps computing every flag.
+        self.mac_elide = self.mac_elide_allowed and not self.vu0_safe
+        if self.mac_elide:
+            self.mac_live = self.mac_liveness()
+
+    def mac_liveness(self):
+        """Session 33: the pairs AFTER which the current MAC flags (status bits 0-3) can still be
+        read - by an FSAND/FSEQ/FSOR, or by whatever runs once the program leaves this code (an E bit's
+        end, a jump out of the overlay, a bail: the next program's first FSAND may read them - Amplitude's
+        0x0B60 does, on its first pair). A Budget exit is not a read: the run resumes at the branch
+        target with the flags it left in the state, which is exactly the successor edge. An FMAC whose
+        flag write is immediate overwrites them; a queued or deferred one is treated as not overwriting
+        (conservative). An FMAC not in the returned set computes no MAC flags (pair_body)."""
+        covered = set(self.pcs)
+
+        def kills(pc):
+            up = self.nat[pc].up
+            if up.kind != "fmac" or up.dest == 0:
+                return False
+            return not self.imm.get(pc, (False, False))[0] and pc not in self.deferred
+
+        def reads(pc):
+            return self.nat[pc].lo.kind in ("fseq", "fsand", "fsor")
+
+        def leaves(pc):
+            raw = self.raw_succ.get(pc, set())
+            return (not raw) or any(s is not vu_recomp.UNKNOWN and s not in covered for s in raw)
+
+        live_in = {pc: False for pc in self.pcs}
+        changed = True
+        while changed:
+            changed = False
+            for pc in reversed(self.pcs):
+                if pc in self.bails:
+                    new = True
+                else:
+                    out = leaves(pc) or any(live_in[s] for s in self.succ[pc])
+                    new = reads(pc) or (out and not kills(pc))
+                if new != live_in[pc]:
+                    live_in[pc] = new
+                    changed = True
+        return {pc for pc in self.pcs
+                if pc in self.bails or leaves(pc) or any(live_in[s] for s in self.succ[pc])}
 
     def flag_deferral(self):
         """THE STATIC FLAG DELAY (session 18). An FMAC's MAC/status write lands four cycles after
@@ -844,10 +894,25 @@ class NativeEmitter(object):
                 L.append(ind + "    const __m128 up = _mm_mul_ps(us, ut);")
                 L.append(ind + "    ur = _mm_%s_ps(%s, up);" % ("add" if up.arith == "madd" else "sub", self.norm(ACC)))
                 test = "vun::maddFlags<%d>(ur, up, vun::zeroOperand(us, ut), um, upm)" % lanes
+            # Session 33: MAC-flag elision (mac_liveness). A write nothing can read keeps only the
+            # special-value test that makes the RESULT exact; the slow path still computes its flags,
+            # and so does the rare cascade case (fb), which queues this write after all.
+            elided = (self.mac_elide and up.dest != 0 and not queue_s and not deferred
+                      and pc not in self.mac_live)
             if up.dest != 0:
-                L.append(ind + "    if (!VUN_FAST(%s))" % test)
-                L.append(ind + "        ur = VUA::fmacSlow(vu, %s, %s, us, ut, ur, 0x%Xu, um, upm);"
-                         % (kind, acc_in, up.dest))
+                if elided:
+                    self.mac_elided += 1
+                    fast = (test.replace("addFlags", "addFast").replace("mulFlags", "mulFast")
+                            .replace("maddFlags", "maddFast").replace(", um, upm)", ")").replace(", um)", ")"))
+                    L.append(ind + "    if (!VUN_FAST(%s))" % fast)
+                    L.append(ind + "        ur = VUA::fmacSlow(vu, %s, %s, us, ut, ur, 0x%Xu, um, upm);"
+                             % (kind, acc_in, up.dest))
+                    L.append(ind + "    else if (%s)" % fb)
+                    L.append(ind + "        (void)%s; // the cascade rule queues this write: it needs the flags" % test)
+                else:
+                    L.append(ind + "    if (!VUN_FAST(%s))" % test)
+                    L.append(ind + "        ur = VUA::fmacSlow(vu, %s, %s, us, ut, ur, 0x%Xu, um, upm);"
+                             % (kind, acc_in, up.dest))
             L.append(ind + "}")
             reg = ACC if up.dst == "acc" else up.write[0]
             if reg != 0 and up.dest != 0:
@@ -864,6 +929,10 @@ class NativeEmitter(object):
                     now = "{ fMac = um; fMacOr |= um; fProdOr |= upm; }"
                 else:
                     now = "{ fMac = um; fMacOr |= um; }"
+                if elided:
+                    now = "{ }"
+                elif self.mac_elide and not deferred:
+                    now = "{ fMac = um; }"  # the sticky bits are never read (mac_elision_allowed)
                 if queue_s and not deferred:
                     flag_up.append(ind + queue)
                 else:
@@ -885,8 +954,8 @@ class NativeEmitter(object):
         elif up.kind == "clip":
             L.append(ind + "{")
             L.append(ind + "    const uint32_t cj = vun::clip(%s, %s);" % (self.raw(up.fs), self.raw(up.ft)))
-            L.append(ind + "    ++ps2xgfx::g_census.clipTotal; // TEMP diag")
-            L.append(ind + "    if (cj != 0u) ++ps2xgfx::g_census.clipOutside;")
+            L.append(ind + "    PS2X_VU_COUNT(++ps2xgfx::g_census.clipTotal); // TEMP diag (PS2X_VU_CENSUS builds only)")
+            L.append(ind + "    if (cj != 0u) PS2X_VU_COUNT(++ps2xgfx::g_census.clipOutside);")
             L.append(ind + "    ucj = cj;")
             L.append(ind + "}")
             queue = "VUN_SYNC_THEN(VUA::queueClipFlags(vu, ucj));"
@@ -1349,6 +1418,9 @@ using VUA = VU1RecompAccess;
 
 #define VUN_PUT() vun::putFlags(vu, fMac, fMacOr, fProdOr, fBase, fClip, fWork)
 #define VUN_GET() vun::getFlags(vu, fMac, fMacOr, fProdOr, fBase, fClip, fWork)
+// Session 33 tried these out of line (a call per sync, the flags marshalled through memory): 40 percent less
+// VU code, no gain in the attract benchmark, and TWICE the VIF1 worker's CPU in gameplay songs - the
+// lighting program (0x0360/0x0B60) queues its flag writes and syncs on nearly every pair. Inline.
 #define VUN_SYNC() do { VUN_PUT(); VUA::syncTo(vu, cyc); VUN_GET(); } while (0)
 #define VUN_SYNC_THEN(stmt) do { VUN_PUT(); VUA::syncTo(vu, cyc); stmt; VUN_GET(); } while (0)
 // Q lands `lat` cycles after the issuing pair: the same entry queueQ writes after a sync, written
@@ -1436,6 +1508,27 @@ def merged_overlays(overlays):
     return result
 
 
+def mac_elision_allowed(images):
+    """Session 33: may FMACs skip the MAC flags nothing reads (NativeEmitter.mac_liveness)? The
+    elision is exact for the current flags wherever they can be read, but it stops accumulating the
+    MAC-derived STICKY status bits (ZS SS US OS, 0x3C0). So only if, in ALL the microcode, the flags are
+    read solely through FSAND with a mask inside the current Z/S/U/O bits (0x00F): no FMEQ/FMAND/FMOR
+    (the MAC register), no FSEQ/FSOR (the whole status, sticky bits included), no FSSET.
+    Amplitude: 76 FSAND, every one 0x002 (the S bit)."""
+    for pairs in images:
+        for pair in pairs.values():
+            if pair.i_bit:
+                continue
+            op_hi = (pair.lower >> 25) & 0x7F
+            if op_hi in (0x14, 0x15, 0x17, 0x18, 0x1A, 0x1B):  # FSEQ FSSET FSOR FMEQ FMAND FMOR
+                return False
+            if op_hi == 0x16:  # FSAND
+                imm12 = (((pair.lower >> 21) & 1) << 11) | (pair.lower & 0x7FF)
+                if imm12 & ~0x00F:
+                    return False
+    return True
+
+
 def emit(path, elf_path, debug=0, old_schedule=False, old_sync=False, defer=True, defer_poison=False,
          merge=True, general_defer=True, poison_branching=False):
     overlays = load_overlays(elf_path)
@@ -1443,6 +1536,7 @@ def emit(path, elf_path, debug=0, old_schedule=False, old_sync=False, defer=True
         overlays = overlays + merged_overlays(overlays)
     out = [HEADER % (os.path.basename(__file__), debug)]
     report = []
+    elide = mac_elision_allowed([vu_isa.decode_image(o.blob, o.vu_address, PC_MASK) for o in overlays])
     for overlay in overlays:
         pairs = vu_isa.decode_image(overlay.blob, overlay.vu_address, PC_MASK)
         if old_schedule:
@@ -1454,6 +1548,7 @@ def emit(path, elf_path, debug=0, old_schedule=False, old_sync=False, defer=True
         emitter = NativeEmitter(overlay, pairs, schedule, out, debug, old_sync, defer, defer_poison,
                                 general_defer)
         emitter.poison_branching = poison_branching
+        emitter.mac_elide_allowed = elide
         emitter.emit()
         queued = sum(1 for pc in pairs if any(schedule.get(pc, (False, False))))
         report.append((overlay, len(pairs), queued, emitter))
@@ -1468,6 +1563,9 @@ def emit(path, elf_path, debug=0, old_schedule=False, old_sync=False, defer=True
                       " | ".join(traits) or "0u", e.name, e.name))
     out.append("};")
     out.append("const unsigned g_vuNativeOverlayCount = %d;" % len(report))
+    out.append("// Session 33: status bits the MAC-flag elision leaves stale (the MAC-derived sticky bits, which")
+    out.append("// nothing in this microcode reads - mac_elision_allowed); the recompiler's verify ignores them.")
+    out.append("const uint32_t g_vuNativeStatusIgnore = 0x%03Xu;" % (0x3C0 if elide else 0))
     out.append("")
 
     problems = check(out)
@@ -1479,11 +1577,12 @@ def emit(path, elf_path, debug=0, old_schedule=False, old_sync=False, defer=True
     with open(path, "w", newline="\n") as handle:
         handle.write("\n".join(out))
     print("wrote %s (%d lines)" % (path, len(out)))
+    print("MAC-flag elision: %s" % ("on (sticky status bits 0x3C0 not kept)" if elide else "off"))
     for overlay, count, queued, e in report:
         print("  %-14s %4d pairs  %3d flag-queued (%3d deferred, %3d across branches)  %2d bail  vf=%d nf=%d(entry %d) vi=%d backups=%d%s"
               % (e.name, count, queued, len(e.deferred), len(e.deferred_general), len(e.bails), len(e.vf), len(e.nf),
                  len([r for r in e.nf if r in e.entry_live]), len(e.vi_regs), len(e.bk_regs),
-                 "  VU0-safe" if e.vu0_safe else ""))
+                 ("  VU0-safe" if e.vu0_safe else "") + ("  mac-elided %d" % e.mac_elided if e.mac_elide else "")))
         for pc, why in sorted(e.bails.items()):
             if why not in ("empty",):
                 print("      bail 0x%04X: %s" % (pc, why))

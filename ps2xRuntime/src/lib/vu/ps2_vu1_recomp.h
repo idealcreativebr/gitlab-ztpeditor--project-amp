@@ -85,6 +85,9 @@ extern const VuOverlay g_vuOverlays[];
 extern const unsigned g_vuOverlayCount;
 extern const VuOverlay g_vuNativeOverlays[];
 extern const unsigned g_vuNativeOverlayCount;
+// Status bits the native overlays leave stale - the MAC-derived sticky bits, when no instruction in
+// the microcode can read them (vu_native.py mac_elision_allowed; session 33). 0 = none.
+extern const uint32_t g_vuNativeStatusIgnore;
 
 // TEMP diag counters for the native overlays, printed with PS2X_VU_RECOMP_STATS.
 extern uint64_t g_vuNativeFmacSlow;

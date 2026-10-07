@@ -778,7 +778,13 @@ void VU1RecompAccess::verifyEnd(VU1Interpreter &vu, const uint8_t *vuData, uint3
     if (got.r != want.r) { bad = badNonFlag = true; reportField(startPc, "R", got.r, want.r); }
     // MAC and status are the two the flag elision deliberately leaves stale.
     if (got.mac != want.mac) { bad = true; reportField(startPc, "MAC", got.mac, want.mac); }
-    if (got.status != want.status) { bad = true; reportField(startPc, "status", got.status, want.status); }
+    // MAC-flag elision (session 33) does not keep the sticky bits nothing in this microcode reads.
+    const uint32_t statusMask = g_useNative ? ~g_vuNativeStatusIgnore : ~0u;
+    if ((got.status & statusMask) != (want.status & statusMask))
+    {
+        bad = true;
+        reportField(startPc, "status", got.status, want.status);
+    }
     if (got.clip != want.clip) { bad = badNonFlag = true; reportField(startPc, "CLIP", got.clip, want.clip); }
     if (got.pc != want.pc) { bad = badNonFlag = true; reportField(startPc, "PC", got.pc, want.pc); }
     // What PATH1 SENT (session 18) - a store during a kick can change a packet and leave no trace in

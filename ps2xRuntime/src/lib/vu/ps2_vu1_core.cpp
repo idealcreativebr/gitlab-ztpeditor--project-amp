@@ -2619,8 +2619,14 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         decodeCache = m_decodedCodeCache.data();
     }
 
-    const int previousRoundingMode = std::fegetround();
-    const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
+    // The VU rounds toward zero. All float maths here is SSE, so the mode is MXCSR's: set it
+    // directly, and only when it differs (session 33: fegetround + fesetround, which also write the
+    // x87 control word, were 1.6% of the VIF1 worker - once per VU program, ~40k a second).
+    const unsigned int previousCsr = _mm_getcsr();
+    const unsigned int vuCsr = (previousCsr & ~static_cast<unsigned int>(_MM_ROUND_MASK)) | _MM_ROUND_TOWARD_ZERO;
+    const bool useVuRounding = vuCsr != previousCsr;
+    if (useVuRounding)
+        _mm_setcsr(vuCsr);
     const uint64_t budgetEnd = m_cycle + maxCycles;
     if (m_unit == Unit::VU1)
         ++ps2xgfx::g_census.vuRuns; // TEMP diag
@@ -2845,8 +2851,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     m_state.cycles = m_cycle;
     if (verifying)
         VU1RecompAccess::verifyEnd(*this, vuData, dataSize, verifyStartPc);
-    if (useVuRounding && previousRoundingMode != -1)
-        std::fesetround(previousRoundingMode);
+    if (useVuRounding)
+        _mm_setcsr(previousCsr);
     if (g_vuTimeEnabled)
     {
         noteVuTime(std::chrono::steady_clock::now() - vuTimeStart,

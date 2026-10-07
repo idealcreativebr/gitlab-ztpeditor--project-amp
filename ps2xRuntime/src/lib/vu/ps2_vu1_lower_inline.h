@@ -514,12 +514,12 @@ __forceinline void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, ui
                 int ftf = (instr >> 23) & 0x3;
                 const float num = normalizeOperand(m_state.vf[vfS][fsf]);
                 const float den = normalizeOperand(m_state.vf[vfT][ftf]);
-                ++ps2xgfx::g_census.vuDivTotal; // TEMP diag (session 15): positive control
+                PS2X_VU_COUNT(++ps2xgfx::g_census.vuDivTotal); // TEMP diag (session 15): positive control
                 uint32_t statusDi = 0u;
                 float result = 0.0f;
                 if (den == 0.0f)
                 {
-                    ++ps2xgfx::g_census.vuDivZero; // TEMP diag (session 15)
+                    PS2X_VU_COUNT(++ps2xgfx::g_census.vuDivZero); // TEMP diag (session 15)
                     statusDi = num == 0.0f ? 0x10u : 0x20u;
                     result = std::signbit(num) != std::signbit(den)
                                  ? -std::numeric_limits<float>::max()
@@ -529,7 +529,7 @@ __forceinline void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, ui
                 {
                     result = num / den;
                     if (result > 1.0e30f || result < -1.0e30f)
-                        ++ps2xgfx::g_census.vuDivHuge; // TEMP diag (session 15)
+                        PS2X_VU_COUNT(++ps2xgfx::g_census.vuDivHuge); // TEMP diag (session 15)
                 }
                 uint32_t ignoredFlags = 0u;
                 result = normalizeResult(result, ignoredFlags);
@@ -551,18 +551,18 @@ __forceinline void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, ui
                 const float num = normalizeOperand(m_state.vf[vfS][fsf]);
                 const float radicand = normalizeOperand(m_state.vf[vfT][ftf]);
                 const float den = std::sqrt(std::fabs(radicand));
-                ++ps2xgfx::g_census.vuDivTotal; // TEMP diag (session 15): positive control
+                PS2X_VU_COUNT(++ps2xgfx::g_census.vuDivTotal); // TEMP diag (session 15): positive control
                 uint32_t statusDi = radicand < 0.0f ? 0x10u : 0u;
                 float result = 0.0f;
                 if (den != 0.0f)
                 {
                     result = num / den;
                     if (result > 1.0e30f || result < -1.0e30f)
-                        ++ps2xgfx::g_census.vuDivHuge; // TEMP diag (session 15)
+                        PS2X_VU_COUNT(++ps2xgfx::g_census.vuDivHuge); // TEMP diag (session 15)
                 }
                 else
                 {
-                    ++ps2xgfx::g_census.vuRsqrtZero; // TEMP diag (session 15)
+                    PS2X_VU_COUNT(++ps2xgfx::g_census.vuRsqrtZero); // TEMP diag (session 15)
                     statusDi = num == 0.0f ? 0x10u : 0x20u;
                     result = std::signbit(num)
                                  ? -std::numeric_limits<float>::max()
