@@ -17,6 +17,7 @@
 #include "imgui.h"
 #include "raylib.h"
 
+#include <thread>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -464,6 +465,28 @@ namespace
         }
         else
             hint("The game keeps its own steady 60 Hz clock. On a G-SYNC / FreeSync display this is smooth and tear-free.");
+
+        // Session 32: how the PS2's graphics work is spread over the CPU (read at start).
+        heading("Performance");
+        static const char *kThreads[] = {"Automatic", "Fewer threads (2-4 core PCs)", "More threads (6+ cores)"};
+        int threads = std::clamp(hs.cpuThreads, 0, 2);
+        if (ImGui::Combo("CPU threads", &threads, kThreads, IM_ARRAYSIZE(kThreads)))
+        {
+            hs.cpuThreads = threads;
+            changed = true;
+        }
+        {
+            char text[260];
+            std::snprintf(text, sizeof(text),
+                          "Takes effect the next time the game starts. %sThis PC has %u logical processors%s.",
+                          threads == 1 ? "Fewer: the PS2's graphics processing shares the game's thread - less CPU in all, best "
+                                         "when there are few cores. "
+                          : threads == 2 ? "More: it gets threads of its own, which run in parallel on a PC with many cores. "
+                                         : "",
+                          std::thread::hardware_concurrency(),
+                          threads == 0 ? (hostCpuThreadsFewer() ? ": Automatic uses fewer threads" : ": Automatic uses more threads") : "");
+            hint(text);
+        }
         return changed;
     }
 

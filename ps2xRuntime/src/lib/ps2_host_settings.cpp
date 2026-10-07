@@ -76,6 +76,14 @@ namespace
     }
 }
 
+bool hostCpuThreadsFewer()
+{
+    // The game thread, the main thread, the VIF1 worker and the GIF worker are all busy every
+    // frame: on four logical processors or fewer they cannot each have one (session 32).
+    const unsigned n = std::thread::hardware_concurrency();
+    return n != 0u && n <= 4u;
+}
+
 HostSettings &hostSettings()
 {
     return g_settings;
@@ -114,6 +122,10 @@ void hostSettingsLoad()
         {
             s.bilinear = number != 0;
             s.scaleFilter = s.bilinear ? std::max(1, s.scaleFilter) : 0;
+        }
+        else if (key == "cpu_threads")
+        {
+            s.cpuThreads = std::clamp(number, 0, 2);
         }
         else if (key == "scale_filter")
         {
@@ -311,6 +323,8 @@ void hostSettingsSave()
         << "intro_seen=" << (s.introSeen ? 1 : 0) << "\n"
         << "# launcher: 1 = start at the launcher, the game waiting at its title screen behind it\n"
         << "launcher=" << (s.launcher ? 1 : 0) << "\n"
+        << "# cpu_threads: 0 = automatic, 1 = fewer threads (PCs with 2-4 logical processors), 2 = more threads\n"
+        << "cpu_threads=" << s.cpuThreads << "\n"
         << "# disc: the game disc - a disc image path, or drive:<letter> for a DVD drive (empty = ask)\n"
         << "disc=" << s.discSource << "\n";
 }

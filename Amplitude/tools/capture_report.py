@@ -93,6 +93,9 @@ def main():
             print('  ' + line)
     if 'summary.txt' not in files:
         print('  (no summary.txt - the game did not close normally)')
+    for line in files.get('log.txt', '').splitlines():
+        if '[threads]' in line or 'the game renders on' in line or '[system] WARNING' in line:
+            print('  log: ' + line[line.find(']') + 2:])
 
     frames = rows(files, 'frames.csv')
     samples = rows(files, 'samples.csv')

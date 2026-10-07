@@ -701,7 +701,7 @@ namespace catchuptrace
         static const bool s_on = []()
         {
             const char *value = std::getenv("PS2X_CATCHUP_TRACE");
-            return value != nullptr && *value != 0 && *value != '0';
+            return (value != nullptr && *value != 0 && *value != '0') || capture::enabled();
         }();
         return s_on;
     }

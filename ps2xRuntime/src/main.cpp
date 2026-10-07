@@ -249,9 +249,11 @@ int main(int argc, char *argv[])
         }
         if (captureOn)
         {
-            // The per-frame timeline (catchuptrace) with its slow-event lines, the audio pull rate
-            // and every screen change - all into the capture's stamped log.
-            for (const char *name : {"PS2X_CATCHUP_TRACE", "PS2X_AUDIO_STATS", "PS2X_SCREEN_LOG"})
+            // The audio pull rate and every screen change, into the capture's stamped log. The
+            // per-frame timeline and the cheap slow-event lines follow capture::enabled() itself;
+            // NOT PS2X_CATCHUP_TRACE, whose per-command timing read the clock twice per primitive
+            // (a third of the GS execution time on one PC - the first capture build's own cost).
+            for (const char *name : {"PS2X_AUDIO_STATS", "PS2X_SCREEN_LOG"})
             {
 #if defined(_WIN32)
                 _putenv_s(name, "1");

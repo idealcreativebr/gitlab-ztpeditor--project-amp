@@ -82,6 +82,11 @@ struct HostSettings
     bool introSeen = false;
     // The launcher (session 23): the game starts behind it and waits at the title screen until Play.
     bool launcher = true;
+    // Session 32: how the PS2's graphics work is spread over CPU threads (read at start). 0 =
+    // automatic (fewer on a PC with few logical processors - hostCpuThreadsFewer), 1 = fewer (VIF1/VU1
+    // and GS packets on the game thread: less CPU in all and no threads fighting over 2-4 cores),
+    // 2 = more (their own threads, which a PC with many cores runs in parallel).
+    int cpuThreads = 0;
     // Online play: the DNS server every lookup goes to first - PS Rewired's, which answers the
     // game's original server names (a console player types it into the network configuration).
     // Empty = the host's own resolver only. PS2X_ONLINE_DNS overrides it.
@@ -123,6 +128,8 @@ void hostDisplayNoteVideoLatency(int64_t flipToShownNs);
 void hostDisplayResetVideoLatency(); // the window changed: measured afresh (main thread)
 
 HostSettings &hostSettings();
+// Session 32: does "automatic" CPU threads mean fewer threads on this PC (few logical processors)?
+bool hostCpuThreadsFewer();
 void hostSettingsLoad();
 void hostSettingsSave();
 // Hands the online DNS server to the network layer (after hostSettingsLoad).

@@ -24,6 +24,7 @@
 #include <unordered_map>
 #include <iostream>
 #include <thread>
+#include "runtime/ps2_host_settings.h"
 #include <condition_variable>
 #include <deque>
 #include "ThreadNaming.h"
@@ -327,11 +328,36 @@ namespace
     // Default ON since the end of session 16 (4 #143: frame dumps identical to the synchronous path
     // within the harness's own noise, VU verify clean on the worker). PS2X_VIF1_ASYNC=0 runs every
     // job inline on the EE thread - the reference for any A/B.
-    const bool g_vif1Async = []()
+    // Session 32: on a PC with few logical processors the worker threads (VIF1 + GIF, beside the EE
+    // and the main thread) fight over them - a one-CPU test drew 24 game frames a second with them
+    // and 49 without, and inline is less CPU in all (no hand-offs). So: the setting cpu_threads
+    // (0 automatic, 1 fewer, 2 more), automatic = inline when hostCpuThreadsFewer(); the variable
+    // still overrides both. Decided at first use - main() has set the settings up by then.
+    bool vif1AsyncWanted()
     {
-        const char *value = std::getenv("PS2X_VIF1_ASYNC");
-        return value == nullptr || *value == 0 || *value != '0';
-    }();
+        static const bool s_async = []()
+        {
+            const char *value = std::getenv("PS2X_VIF1_ASYNC");
+            bool async = true;
+            const char *why = "PS2X_VIF1_ASYNC";
+            if (value != nullptr && *value != 0)
+                async = *value != '0';
+            else if (hostSettings().cpuThreads == 1 || hostSettings().cpuThreads == 2)
+            {
+                async = hostSettings().cpuThreads == 2;
+                why = "the CPU threads setting";
+            }
+            else
+            {
+                async = !hostCpuThreadsFewer();
+                why = "automatic";
+            }
+            std::fprintf(stderr, "[threads] VIF1/VU1 and GS packets %s (%s; %u logical processors)\n",
+                         async ? "on their own threads" : "on the game thread", why, std::thread::hardware_concurrency());
+            return async;
+        }();
+        return s_async;
+    }
     // ...and only inside the game runner: see ps2EnableVif1Async.
     std::atomic<bool> g_vif1AsyncRuntime{false};
 
@@ -3400,8 +3426,7 @@ void PS2Memory::processPendingTransfers()
     }
     m_pendingGifTransfers.clear();
 
-    const bool vif1Async = g_vif1Async && g_vif1AsyncRuntime.load(std::memory_order_relaxed) &&
-                           m_vu1Data != nullptr;
+    const bool vif1Async = g_vif1AsyncRuntime.load(std::memory_order_relaxed) && m_vu1Data != nullptr && vif1AsyncWanted();
     // With the worker, PATH3 is handed on HERE, before any VIF1 job is queued below (session 18).
     // The worker submits into the same arbiter as soon as it has a job, so the drain that used to
     // follow the enqueue raced with it on the arbiter's queue.

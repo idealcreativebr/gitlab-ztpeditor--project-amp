@@ -1349,6 +1349,8 @@ namespace capture
                     if (std::sscanf(name.c_str(), "pid_%llu_luid_0x%llx_0x%llx", &pid, &hi, &lo) != 3)
                         continue;
                     const double v = items[i].FmtValue.doubleValue;
+                    if (!(v >= 0.0 && v <= 400.0)) // PDH's garbage for a new instance now and then
+                        continue;
                     const uint64_t luid = (hi << 32) | lo;
                     const bool is3d = name.find("engtype_3D") != std::string::npos;
                     const bool isCopy = name.find("engtype_Copy") != std::string::npos;

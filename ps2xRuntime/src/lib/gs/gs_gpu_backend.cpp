@@ -687,9 +687,27 @@ struct GSGpuBackend::Impl
 
     // ---------------- recording (GameThread) ----------------
     enum Kind : uint32_t { kDraw = 0u, kTransfer = 1u, kUpload = 2u, kClear = 3u, kReset = 4u };
+    // Session 32: a primitive as recorded - its vertices and the index of its GS state, which is
+    // stored once per change (`states`). Every primitive used to carry its own 184-byte copy of the
+    // state (a 312-byte record, ~7.8 MB a frame written by the GIF worker and read back here, and
+    // compared byte for byte per primitive): 128 bytes now, and the same state is an index compare.
+    struct RecordedPrim
+    {
+        std::array<GSVertex, 3> vertices;
+        uint8_t vertexCount;
+        uint32_t state;
+    };
+    // What addPrimitive reads, whichever way it was recorded.
+    struct PrimView
+    {
+        const std::array<GSVertex, 3> &vertices;
+        uint8_t vertexCount;
+        const GSDrawState &state;
+    };
     struct CommandList
     {
-        std::vector<GSPrimitiveBatch> draws;
+        std::vector<RecordedPrim> draws;
+        std::vector<GSDrawState> states;
         std::vector<GSTransferCommand> transfers;
         std::vector<std::vector<uint8_t>> uploads;
         std::vector<std::pair<GSContext, uint32_t>> clears;
@@ -697,6 +715,7 @@ struct GSGpuBackend::Impl
         void reset()
         {
             draws.clear();
+            states.clear();
             transfers.clear();
             uploads.clear();
             clears.clear();
@@ -723,6 +742,94 @@ struct GSGpuBackend::Impl
     bool glTried = false;
     bool glReady = false;
     GLuint program = 0, vao = 0, vbo = 0;
+    // Session 32: what applyState last gave the driver (valid within a segment - see endSegment),
+    // the program's uniform values (they live in the program object: valid while it lives), and a
+    // sampler object per filter / wrap combination (no glTexParameteri per draw).
+    struct GlShadow
+    {
+        GLint scissor[4] = {};
+        bool depthTest = false, blend = false;
+        GLenum depthFunc = 0, eq = 0, src = 0, dst = 0;
+        bool depthMask = false;
+        uint8_t colorMask = 0;
+        float blendAlpha = -1.0f;
+        GLuint texture = 0, sampler = 0;
+        // Whether the depth / blend / texture values above are what GL has: a full send skips
+        // the ones its own draw does not use, so they are unknown until the next draw that does.
+        bool depthKnown = false, blendKnown = false, textureKnown = false;
+    } shadow;
+    bool shadowValid = false;
+    struct UniformSlot
+    {
+        bool valid = false;
+        int32_t v[4] = {};
+    };
+    UniformSlot uniformCache[64];
+    GLuint samplers[8] = {};
+    static bool stateCacheOn()
+    {
+        static const bool s_on = []()
+        {
+            const char *value = std::getenv("PS2X_GPU_STATE_CACHE");
+            return !(value != nullptr && *value == '0');
+        }();
+        return s_on;
+    }
+    // A uniform set only when its value changed (ints and float bits compared as words).
+    bool uniformChanged(GLint loc, const int32_t *v, int count)
+    {
+        if (loc < 0)
+            return false;
+        if (loc >= 64 || !stateCacheOn())
+            return true;
+        UniformSlot &slot = uniformCache[loc];
+        if (slot.valid && std::memcmp(slot.v, v, sizeof(int32_t) * static_cast<size_t>(count)) == 0)
+            return false;
+        std::memcpy(slot.v, v, sizeof(int32_t) * static_cast<size_t>(count));
+        slot.valid = true;
+        return true;
+    }
+    void u1i(GLint loc, int a)
+    {
+        const int32_t v[1] = {a};
+        if (uniformChanged(loc, v, 1))
+            glUniform1i(loc, a);
+    }
+    void u3i(GLint loc, int a, int b, int c)
+    {
+        const int32_t v[3] = {a, b, c};
+        if (uniformChanged(loc, v, 3))
+            glUniform3i(loc, a, b, c);
+    }
+    void u4i(GLint loc, int a, int b, int c, int d)
+    {
+        const int32_t v[4] = {a, b, c, d};
+        if (uniformChanged(loc, v, 4))
+            glUniform4i(loc, a, b, c, d);
+    }
+    void u1f(GLint loc, float a)
+    {
+        int32_t v[1];
+        std::memcpy(v, &a, 4);
+        if (uniformChanged(loc, v, 1))
+            glUniform1f(loc, a);
+    }
+    void u2f(GLint loc, float a, float b)
+    {
+        const float f[2] = {a, b};
+        int32_t v[2];
+        std::memcpy(v, f, 8);
+        if (uniformChanged(loc, v, 2))
+            glUniform2f(loc, a, b);
+    }
+    void u3f(GLint loc, float a, float b, float c)
+    {
+        const float f[3] = {a, b, c};
+        int32_t v[3];
+        std::memcpy(v, f, 12);
+        if (uniformChanged(loc, v, 3))
+            glUniform3f(loc, a, b, c);
+    }
     GLint uTargetSize = -1, uTextured = -1, uFst = -1, uTfx = -1, uTcc = -1, uFog = -1;
     GLint uAte = -1, uAtst = -1, uAref = -1, uAfailPass = -1, uFba = -1, uWrapManual = -1;
     GLint uTarget16 = -1, uBlend = -1;
@@ -795,6 +902,8 @@ struct GSGpuBackend::Impl
     // always share state, and resolving it is the expensive part of recording a vertex.
     GSDrawState lastGsState{};
     bool haveLastGsState = false;
+    uint64_t lastStateKey = ~0ull;  // session 32: (execution serial << 32) | state index of lastGsState
+    uint64_t executionSerial = 0;
     DrawState lastState{};
 
     // GL state actually applied, to skip redundant calls.
@@ -893,6 +1002,20 @@ struct GSGpuBackend::Impl
         uRtt = glGetUniformLocation(program, "uRtt");
         uSampleSize = glGetUniformLocation(program, "uSampleSize");
         uTexa = glGetUniformLocation(program, "uTexa");
+        for (UniformSlot &slot : uniformCache)
+            slot.valid = false;
+        if (stateCacheOn() && glad_glGenSamplers != nullptr && glad_glBindSampler != nullptr)
+        {
+            glGenSamplers(8, samplers);
+            for (int i = 0; i < 8; ++i)
+            {
+                const GLint filter = (i & 1) ? GL_LINEAR : GL_NEAREST;
+                glSamplerParameteri(samplers[i], GL_TEXTURE_MIN_FILTER, filter);
+                glSamplerParameteri(samplers[i], GL_TEXTURE_MAG_FILTER, filter);
+                glSamplerParameteri(samplers[i], GL_TEXTURE_WRAP_S, (i & 2) ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+                glSamplerParameteri(samplers[i], GL_TEXTURE_WRAP_T, (i & 4) ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+            }
+        }
 
         glGenVertexArrays(1, &vao);
         glGenBuffers(1, &vbo);
@@ -1165,7 +1288,7 @@ struct GSGpuBackend::Impl
     // 1024x1024 texture at v 3.6-445.4; refreshing to the declared 1024 rows brought the whole
     // buffer back from the GPU and re-seeded it (~7 ms at 5x) whenever the game had uploaded
     // anything into the memory below it - its overlay's textures, at each ramp in and out.
-    static uint32_t staleRowsSampled(const GSPrimitiveBatch &batch, const DrawState &ds)
+    static uint32_t staleRowsSampled(const PrimView &batch, const DrawState &ds)
     {
         const uint32_t h = ds.texH;
         const bool repeats = ds.wrapModeV == 0u || ds.wrapModeV == 3u;
@@ -2325,19 +2448,20 @@ struct GSGpuBackend::Impl
     // PS2X_CATCHUP_TRACE (diag, session 28): where a single slow draw command's time went.
     double lastDecodeMs = 0.0, lastTexUploadMs = 0.0;
     char lastTexDesc[96] = {};
-    void addPrimitive(const GSPrimitiveBatch &batch)
+    void addPrimitive(const PrimView &batch, uint64_t stateKey)
     {
         static const bool s_trace = []()
         {
             const char *value = std::getenv("PS2X_CATCHUP_TRACE");
-            return value != nullptr && *value != 0 && *value != '0';
+            return (value != nullptr && *value != 0 && *value != '0') || capture::enabled();
         }();
         stats.prims++;
         DrawState ds;
-        if (haveLastGsState && std::memcmp(&batch.state, &lastGsState, sizeof(GSDrawState)) == 0 &&
-            !targets[lastState.target].cpuDirty)
+        if (haveLastGsState && !targets[lastState.target].cpuDirty &&
+            (stateKey == lastStateKey || std::memcmp(&batch.state, &lastGsState, sizeof(GSDrawState)) == 0))
         {
             ds = lastState;
+            lastStateKey = stateKey;
         }
         else
         {
@@ -2349,6 +2473,7 @@ struct GSGpuBackend::Impl
             lastGsState = batch.state;
             lastState = ds;
             haveLastGsState = true;
+            lastStateKey = stateKey;
             const double rms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count();
             if (s_trace && rms > 5.0)
                 std::fprintf(stderr, "[gs-draw] resolve %.2f ms: texture decode %.2f + GL upload %.2f (%s) | writebacks %llu, "
@@ -2564,80 +2689,236 @@ struct GSGpuBackend::Impl
         if (appliedValid && pass == appliedPass && std::memcmp(&s, &applied, sizeof(DrawState)) == 0)
             return;
 
-        const int n = static_cast<int>(scale);
-        glScissor(s.sx0 * n, s.sy0 * n, std::max<int>(0, static_cast<int>(s.sx1) - s.sx0 + 1) * n,
-                  std::max<int>(0, static_cast<int>(s.sy1) - s.sy0 + 1) * n);
-
-        // Depth: larger Z is nearer on the GS, so its GEQUAL/GREATER map straight across.
-        static const GLenum kDepthFunc[4] = {GL_NEVER, GL_ALWAYS, GL_GEQUAL, GL_GREATER};
-        glDepthFunc(s.zte ? kDepthFunc[s.ztst & 3u] : GL_ALWAYS);
-        bool depthWrite = !s.zmask;
-        uint8_t colorMask = s.colorMask;
-        const bool twoPass = s.ate && s.atst != 1u && s.afail != 0u;
-        if (pass == 1)
+        if (!stateCacheOn())
         {
-            switch (s.afail)
+            const int n = static_cast<int>(scale);
+            glScissor(s.sx0 * n, s.sy0 * n, std::max<int>(0, static_cast<int>(s.sx1) - s.sx0 + 1) * n,
+                      std::max<int>(0, static_cast<int>(s.sy1) - s.sy0 + 1) * n);
+
+            // Depth: larger Z is nearer on the GS, so its GEQUAL/GREATER map straight across.
+            static const GLenum kDepthFunc[4] = {GL_NEVER, GL_ALWAYS, GL_GEQUAL, GL_GREATER};
+            glDepthFunc(s.zte ? kDepthFunc[s.ztst & 3u] : GL_ALWAYS);
+            bool depthWrite = !s.zmask;
+            uint8_t colorMask = s.colorMask;
+            const bool twoPass = s.ate && s.atst != 1u && s.afail != 0u;
+            if (pass == 1)
             {
-            case 1: depthWrite = false; break;                                 // FB_ONLY
-            case 2: colorMask = 0u; break;                                     // ZB_ONLY
-            case 3: depthWrite = false; colorMask &= 0x7u; break;              // RGB_ONLY
-            default: break;
+                switch (s.afail)
+                {
+                case 1: depthWrite = false; break;                                 // FB_ONLY
+                case 2: colorMask = 0u; break;                                     // ZB_ONLY
+                case 3: depthWrite = false; colorMask &= 0x7u; break;              // RGB_ONLY
+                default: break;
+                }
             }
-        }
-        glDepthMask(depthWrite ? GL_TRUE : GL_FALSE);
-        glColorMask((colorMask & 1u) ? GL_TRUE : GL_FALSE, (colorMask & 2u) ? GL_TRUE : GL_FALSE,
-                    (colorMask & 4u) ? GL_TRUE : GL_FALSE, (colorMask & 8u) ? GL_TRUE : GL_FALSE);
+            glDepthMask(depthWrite ? GL_TRUE : GL_FALSE);
+            glColorMask((colorMask & 1u) ? GL_TRUE : GL_FALSE, (colorMask & 2u) ? GL_TRUE : GL_FALSE,
+                        (colorMask & 4u) ? GL_TRUE : GL_FALSE, (colorMask & 8u) ? GL_TRUE : GL_FALSE);
 
-        if (s.abe)
-        {
-            GLenum eq = GL_FUNC_ADD, src = GL_ONE, dst = GL_ZERO;
-            if (!blendFactors(s, eq, src, dst))
-                stats.unsupportedBlend++;
-            if (s.blendC == 1u)
-                stats.destAlphaFactor++;
-            glEnable(GL_BLEND);
-            glBlendEquationSeparate(eq, GL_FUNC_ADD);
-            glBlendFuncSeparate(src, dst, GL_ONE, GL_ZERO); // the GS writes As, it never blends alpha
-            glBlendColor(0.0f, 0.0f, 0.0f, std::min(1.0f, static_cast<float>(s.fix) / 128.0f));
+            if (s.abe)
+            {
+                GLenum eq = GL_FUNC_ADD, src = GL_ONE, dst = GL_ZERO;
+                if (!blendFactors(s, eq, src, dst))
+                    stats.unsupportedBlend++;
+                if (s.blendC == 1u)
+                    stats.destAlphaFactor++;
+                glEnable(GL_BLEND);
+                glBlendEquationSeparate(eq, GL_FUNC_ADD);
+                glBlendFuncSeparate(src, dst, GL_ONE, GL_ZERO); // the GS writes As, it never blends alpha
+                glBlendColor(0.0f, 0.0f, 0.0f, std::min(1.0f, static_cast<float>(s.fix) / 128.0f));
+            }
+            else
+            {
+                glDisable(GL_BLEND);
+            }
+
+            glUniform1i(uTextured, s.texture != 0u ? 1 : 0);
+            glUniform1i(uFst, s.fst);
+            glUniform1i(uTfx, s.tfx);
+            glUniform1i(uTcc, s.tcc);
+            glUniform1i(uFog, s.fog);
+            glUniform3f(uFogCol, s.fogR, s.fogG, s.fogB);
+            glUniform1i(uAte, (s.ate && s.atst != 1u) ? 1 : 0);
+            glUniform1i(uAtst, s.atst);
+            glUniform1i(uAref, s.aref);
+            glUniform1i(uAfailPass, twoPass ? pass : 0);
+            glUniform1i(uFba, s.fba);
+            glUniform1i(uTarget16, isPsm16(t.psm) ? 1 : 0);
+            glUniform1i(uBlend, s.abe);
+            glUniform1f(uZMax, static_cast<float>(s.zMax));
+            if (s.texture != 0u)
+            {
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, s.texture);
+                const GLint filter = s.filter ? GL_LINEAR : GL_NEAREST;
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, s.wrapModeU == 1u ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, s.wrapModeV == 1u ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+                glUniform2f(uTexSize, static_cast<float>(s.texW), static_cast<float>(s.texH));
+                glUniform1i(uWrapManual, s.wrapManual);
+                glUniform4i(uWrapU, s.wrapModeU, s.wrapMinU, s.wrapMaxU, s.texW);
+                glUniform4i(uWrapV, s.wrapModeV, s.wrapMinV, s.wrapMaxV, s.texH);
+                glUniform1i(uRtt, s.rtt);
+                if (s.rtt != 0u)
+                {
+                    glUniform2f(uSampleSize, static_cast<float>(s.sampW), static_cast<float>(s.sampH));
+                    glUniform3i(uTexa, s.ta0, s.ta1, s.aem);
+                }
+            }
         }
         else
         {
-            glDisable(GL_BLEND);
-        }
-
-        glUniform1i(uTextured, s.texture != 0u ? 1 : 0);
-        glUniform1i(uFst, s.fst);
-        glUniform1i(uTfx, s.tfx);
-        glUniform1i(uTcc, s.tcc);
-        glUniform1i(uFog, s.fog);
-        glUniform3f(uFogCol, s.fogR, s.fogG, s.fogB);
-        glUniform1i(uAte, (s.ate && s.atst != 1u) ? 1 : 0);
-        glUniform1i(uAtst, s.atst);
-        glUniform1i(uAref, s.aref);
-        glUniform1i(uAfailPass, twoPass ? pass : 0);
-        glUniform1i(uFba, s.fba);
-        glUniform1i(uTarget16, isPsm16(t.psm) ? 1 : 0);
-        glUniform1i(uBlend, s.abe);
-        glUniform1f(uZMax, static_cast<float>(s.zMax));
-        if (s.texture != 0u)
-        {
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, s.texture);
-            const GLint filter = s.filter ? GL_LINEAR : GL_NEAREST;
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, s.wrapModeU == 1u ? GL_CLAMP_TO_EDGE : GL_REPEAT);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, s.wrapModeV == 1u ? GL_CLAMP_TO_EDGE : GL_REPEAT);
-            glUniform2f(uTexSize, static_cast<float>(s.texW), static_cast<float>(s.texH));
-            glUniform1i(uWrapManual, s.wrapManual);
-            glUniform4i(uWrapU, s.wrapModeU, s.wrapMinU, s.wrapMaxU, s.texW);
-            glUniform4i(uWrapV, s.wrapModeV, s.wrapMinV, s.wrapMaxV, s.texH);
-            glUniform1i(uRtt, s.rtt);
-            if (s.rtt != 0u)
+            // Session 32: only what changed goes to the driver (AMD's and Intel's GL drivers do that
+            // work on this thread - the laptops' main thread), filter and wrap come from sampler
+            // objects (no glTexParameteri per draw), and a draw that neither tests nor writes depth
+            // runs with the depth test OFF: the 32-bit depth buffer is not touched for it at all -
+            // a read and a write per pixel saved at full internal resolution (the HUD, glows,
+            // movie panels, every 2D sprite). PS2X_GPU_STATE_CACHE=0 is the old path.
+            const bool full = !shadowValid || !appliedValid;
+            if (full)
+                shadow.depthKnown = shadow.blendKnown = shadow.textureKnown = false;
+            const int n = static_cast<int>(scale);
+            const GLint sc[4] = {s.sx0 * n, s.sy0 * n, std::max<int>(0, static_cast<int>(s.sx1) - s.sx0 + 1) * n,
+                                 std::max<int>(0, static_cast<int>(s.sy1) - s.sy0 + 1) * n};
+            if (full || std::memcmp(sc, shadow.scissor, sizeof(sc)) != 0)
             {
-                glUniform2f(uSampleSize, static_cast<float>(s.sampW), static_cast<float>(s.sampH));
-                glUniform3i(uTexa, s.ta0, s.ta1, s.aem);
+                glScissor(sc[0], sc[1], sc[2], sc[3]);
+                std::memcpy(shadow.scissor, sc, sizeof(sc));
             }
+            static const GLenum kDepthFuncs[4] = {GL_NEVER, GL_ALWAYS, GL_GEQUAL, GL_GREATER};
+            const GLenum depthFunc = s.zte ? kDepthFuncs[s.ztst & 3u] : GL_ALWAYS;
+            bool depthWrite = !s.zmask;
+            uint8_t colorMask = s.colorMask;
+            const bool twoPass = s.ate && s.atst != 1u && s.afail != 0u;
+            if (pass == 1)
+            {
+                switch (s.afail)
+                {
+                case 1: depthWrite = false; break;                    // FB_ONLY
+                case 2: colorMask = 0u; break;                        // ZB_ONLY
+                case 3: depthWrite = false; colorMask &= 0x7u; break; // RGB_ONLY
+                default: break;
+                }
+            }
+            const bool depthTest = depthFunc != GL_ALWAYS || depthWrite;
+            if (full || depthTest != shadow.depthTest)
+            {
+                if (depthTest)
+                    glEnable(GL_DEPTH_TEST);
+                else
+                    glDisable(GL_DEPTH_TEST);
+                shadow.depthTest = depthTest;
+            }
+            if (depthTest)
+            {
+                if (!shadow.depthKnown || shadow.depthFunc != depthFunc)
+                {
+                    glDepthFunc(depthFunc);
+                    shadow.depthFunc = depthFunc;
+                }
+                if (!shadow.depthKnown || shadow.depthMask != depthWrite)
+                {
+                    glDepthMask(depthWrite ? GL_TRUE : GL_FALSE);
+                    shadow.depthMask = depthWrite;
+                }
+                shadow.depthKnown = true;
+            }
+            if (full || shadow.colorMask != colorMask)
+            {
+                glColorMask((colorMask & 1u) ? GL_TRUE : GL_FALSE, (colorMask & 2u) ? GL_TRUE : GL_FALSE,
+                            (colorMask & 4u) ? GL_TRUE : GL_FALSE, (colorMask & 8u) ? GL_TRUE : GL_FALSE);
+                shadow.colorMask = colorMask;
+            }
+            if (s.abe)
+            {
+                GLenum eq = GL_FUNC_ADD, src = GL_ONE, dst = GL_ZERO;
+                if (!blendFactors(s, eq, src, dst))
+                    stats.unsupportedBlend++;
+                if (s.blendC == 1u)
+                    stats.destAlphaFactor++;
+                if (full || !shadow.blend)
+                {
+                    glEnable(GL_BLEND);
+                    shadow.blend = true;
+                }
+                if (!shadow.blendKnown || shadow.eq != eq)
+                {
+                    glBlendEquationSeparate(eq, GL_FUNC_ADD);
+                    shadow.eq = eq;
+                }
+                if (!shadow.blendKnown || shadow.src != src || shadow.dst != dst)
+                {
+                    glBlendFuncSeparate(src, dst, GL_ONE, GL_ZERO); // the GS writes As, it never blends alpha
+                    shadow.src = src;
+                    shadow.dst = dst;
+                }
+                const float alpha = std::min(1.0f, static_cast<float>(s.fix) / 128.0f);
+                if (!shadow.blendKnown || shadow.blendAlpha != alpha)
+                {
+                    glBlendColor(0.0f, 0.0f, 0.0f, alpha);
+                    shadow.blendAlpha = alpha;
+                }
+                shadow.blendKnown = true;
+            }
+            else if (full || shadow.blend)
+            {
+                glDisable(GL_BLEND);
+                shadow.blend = false;
+            }
+
+            u1i(uTextured, s.texture != 0u ? 1 : 0);
+            u1i(uFst, s.fst);
+            u1i(uTfx, s.tfx);
+            u1i(uTcc, s.tcc);
+            u1i(uFog, s.fog);
+            u3f(uFogCol, s.fogR, s.fogG, s.fogB);
+            u1i(uAte, (s.ate && s.atst != 1u) ? 1 : 0);
+            u1i(uAtst, s.atst);
+            u1i(uAref, s.aref);
+            u1i(uAfailPass, twoPass ? pass : 0);
+            u1i(uFba, s.fba);
+            u1i(uTarget16, isPsm16(t.psm) ? 1 : 0);
+            u1i(uBlend, s.abe);
+            u1f(uZMax, static_cast<float>(s.zMax));
+            if (s.texture != 0u)
+            {
+                if (!shadow.textureKnown || shadow.texture != s.texture)
+                {
+                    glActiveTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, s.texture);
+                    shadow.texture = s.texture;
+                }
+                const uint32_t si = (s.filter ? 1u : 0u) | (s.wrapModeU == 1u ? 2u : 0u) | (s.wrapModeV == 1u ? 4u : 0u);
+                if (samplers[0] != 0u)
+                {
+                    if (!shadow.textureKnown || shadow.sampler != samplers[si])
+                    {
+                        glBindSampler(0, samplers[si]);
+                        shadow.sampler = samplers[si];
+                    }
+                }
+                else
+                {
+                    const GLint filter = s.filter ? GL_LINEAR : GL_NEAREST;
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, s.wrapModeU == 1u ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, s.wrapModeV == 1u ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+                }
+                shadow.textureKnown = true;
+                u2f(uTexSize, static_cast<float>(s.texW), static_cast<float>(s.texH));
+                u1i(uWrapManual, s.wrapManual);
+                u4i(uWrapU, s.wrapModeU, s.wrapMinU, s.wrapMaxU, s.texW);
+                u4i(uWrapV, s.wrapModeV, s.wrapMinV, s.wrapMaxV, s.texH);
+                u1i(uRtt, s.rtt);
+                if (s.rtt != 0u)
+                {
+                    u2f(uSampleSize, static_cast<float>(s.sampW), static_cast<float>(s.sampH));
+                    u3i(uTexa, s.ta0, s.ta1, s.aem);
+                }
+            }
+            shadowValid = true;
         }
         applied = s;
         appliedPass = pass;
@@ -2676,6 +2957,9 @@ struct GSGpuBackend::Impl
     // back-face culling, no depth or scissor test, nothing of ours bound.
     void endGlWork(const GLint savedViewport[4])
     {
+        if (samplers[0] != 0u)
+            glBindSampler(0, 0); // raylib's textures keep their own filtering
+        shadowValid = false;
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3]);
         glDisable(GL_DEPTH_TEST);
@@ -2706,6 +2990,7 @@ struct GSGpuBackend::Impl
         glBindVertexArray(vao);
         glBindBuffer(GL_ARRAY_BUFFER, vbo);
         glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(verts.size() * sizeof(Vertex)), verts.data(), GL_STREAM_DRAW);
+        shadowValid = false; // session 32: see applyState
         for (const DrawItem &item : items)
         {
             const DrawState &s = item.state;
@@ -2891,7 +3176,15 @@ struct GSGpuBackend::Impl
             {
             case kDraw:
                 if (glTried && !glReady)
-                    cpu.Submit(list.draws[index]); // GL failed: rasterize on the CPU instead
+                {
+                    // GL failed: rasterize on the CPU instead
+                    const RecordedPrim &prim = list.draws[index];
+                    GSPrimitiveBatch batch;
+                    batch.vertices = prim.vertices;
+                    batch.vertexCount = prim.vertexCount;
+                    batch.state = list.states[prim.state];
+                    cpu.Submit(batch);
+                }
                 else
                     stats.droppedNoGl++;
                 break;
@@ -2909,6 +3202,7 @@ struct GSGpuBackend::Impl
         std::lock_guard<std::mutex> execLock(execMutex);
         const auto start = std::chrono::steady_clock::now();
         const bool haveGl = glAvailable() && ensureGl();
+        ++executionSerial; // state indices restart with every list
         if (!haveGl)
         {
             executeWithoutGl(list);
@@ -2935,7 +3229,13 @@ struct GSGpuBackend::Impl
             const auto k0 = s_breakdown ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             switch (kind)
             {
-            case kDraw: addPrimitive(list.draws[index]); break;
+            case kDraw:
+            {
+                const RecordedPrim &prim = list.draws[index];
+                addPrimitive(PrimView{prim.vertices, prim.vertexCount, list.states[prim.state]},
+                             (executionSerial << 32) | prim.state);
+                break;
+            }
             case kTransfer: doTransfer(list.transfers[index]); break;
             case kUpload: doUpload(list.uploads[index]); break;
             case kClear: doClear(list.clears[index].first, list.clears[index].second); break;
@@ -2956,6 +3256,15 @@ struct GSGpuBackend::Impl
             writebackAll();
         endGlWork(viewport);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        // Session 32: capturing, a long execution is still logged - its total, without the
+        // per-command timing (two clock reads per primitive).
+        static const bool s_captureLong = capture::enabled();
+        if (!s_breakdown && s_captureLong && ms > 8.0)
+            std::fprintf(stderr, "[gs-exec] %.2f ms: %zu commands (%zu draws, %zu transfers, %zu uploads) | tex decodes %llu (%llu texels), "
+                                 "segments %llu, new targets %zu\n",
+                         ms, list.order.size(), list.draws.size(), list.transfers.size(), list.uploads.size(),
+                         (unsigned long long)(stats.texDecodes - decodesBefore), (unsigned long long)(stats.texTexels - texelsBefore),
+                         (unsigned long long)(stats.segments - segsBefore), targets.size() - targetsBefore);
         if (s_breakdown && ms > 8.0)
             std::fprintf(stderr,
                          "[gs-exec] %.2f ms: draw %.2f (%u, max %.2f) transfer %.2f (%u, max %.2f) upload %.2f (%u, max %.2f) "
@@ -3449,8 +3758,11 @@ void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
         m_impl->recCv.wait(lock, [&]()
                            { return m_impl->recording.draws.size() < kMaxRecordedDraws || m_impl->hostWantsGsLock; });
     }
-    m_impl->appendLocked(Impl::kDraw, static_cast<uint32_t>(m_impl->recording.draws.size()));
-    m_impl->recording.draws.push_back(batch);
+    Impl::CommandList &rec = m_impl->recording;
+    if (rec.states.empty() || std::memcmp(&rec.states.back(), &batch.state, sizeof(GSDrawState)) != 0)
+        rec.states.push_back(batch.state);
+    m_impl->appendLocked(Impl::kDraw, static_cast<uint32_t>(rec.draws.size()));
+    rec.draws.push_back(Impl::RecordedPrim{batch.vertices, batch.vertexCount, static_cast<uint32_t>(rec.states.size() - 1u)});
 }
 
 void GSGpuBackend::BeginTransfer(const GSTransferCommand &command)

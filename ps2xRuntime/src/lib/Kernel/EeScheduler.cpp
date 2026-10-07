@@ -119,7 +119,10 @@ namespace
         const auto now = std::chrono::steady_clock::now();
         if (g_vblank.windowStart.time_since_epoch().count() == 0)
             g_vblank.windowStart = now;
-        const double late = std::chrono::duration<double, std::milli>(now - hostDeadline).count();
+        // The boot's first VBlanks have no host deadline (epoch): not "75 hours late".
+        const double late = hostDeadline.time_since_epoch().count() != 0
+                                ? std::chrono::duration<double, std::milli>(now - hostDeadline).count()
+                                : 0.0;
         capture::vblank(late);
         ++g_vblank.count;
         g_vblank.late2 += late > 2.0;
@@ -3029,9 +3032,21 @@ void EeScheduler::vblankPacerLoop()
         }
         // A checkpoint every millisecond, so processDueDeadlines can hold the cycle count to the
         // wall clock between VBlanks as well as deliver a late one.
+        // Session 32: a VBlank already overdue (the EE behind - all the time on a slow CPU) left
+        // `wake` in the past, so sleep_until returned at once and this loop SPUN until the EE got to
+        // a checkpoint: 17% of a core on a 2-core Celeron (up to 52% on a 4-core laptop), taken from
+        // the very thread it was waiting for. Overdue = the flag is already up: look again in 1 ms.
+        // PS2X_PACER_OLD=1: the spinning loop (the A/B).
+        static const bool s_oldPacer = []()
+        {
+            const char *value = std::getenv("PS2X_PACER_OLD");
+            return value != nullptr && *value == '1';
+        }();
+        const auto now = std::chrono::steady_clock::now();
         const auto wake = std::chrono::steady_clock::time_point(std::chrono::nanoseconds(deadline)) +
                           kVBlankLagTolerance + std::chrono::microseconds(250);
-        std::this_thread::sleep_until(std::min(wake, std::chrono::steady_clock::now() + std::chrono::milliseconds(1)));
+        std::this_thread::sleep_until(wake > now || s_oldPacer ? std::min(wake, now + std::chrono::milliseconds(1))
+                                                               : now + std::chrono::milliseconds(1));
         if (!m_stopRequested.load(std::memory_order_acquire))
             m_checkpointPending.store(true, std::memory_order_release);
     }
