@@ -1,5 +1,6 @@
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "ThreadNaming.h"
+#include "runtime/ps2_host_settings.h" // hostPlaceHotThread
 #include <algorithm>
 #include <condition_variable>
 #include <cstdlib>
@@ -244,6 +245,7 @@ void GifArbiter::enableAsync(std::atomic<uint32_t> *pendingCounter)
     async->thread = std::thread([this, async]()
                                 {
         ThreadNaming::SetCurrentThreadName("GifWorker");
+        hostPlaceHotThread("GifWorker");
         for (;;)
         {
             AsyncState::Batch batch;

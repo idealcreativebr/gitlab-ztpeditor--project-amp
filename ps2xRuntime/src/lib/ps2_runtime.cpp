@@ -3979,6 +3979,7 @@ void PS2Runtime::run()
     std::thread gameThread([&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
+        hostPlaceHotThread("GameThread");
         try
         {
             // The R5900 FPU's float mode for all guest code (4 #168); re-applied every VBlank.

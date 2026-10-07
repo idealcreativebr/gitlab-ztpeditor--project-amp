@@ -6,6 +6,7 @@
 #include "ps2x/iop/host_net.h"
 
 #include <algorithm>
+#include <bit>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -82,6 +83,35 @@ bool hostCpuThreadsFewer()
     // frame: on four logical processors or fewer they cannot each have one (session 32).
     const unsigned n = std::thread::hardware_concurrency();
     return n != 0u && n <= 4u;
+}
+
+// Session 33: Windows handles most device interrupts on logical processor 0 (and 1, its SMT sibling).
+// In an uncapped run on a 16-core desktop CPU 0 spent ~20% of its time in the GPU's interrupt handler
+// and DPCs (dxgkrnl, nvlddmkm), CPU 1 ~6% (USB), every other CPU under 1% (ETW s33_bm1) - and the game
+// thread lost that time whenever the scheduler put it there. So the hot threads leave those two out of
+// their affinity - only when the process has more than 4 logical processors (with fewer, each one is
+// needed). PS2X_AVOID_CPU0=0 turns it off.
+void hostPlaceHotThread(const char *name)
+{
+#if defined(_WIN32)
+    static const bool s_enabled = []()
+    {
+        const char *value = std::getenv("PS2X_AVOID_CPU0");
+        return value == nullptr || *value == 0 || *value != '0';
+    }();
+    if (!s_enabled)
+        return;
+    DWORD_PTR processMask = 0, systemMask = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &processMask, &systemMask))
+        return;
+    const DWORD_PTR mask = processMask & ~static_cast<DWORD_PTR>(3);
+    if (std::popcount(static_cast<uint64_t>(processMask)) <= 4 || std::popcount(static_cast<uint64_t>(mask)) < 4)
+        return;
+    if (SetThreadAffinityMask(GetCurrentThread(), mask) != 0)
+        std::fprintf(stderr, "[threads] %s kept off logical processors 0-1\n", name ? name : "thread");
+#else
+    (void)name;
+#endif
 }
 
 HostSettings &hostSettings()

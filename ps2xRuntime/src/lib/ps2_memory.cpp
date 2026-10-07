@@ -501,6 +501,7 @@ struct Vif1AsyncWorker
     void run()
     {
         ThreadNaming::SetCurrentThreadName("Vif1Worker");
+        hostPlaceHotThread("Vif1Worker");
         for (;;)
         {
             Job job;

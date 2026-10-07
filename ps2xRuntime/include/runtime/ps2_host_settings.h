@@ -130,6 +130,9 @@ void hostDisplayResetVideoLatency(); // the window changed: measured afresh (mai
 HostSettings &hostSettings();
 // Session 32: does "automatic" CPU threads mean fewer threads on this PC (few logical processors)?
 bool hostCpuThreadsFewer();
+// Session 33: keep the calling thread (the game thread and the VIF1/GIF workers) off logical
+// processors 0 and 1, where Windows handles most device interrupts. See the definition.
+void hostPlaceHotThread(const char *name);
 void hostSettingsLoad();
 void hostSettingsSave();
 // Hands the online DNS server to the network layer (after hostSettingsLoad).
