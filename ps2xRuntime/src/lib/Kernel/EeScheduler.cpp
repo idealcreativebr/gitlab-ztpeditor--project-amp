@@ -119,10 +119,13 @@ namespace
         const auto now = std::chrono::steady_clock::now();
         if (g_vblank.windowStart.time_since_epoch().count() == 0)
             g_vblank.windowStart = now;
-        // The boot's first VBlanks have no host deadline (epoch): not "75 hours late".
-        const double late = hostDeadline.time_since_epoch().count() != 0
-                                ? std::chrono::duration<double, std::milli>(now - hostDeadline).count()
-                                : 0.0;
+        // The boot's first VBlanks have no real host deadline (the epoch, or a period after it): not
+        // "25 hours late". Anything over 10 s is that, not lateness.
+        double late = hostDeadline.time_since_epoch().count() != 0
+                          ? std::chrono::duration<double, std::milli>(now - hostDeadline).count()
+                          : 0.0;
+        if (late > 10000.0)
+            late = 0.0;
         capture::vblank(late);
         ++g_vblank.count;
         g_vblank.late2 += late > 2.0;

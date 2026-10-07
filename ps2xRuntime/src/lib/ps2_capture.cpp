@@ -2,6 +2,7 @@
 // DXGI, PDH and the power APIs, none of which may share one with raylib.
 
 #include "runtime/ps2_capture.h"
+#include "runtime/ps2_latency.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1084,6 +1085,7 @@ namespace capture
             bool haveLuid = false;
             // guest
             float lastSongTicks = 0.0f;
+            uint64_t lastFlips = 0; // latency::flipCount(): the game's own frames (DISPFB writes)
             // frames
             std::deque<Row> pendingRows;
             std::map<std::string, ContextStats> contexts;
@@ -1434,7 +1436,12 @@ namespace capture
             // Frames of the last second.
             std::vector<Row> windowRows;
             processRows(s, context, final, windowRows);
-            uint32_t frames = 0, repeats = 0, skips = 0, hitches = 0, catchups = 0, gameFrames = 0, marked = 0;
+            uint32_t frames = 0, repeats = 0, skips = 0, hitches = 0, catchups = 0, marked = 0;
+            // The game's own frame rate: its flips. (A frame row's "flip" is only the flip seen by the
+            // time the frame was latched - with the VIF1/GS work on the game thread most come later.)
+            const uint64_t flipsNow = latency::flipCount();
+            const uint32_t gameFrames = s.lastFlips != 0u && flipsNow >= s.lastFlips ? static_cast<uint32_t>(flipsNow - s.lastFlips) : 0u;
+            s.lastFlips = flipsNow;
             double worst = 0;
             for (const Row &r : windowRows)
             {
@@ -1451,8 +1458,6 @@ namespace capture
                 if (r.intervalMs > 25.0)
                     ++hitches;
                 worst = std::max(worst, r.intervalMs);
-                if (r.flipMs >= 0.0 && r.dtick >= 1)
-                    ++gameFrames;
                 if (r.marked)
                     ++marked;
             }
