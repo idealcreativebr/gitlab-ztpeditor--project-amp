@@ -14,6 +14,13 @@
 #include <mutex>
 
 #include "gs/ps2_gif_arbiter.h"
+#ifndef PS2_ALWAYS_INLINE // same definition as ps2_address.h, which includes this header
+#if defined(_MSC_VER)
+#define PS2_ALWAYS_INLINE __forceinline
+#else
+#define PS2_ALWAYS_INLINE inline __attribute__((always_inline))
+#endif
+#endif
 #if defined(_MSC_VER)
 #include <intrin.h>
 #elif defined(USE_SSE2NEON)
@@ -405,7 +412,7 @@ public:
     // pile up until enough have passed for a timer interrupt to be possible, or a timer register is
     // read or written - the only two ways anything can observe the timers - and are applied in one
     // step, which the arithmetic makes exact (the remainder carries).
-    uint32_t advanceEeTimers(uint64_t eeCycles) noexcept
+    PS2_ALWAYS_INLINE uint32_t advanceEeTimers(uint64_t eeCycles) noexcept
     {
         m_eeTimerPendingCycles += eeCycles;
         if (m_eeTimerPendingCycles < m_eeTimerQuietCycles)

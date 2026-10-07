@@ -83,7 +83,8 @@ namespace ps2_stubs
 // target can be equal to an outer frame's own entry PC or fallthrough PC, and that frame then
 // swallows the suspension, discards the resume point and continues with the abandoned
 // callee's registers. This serial makes the suspension explicit and unambiguous.
-static thread_local uint64_t t_guestSuspendSerial = 0u;
+constinit thread_local uint64_t g_ps2GuestSuspendSerial = 0u;
+constinit thread_local Ps2DispatchHistory g_ps2DispatchHistory; // ps2_runtime.h (session 33)
 static std::atomic<uint64_t> g_suspendSwallowed{0u};
 static std::atomic<uint64_t> g_suspendTotal{0u};
 static std::atomic<uint64_t> g_suspendPropagated{0u};
@@ -290,15 +291,6 @@ namespace
     constexpr uint32_t EXCEPTION_VECTOR_TLB_REFILL = 0x80000000u;
     constexpr uint32_t EXCEPTION_VECTOR_BOOT = 0xBFC00200u;
 
-    struct DispatchHistory
-    {
-        std::array<uint32_t, 64> pcs{};
-        uint32_t next = 0u;
-        bool wrapped = false;
-    };
-
-    thread_local DispatchHistory g_dispatchHistory;
-
     bool computeFileCrc32(const std::string &path, uint32_t &crcOut)
     {
         std::ifstream file(path, std::ios::binary);
@@ -343,7 +335,7 @@ namespace
 
     void pushDispatchPc(uint32_t pc)
     {
-        DispatchHistory &h = g_dispatchHistory;
+        Ps2DispatchHistory &h = g_ps2DispatchHistory;
         h.pcs[h.next] = pc;
         h.next = (h.next + 1u) % static_cast<uint32_t>(h.pcs.size());
         if (h.next == 0u)
@@ -354,7 +346,7 @@ namespace
 
     std::string formatDispatchHistory()
     {
-        const DispatchHistory &h = g_dispatchHistory;
+        const Ps2DispatchHistory &h = g_ps2DispatchHistory;
         const uint32_t count = h.wrapped ? static_cast<uint32_t>(h.pcs.size()) : h.next;
         if (count == 0u)
         {
@@ -2593,6 +2585,11 @@ namespace
     const bool g_dispatchTracing = g_callProfileSeconds != 0u || !traceCallTargets().empty();
 }
 
+// Session 33: the inline call path (ps2_runtime_inline.h) runs unless a diagnostic needs every call
+// to come through dispatchGuestBranchSlow.
+extern const bool g_ps2DispatchFastPath =
+    !g_dispatchTracing && g_checkpointStress == 0u && !suspendLegacy() && !AGRESSIVE_LOGS;
+
 // PS2X_CALL_PROFILE and PS2X_TRACE_CALLS, for a call about to be dispatched.
 static void traceGuestCall(uint8_t *rdram, R5900Context *ctx, uint32_t targetPc, uint32_t sourcePc)
 {
@@ -2645,13 +2642,13 @@ static void traceGuestCall(uint8_t *rdram, R5900Context *ctx, uint32_t targetPc,
     }
 }
 
-bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
-                                     R5900Context *ctx,
-                                     uint32_t targetPc,
-                                     uint32_t sourcePc,
-                                     uint32_t fallthroughPc,
-                                     GuestBranchKind kind,
-                                     const char *debugName)
+bool PS2Runtime::dispatchGuestBranchSlow(uint8_t *rdram,
+                                         R5900Context *ctx,
+                                         uint32_t targetPc,
+                                         uint32_t sourcePc,
+                                         uint32_t fallthroughPc,
+                                         GuestBranchKind kind,
+                                         const char *debugName)
 {
     ctx->pc = targetPc;
     const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
@@ -2681,8 +2678,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     // this charge bounds straight-line call chains that have no local loop.
     if (m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
     {
-        ++t_guestSuspendSerial;
-        g_suspendTotal.fetch_add(1u, std::memory_order_relaxed);
+        eeCheckpointFired();
         return false;
     }
 
@@ -2692,7 +2688,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         if (++s_stressCounter >= g_checkpointStress)
         {
             s_stressCounter = 0u;
-            ++t_guestSuspendSerial;
+            ++g_ps2GuestSuspendSerial;
             g_suspendTotal.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
@@ -2711,70 +2707,23 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         }
 
         ctx->pc = targetPc;
-        ++t_guestSuspendSerial; // an unwind: the scheduler resumes at ctx->pc
+        ++g_ps2GuestSuspendSerial; // an unwind: the scheduler resumes at ctx->pc
         return false;
     }
 
     if (targetFn == nullptr)
     {
-        reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
-
-        const MissingFunctionPolicy policy = missingFunctionPolicy();
-
-        if (policy == MissingFunctionPolicy::SkipCallDebug && isCall)
-        {
-            ctx->pc = fallthroughPc;
-            return true;
-        }
-
-        if (policy == MissingFunctionPolicy::ContinueToTarget)
-        {
-            ctx->pc = targetPc;
-            return true;
-        }
-
-        ++t_guestSuspendSerial;
-        return false;
+        return dispatchMissingCall(rdram, ctx, targetPc, sourcePc, fallthroughPc, kind, debugName);
     }
 
     pushDispatchPc(targetPc); // lookupFunction's crash-report history
     const uint32_t entryPc = ctx->pc;
-    const uint64_t suspendSerialBefore = t_guestSuspendSerial;
+    const uint64_t suspendSerialBefore = g_ps2GuestSuspendSerial;
     targetFn(rdram, ctx, this);
 
-    if (t_guestSuspendSerial != suspendSerialBefore)
+    if (g_ps2GuestSuspendSerial != suspendSerialBefore)
     {
-        g_suspendPropagated.fetch_add(1u, std::memory_order_relaxed);
-        // Something below us hit an EE safe point, so the whole subtree was abandoned and
-        // ctx->pc is the address the scheduler must resume at - not a return address and not
-        // a "callee finished" signal. Propagate the unwind untouched.
-        const uint32_t limit = suspendTraceLimit();
-        if (limit != 0u && (ctx->pc == entryPc || ctx->pc == fallthroughPc))
-        {
-            const uint64_t seen = g_suspendSwallowed.fetch_add(1u, std::memory_order_relaxed);
-            if (seen < limit)
-            {
-                std::cerr << "[suspend-swallow] #" << std::dec << (seen + 1u)
-                          << std::hex
-                          << " source=0x" << sourcePc
-                          << " target=0x" << targetPc
-                          << " entry=0x" << entryPc
-                          << " fallthrough=0x" << fallthroughPc
-                          << " resumePc=0x" << ctx->pc
-                          << " (" << (ctx->pc == entryPc ? "entry" : "fallthrough") << " match)"
-                          << " op=" << (debugName ? debugName : "<unknown>")
-                          << " kind=" << describeGuestBranchKind(kind)
-                          << std::dec << std::endl;
-            }
-        }
-        else if (ctx->pc == entryPc || ctx->pc == fallthroughPc)
-        {
-            g_suspendSwallowed.fetch_add(1u, std::memory_order_relaxed);
-        }
-        if (limit != 0u)
-        {
-            reportSuspendStats();
-        }
+        noteCalleeSuspended(ctx, targetPc, sourcePc, entryPc, fallthroughPc, kind, debugName);
         if (!suspendLegacy())
         {
             return false;
@@ -2783,7 +2732,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
 
     if (isStopRequested() || ctx->pc == 0u)
     {
-        ++t_guestSuspendSerial;
+        ++g_ps2GuestSuspendSerial;
         return false;
     }
 
@@ -2800,8 +2749,80 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return true;
     }
 
-    ++t_guestSuspendSerial;
+    ++g_ps2GuestSuspendSerial;
     return false;
+}
+
+// A call whose target has no generated function, after its checkpoint was taken.
+bool PS2Runtime::dispatchMissingCall(uint8_t *rdram,
+                                     R5900Context *ctx,
+                                     uint32_t targetPc,
+                                     uint32_t sourcePc,
+                                     uint32_t fallthroughPc,
+                                     GuestBranchKind kind,
+                                     const char *debugName)
+{
+    const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
+    reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
+
+    const MissingFunctionPolicy policy = missingFunctionPolicy();
+
+    if (policy == MissingFunctionPolicy::SkipCallDebug && isCall)
+    {
+        ctx->pc = fallthroughPc;
+        return true;
+    }
+
+    if (policy == MissingFunctionPolicy::ContinueToTarget)
+    {
+        ctx->pc = targetPc;
+        return true;
+    }
+
+    ++g_ps2GuestSuspendSerial;
+    return false;
+}
+
+// A callee suspended at an EE safe point: the counters and the swallow diagnostic (session 9).
+void PS2Runtime::noteCalleeSuspended(const R5900Context *ctx,
+                                     uint32_t targetPc,
+                                     uint32_t sourcePc,
+                                     uint32_t entryPc,
+                                     uint32_t fallthroughPc,
+                                     GuestBranchKind kind,
+                                     const char *debugName)
+{
+    g_suspendPropagated.fetch_add(1u, std::memory_order_relaxed);
+    // Something below us hit an EE safe point, so the whole subtree was abandoned and
+    // ctx->pc is the address the scheduler must resume at - not a return address and not
+    // a "callee finished" signal. Propagate the unwind untouched.
+    const uint32_t limit = suspendTraceLimit();
+    if (limit != 0u && (ctx->pc == entryPc || ctx->pc == fallthroughPc))
+    {
+        const uint64_t seen = g_suspendSwallowed.fetch_add(1u, std::memory_order_relaxed);
+        if (seen < limit)
+        {
+            std::cerr << "[suspend-swallow] #" << std::dec << (seen + 1u)
+                      << std::hex
+                      << " source=0x" << sourcePc
+                      << " target=0x" << targetPc
+                      << " entry=0x" << entryPc
+                      << " fallthrough=0x" << fallthroughPc
+                      << " resumePc=0x" << ctx->pc
+                      << " (" << (ctx->pc == entryPc ? "entry" : "fallthrough") << " match)"
+                      << " op=" << (debugName ? debugName : "<unknown>")
+                      << " kind=" << describeGuestBranchKind(kind)
+                      << std::dec << std::endl;
+        }
+    }
+    else if (ctx->pc == entryPc || ctx->pc == fallthroughPc)
+    {
+        g_suspendSwallowed.fetch_add(1u, std::memory_order_relaxed);
+    }
+    if (limit != 0u)
+    {
+        reportSuspendStats();
+    }
 }
 
 void PS2Runtime::SignalException(R5900Context *ctx, PS2Exception exception)
@@ -3754,16 +3775,13 @@ void PS2Runtime::postEeEvent(EeEvent event)
     m_eeScheduler->postEvent(event);
 }
 
-bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
+// eeCheckpointDue (inline, ps2_runtime_inline.h) found a checkpoint due: a backward edge inside a
+// generated function suspends the same way a dispatch does.
+bool PS2Runtime::eeCheckpointFired() noexcept
 {
-    if (m_eeScheduler->checkpointDue(cycles))
-    {
-        // A backward edge inside a generated function suspends the same way a dispatch does.
-        ++t_guestSuspendSerial;
-        g_suspendTotal.fetch_add(1u, std::memory_order_relaxed);
-        return true;
-    }
-    return false;
+    ++g_ps2GuestSuspendSerial;
+    g_suspendTotal.fetch_add(1u, std::memory_order_relaxed);
+    return true;
 }
 
 bool PS2Runtime::eeSpinCheckpoint() noexcept

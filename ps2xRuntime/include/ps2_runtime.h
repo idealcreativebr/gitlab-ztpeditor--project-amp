@@ -336,10 +336,36 @@ public:
     bool registerFunction(uint32_t address, RecompiledFunction func);
     RecompiledFunction lookupFunction(uint32_t address);
     bool hasFunction(uint32_t address) const;
-    bool dispatchGuestBranch(uint8_t *rdram,
+    // Every JAL/JALR/J/JR the generated code cannot resolve inside its own function. The call kinds
+    // run inline (ps2_runtime_inline.h); everything else, and every unusual case, goes to
+    // dispatchGuestBranchSlow (session 33).
+    inline bool dispatchGuestBranch(uint8_t *rdram,
+                                    R5900Context *ctx,
+                                    uint32_t targetPc,
+                                    uint32_t sourcePc,
+                                    uint32_t fallthroughPc,
+                                    GuestBranchKind kind,
+                                    const char *debugName);
+    bool dispatchGuestBranchSlow(uint8_t *rdram,
+                                 R5900Context *ctx,
+                                 uint32_t targetPc,
+                                 uint32_t sourcePc,
+                                 uint32_t fallthroughPc,
+                                 GuestBranchKind kind,
+                                 const char *debugName);
+    // The inline call path's rare halves: a call target with no generated function (after the
+    // checkpoint was taken), and a callee that suspended at an EE safe point.
+    bool dispatchMissingCall(uint8_t *rdram,
                              R5900Context *ctx,
                              uint32_t targetPc,
                              uint32_t sourcePc,
+                             uint32_t fallthroughPc,
+                             GuestBranchKind kind,
+                             const char *debugName);
+    void noteCalleeSuspended(const R5900Context *ctx,
+                             uint32_t targetPc,
+                             uint32_t sourcePc,
+                             uint32_t entryPc,
                              uint32_t fallthroughPc,
                              GuestBranchKind kind,
                              const char *debugName);
@@ -402,7 +428,9 @@ public:
     EeScheduler &eeScheduler();
     const EeScheduler &eeScheduler() const;
     void postEeEvent(EeEvent event);
-    bool eeCheckpointDue(uint32_t cycles = 32u) noexcept;
+    inline bool eeCheckpointDue(uint32_t cycles = 32u) noexcept;
+    // A checkpoint that fired (the generated code unwinds to the scheduler); always true.
+    bool eeCheckpointFired() noexcept;
     // The backward edge of a loop the recompiler proved is a pure spin-wait (no stores, calls or
     // loop-carried registers: only an outside change to memory can end it). With PS2X_SPIN_SKIP on
     // - the default in PS2X_UNCAPPED runs - the EE clock jumps to the next event instead of
@@ -573,5 +601,27 @@ extern const uint32_t g_ps2RecompiledFunctionTableBase;
 extern const uint32_t g_ps2RecompiledFunctionTableEnd;
 extern const uint32_t g_ps2RecompiledFunctionTableSlotCount;
 extern PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable[];
+
+// The dispatch state the inline call path shares with ps2_runtime.cpp (session 33).
+// g_ps2GuestSuspendSerial: bumped by every EE safe-point unwind, so a frame can tell "my callee
+// suspended" from "my callee returned" (session 9). g_ps2DispatchHistory: the last 64 call targets,
+// for crash reports. g_ps2DispatchFastPath: false when a diagnostic needs every call to go
+// through dispatchGuestBranchSlow (PS2X_TRACE_CALLS, call profiling, checkpoint stress, legacy
+// suspend semantics).
+struct Ps2DispatchHistory
+{
+    std::array<uint32_t, 64> pcs{};
+    uint32_t next = 0u;
+    bool wrapped = false;
+};
+// constinit: no lazy-initialisation check on every access from another file (MSVC calls
+// __dyn_tls_on_demand_init otherwise).
+extern thread_local constinit uint64_t g_ps2GuestSuspendSerial;
+extern thread_local constinit Ps2DispatchHistory g_ps2DispatchHistory;
+extern const bool g_ps2DispatchFastPath;
+
+// The inline halves need EeScheduler's definition; ee_scheduler.h includes this file first, then
+// ps2_runtime_inline.h after its own class - so either include order ends with both complete.
+#include "runtime/ee_scheduler.h"
 
 #endif // PS2_RUNTIME_H

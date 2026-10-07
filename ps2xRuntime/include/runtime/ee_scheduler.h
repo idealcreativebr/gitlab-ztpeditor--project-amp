@@ -277,7 +277,7 @@ public:
     // nothing pending, no deadline or timer interrupt reached, time slice not over - stays inline;
     // it used to be three calls across translation units, with the EE timers stepped every time
     // (session 17). Same decisions as before, in the same order: checkpointDueSlow.
-    [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept
+    [[nodiscard]] PS2_ALWAYS_INLINE bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept
     {
         const uint64_t elapsed = cycles != 0u ? cycles : 1u;
         m_eeCycle += elapsed;
@@ -484,3 +484,6 @@ private:
     EeKernelSnapshot m_snapshot;
     uint64_t m_snapshotSequence = 0;
 };
+
+// Session 33: the inline halves of PS2Runtime's checkpoint and call dispatch (need this class).
+#include "ps2_runtime_inline.h"

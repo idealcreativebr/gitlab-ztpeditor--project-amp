@@ -903,36 +903,25 @@ static inline void Ps2SetGprLow64(R5900Context *ctx, int reg, __m128i new_low)
     }
 }
 
-#define SET_GPR_U32(ctx_ptr, reg_idx, val)                                \
-    do                                                                    \
-    {                                                                     \
-        if ((reg_idx) != 0)                                               \
-        {                                                                 \
-            __m128i _newVal = _mm_cvtsi64_si128((int64_t)(int32_t)(val)); \
-                                                                          \
-            Ps2SetGprLow64(ctx_ptr, reg_idx, _newVal);                    \
-        }                                                                 \
-    } while (0)
+// A 32/64-bit result replaces the low doubleword and keeps the upper one - which is just a 64-bit
+// store into the register's first 8 bytes. Going through __m128i (Ps2SetGprLow64) made every MIPS
+// ALU op load the whole 128-bit register, merge, and store it back (session 33).
+static PS2_ALWAYS_INLINE void Ps2SetGprLow64Scalar(R5900Context *ctx, int reg, uint64_t value)
+{
+    if (reg != 0)
+    {
+        std::memcpy(&ctx->r[reg], &value, sizeof(value));
+    }
+}
 
-#define SET_GPR_S32(ctx_ptr, reg_idx, val)                                \
-    do                                                                    \
-    {                                                                     \
-        if ((reg_idx) != 0)                                               \
-        {                                                                 \
-            __m128i _newVal = _mm_cvtsi64_si128((int64_t)(int32_t)(val)); \
-            Ps2SetGprLow64(ctx_ptr, reg_idx, _newVal);                    \
-        }                                                                 \
-    } while (0)
+#define SET_GPR_U32(ctx_ptr, reg_idx, val) \
+    Ps2SetGprLow64Scalar(ctx_ptr, reg_idx, (uint64_t)(int64_t)(int32_t)(val))
 
-#define SET_GPR_U64(ctx_ptr, reg_idx, val)                       \
-    do                                                           \
-    {                                                            \
-        if ((reg_idx) != 0)                                      \
-        {                                                        \
-            __m128i _newVal = _mm_cvtsi64_si128((int64_t)(val)); \
-            Ps2SetGprLow64(ctx_ptr, reg_idx, _newVal);           \
-        }                                                        \
-    } while (0)
+#define SET_GPR_S32(ctx_ptr, reg_idx, val) \
+    Ps2SetGprLow64Scalar(ctx_ptr, reg_idx, (uint64_t)(int64_t)(int32_t)(val))
+
+#define SET_GPR_U64(ctx_ptr, reg_idx, val) \
+    Ps2SetGprLow64Scalar(ctx_ptr, reg_idx, (uint64_t)(val))
 
 #define SET_GPR_S64(ctx_ptr, reg_idx, val) SET_GPR_U64(ctx_ptr, reg_idx, val)
 

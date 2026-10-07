@@ -21,6 +21,13 @@ function(EnableFastReleaseMode TargetName)
                 /GS- # Disable Buffer Security Check (faster)
                 /Qspectre- # Disable Spectre mitigations (faster)
             >
+            # RelWithDebInfo is what ships (Release's /GL link never finishes on the generated code).
+            # CMake gives it /Ob1, which inlines only functions marked inline - so std::atomic's
+            # load()/store() helpers stayed calls in every hot path - and /GS cookies (session 33).
+            $<$<CONFIG:RelWithDebInfo>:
+                /Ob2 # inline as Release does
+                /GS- # no buffer security cookies, as Release
+            >
         )
 
         if(TARGET ${TargetName})
