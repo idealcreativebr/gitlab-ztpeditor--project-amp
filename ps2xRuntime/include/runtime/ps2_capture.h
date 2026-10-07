@@ -68,6 +68,7 @@ namespace capture
         GsSyncWaits,
         GsStaleRefreshes,
         GsFlipWaitUs,     // session 33: the guest waited at its flips for the GPU (GSGpuBackendNoteGuestFlip)
+        GsTexHashHits,    // session 33: texture re-decodes skipped - the bytes matched a cached decode
         GsCount
     };
 

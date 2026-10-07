@@ -1192,7 +1192,7 @@ namespace capture
         std::string rowCsv(const Row &r, float gpuMs)
         {
             return format("%llu,%.2f,%llu,%lld,%.2f,%.2f,%.2f,%.2f,%.2f,%u,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%llu,%llu,%llu,%llu,"
-                          "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.2f,%d,%d,%d,%.2f\n",
+                          "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.2f,%d,%d,%d,%.2f,%llu\n",
                           static_cast<unsigned long long>(r.index), r.tMs, static_cast<unsigned long long>(r.tick),
                           static_cast<long long>(r.dtick), r.intervalMs, r.postMs, r.waitMs, r.pumpMs, r.pumpMaxMs, r.pumps,
                           r.flipWaitMs, r.uploadMs, r.drawMs, r.fenceMs, r.swapMs, r.flipMs, r.vbLateMs, gpuMs,
@@ -1202,7 +1202,8 @@ namespace capture
                           static_cast<unsigned long long>(r.gs[GsSeedsInPlace]), static_cast<unsigned long long>(r.gs[GsTransfers]),
                           static_cast<unsigned long long>(r.gs[GsUploads]), static_cast<unsigned long long>(r.gs[GsSyncWaits]),
                           static_cast<unsigned long long>(r.gs[GsStaleRefreshes]), r.gsExecMs, r.prevFenceDone ? 1 : 0,
-                          r.skipped ? 1 : 0, r.marked ? 1 : 0, static_cast<double>(r.gs[GsFlipWaitUs]) / 1000.0);
+                          r.skipped ? 1 : 0, r.marked ? 1 : 0, static_cast<double>(r.gs[GsFlipWaitUs]) / 1000.0,
+                          static_cast<unsigned long long>(r.gs[GsTexHashHits]));
         }
 
         // Which stage of the present loop a slow frame spent its time in, in words.
@@ -1936,7 +1937,7 @@ namespace capture
         writeAll(g_framesFile,
                  "frame,t_ms,tick,dtick,interval_ms,post_ms,wait_ms,pump_ms,pump_max_ms,pumps,flipwait_ms,upload_ms,draw_ms,fence_ms,"
                  "swap_ms,flip_ms,vb_late_ms,gpu_ms,draws,prims,texdec,texels_k,writebacks,target_seeds,seeds_in_place,transfers,"
-                 "uploads,sync_waits,stale,gs_exec_ms,prev_fence_done,skipped,mark,gpu_wait_ms\n");
+                 "uploads,sync_waits,stale,gs_exec_ms,prev_fence_done,skipped,mark,gpu_wait_ms,tex_hash_hits\n");
         g_samplesFile = openOut(L"samples.csv");
         writeAll(g_samplesFile,
                  "t_s,song,song_pos_s,screen,config,frames,fps_shown,fps_game,repeats,skipped_ticks,hitches,worst_ms,catchups,marks,"

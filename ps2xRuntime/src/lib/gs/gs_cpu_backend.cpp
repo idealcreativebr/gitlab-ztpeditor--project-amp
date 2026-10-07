@@ -633,6 +633,65 @@ void GSCpuBackend::DecodeTexture(const GSDrawState &state, uint32_t width, uint3
     EnsureClutCache(rc, state);
     SetupPixelPipeline(rc, state);
     const PixelSetup &ps = rc.pixelSetup;
+    // Session 33: the texels in one pass (GSMem::ReadRect - the same reads, no call per texel),
+    // then converted in place. PS2X_GS_DECODE_OLD=1 = the per-texel loop below (the A/B).
+    static const bool s_oldDecode = []()
+    {
+        const char *value = std::getenv("PS2X_GS_DECODE_OLD");
+        return value != nullptr && *value != 0 && *value != '0';
+    }();
+    // PS2X_GS_DECODE_CHECK=1 (verification): every decode both ways, compared ([decode-check]).
+    static const bool s_checkDecode = []()
+    {
+        const char *value = std::getenv("PS2X_GS_DECODE_CHECK");
+        return value != nullptr && *value != 0 && *value != '0';
+    }();
+    std::vector<uint32_t> fastCopy;
+    uint32_t *fastOut = out;
+    if (s_checkDecode && !s_oldDecode)
+    {
+        fastCopy.resize(static_cast<size_t>(width) * height);
+        fastOut = fastCopy.data();
+    }
+    if (!s_oldDecode && m_vram && ps.readTexel &&
+        GSMem::ReadRect(ps.texPsm, m_vram, ps.texBase, ps.texBufferWidth, width, height, fastOut))
+    {
+        uint32_t *dst = fastOut; // converted in place
+        const size_t count = static_cast<size_t>(width) * height;
+        const uint8_t psm = static_cast<uint8_t>(ps.texPsm);
+        switch (ps.texelKind)
+        {
+        case PixelSetup::TexelKind::Direct:
+            for (size_t i = 0; i < count; ++i)
+                dst[i] = applyTexa(state.texa, psm, dst[i]);
+            break;
+        case PixelSetup::TexelKind::Rgba5551:
+            for (size_t i = 0; i < count; ++i)
+                dst[i] = applyTexa(state.texa, psm, Rgba5551ToRgba8888(dst[i]));
+            break;
+        case PixelSetup::TexelKind::Palettised:
+            if (rc.clutCacheValid)
+            {
+                const u32 mask = rc.clutCacheCount - 1u;
+                for (size_t i = 0; i < count; ++i)
+                    dst[i] = rc.clutCache[static_cast<u8>(dst[i]) & mask];
+            }
+            else
+            {
+                for (size_t i = 0; i < count; ++i)
+                    dst[i] = LookupClutUncached(state, static_cast<u8>(dst[i]), state.context.tex0.cbp,
+                                                state.context.tex0.cpsm, state.context.tex0.csm, state.context.tex0.csa,
+                                                psm);
+            }
+            break;
+        default:
+            for (size_t i = 0; i < count; ++i)
+                dst[i] = 0xFFFF00FFu;
+            break;
+        }
+        if (!s_checkDecode)
+            return;
+    }
     for (uint32_t v = 0; v < height; ++v)
     {
         for (uint32_t u = 0; u < width; ++u)
@@ -662,6 +721,20 @@ void GSCpuBackend::DecodeTexture(const GSDrawState &state, uint32_t width, uint3
             }
             out[static_cast<size_t>(v) * width + u] = texel;
         }
+    }
+    if (s_checkDecode && !fastCopy.empty())
+    {
+        static std::atomic<uint64_t> s_checked{0}, s_bad{0};
+        const bool same = std::memcmp(fastCopy.data(), out, fastCopy.size() * sizeof(uint32_t)) == 0;
+        const uint64_t checked = ++s_checked;
+        const uint64_t bad = same ? s_bad.load() : ++s_bad;
+        if (!same && bad <= 20u)
+            std::fprintf(stderr, "[decode-check] MISMATCH %ux%u psm=0x%X tbp=%u tbw=%u\n", width, height,
+                         static_cast<unsigned>(ps.texPsm), static_cast<unsigned>(ps.texBase),
+                         static_cast<unsigned>(ps.texBufferWidth));
+        if ((checked & 1023u) == 0u)
+            std::fprintf(stderr, "[decode-check] %llu decodes compared, %llu different\n",
+                         static_cast<unsigned long long>(checked), static_cast<unsigned long long>(bad));
     }
 }
 

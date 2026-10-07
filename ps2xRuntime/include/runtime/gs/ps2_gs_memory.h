@@ -580,4 +580,9 @@ namespace GSMem
 	u32 ReadP4HH(u8* data, u32 bp, u32 bw, u32 x, u32 y);
 
 	u32 ReadNull(u8* data, u32 bp, u32 bw, u32 x, u32 y);
+
+	// Session 33: the w x h rectangle at (0, 0) of a buffer, row by row, as the Read* functions of
+	// the same format return each pixel - the texture decode's read, without a call per texel.
+	// False for a format without a Read* function (then nothing is written).
+	bool ReadRect(u32 psm, u8* data, u32 bp, u32 bw, u32 w, u32 h, u32* out);
 }

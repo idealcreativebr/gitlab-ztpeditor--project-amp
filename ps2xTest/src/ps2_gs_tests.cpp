@@ -474,6 +474,58 @@ void register_ps2_gs_tests()
             t.IsTrue(gsblocks::sortedIntersect(tex, drawn), "reading the target's own blocks still needs it");
         });
 
+        tc.Run("GSMem::ReadRect matches the per-pixel reads of every format", [](TestCase &t)
+        {
+            // Session 33: the texture decode reads whole rectangles through ReadRect; it must
+            // return exactly what the per-pixel Read* function of the same format returns.
+            GSMem::InitLookupTables();
+            std::vector<uint8_t> vram(4u * 1024u * 1024u);
+            uint32_t seed = 777u;
+            auto next = [&seed](uint32_t n) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % n; };
+            for (uint8_t &b : vram)
+                b = static_cast<uint8_t>(next(256u));
+            struct Fmt
+            {
+                uint32_t psm;
+                uint32_t (*read)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t);
+            };
+            const Fmt fmts[] = {{GS_PSM_CT32, GSMem::ReadCT32}, {GS_PSM_CT24, GSMem::ReadCT24},
+                                {GS_PSM_CT16, GSMem::ReadCT16}, {GS_PSM_CT16S, GSMem::ReadCT16S},
+                                {GS_PSM_T8, GSMem::ReadP8},     {GS_PSM_T8H, GSMem::ReadP8H},
+                                {GS_PSM_T4, GSMem::ReadP4},     {GS_PSM_T4HL, GSMem::ReadP4HL},
+                                {GS_PSM_T4HH, GSMem::ReadP4HH}, {GS_PSM_Z32, GSMem::ReadZ32},
+                                {GS_PSM_Z24, GSMem::ReadZ24},   {GS_PSM_Z16, GSMem::ReadZ16},
+                                {GS_PSM_Z16S, GSMem::ReadZ16S}};
+            int cases = 0, mismatches = 0;
+            std::vector<uint32_t> got;
+            for (const Fmt &f : fmts)
+            {
+                for (int i = 0; i < 40; ++i)
+                {
+                    const uint32_t bp = next(16384u);
+                    const uint32_t bw = 1u + next(16u);
+                    const uint32_t w = 1u << next(9u), h = 1u << next(9u);
+                    got.assign(static_cast<size_t>(w) * h, 0xDEADBEEFu);
+                    if (!GSMem::ReadRect(f.psm, vram.data(), bp, bw, w, h, got.data()))
+                    {
+                        ++mismatches;
+                        continue;
+                    }
+                    ++cases;
+                    bool same = true;
+                    for (uint32_t y = 0; y < h && same; ++y)
+                        for (uint32_t x = 0; x < w && same; ++x)
+                            same = got[static_cast<size_t>(y) * w + x] == f.read(vram.data(), bp, bw, x, y);
+                    if (!same)
+                        ++mismatches;
+                }
+            }
+            t.Equals(cases, 13 * 40, "every format has a ReadRect");
+            t.Equals(mismatches, 0, "ReadRect must equal the per-pixel reads");
+            uint32_t dummy = 0u;
+            t.IsFalse(GSMem::ReadRect(0x3Fu, vram.data(), 0u, 1u, 1u, 1u, &dummy), "no rectangle read for an unknown format");
+        });
+
         tc.Run("gsblocks::blockCell is rectBlocks' inverse", [](TestCase &t)
         {
             // Session 29: an upload into a target's free blocks re-seeds just their cells; each block

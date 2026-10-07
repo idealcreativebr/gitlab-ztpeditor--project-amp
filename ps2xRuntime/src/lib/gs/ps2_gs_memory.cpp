@@ -358,6 +358,36 @@ namespace GSMem
     {
         return 0;
     }
+
+    // Session 33: the same Read as the per-pixel functions above, inlined with the format known.
+    template<PixelStorageMode M, typename Table>
+    static void ReadRectT(const Table& table, u8* data, u32 bp, u32 bw, u32 w, u32 h, u32* out)
+    {
+        for (u32 y = 0; y < h; ++y)
+            for (u32 x = 0; x < w; ++x)
+                *out++ = static_cast<u32>(PixelStorageTraits<M>::Read(table, data, bp, bw, x, y));
+    }
+
+    bool ReadRect(u32 psm, u8* data, u32 bp, u32 bw, u32 w, u32 h, u32* out)
+    {
+        switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
+        {
+        case C32: ReadRectT<C32>(PageTableC32, data, bp, bw, w, h, out); return true;
+        case C24: ReadRectT<C24>(PageTableC32, data, bp, bw, w, h, out); return true;
+        case C16: ReadRectT<C16>(PageTableC16, data, bp, bw, w, h, out); return true;
+        case C16S: ReadRectT<C16S>(PageTableC16S, data, bp, bw, w, h, out); return true;
+        case P8: ReadRectT<P8>(PageTableP8, data, bp, bw, w, h, out); return true;
+        case P8H: ReadRectT<P8H>(PageTableC32, data, bp, bw, w, h, out); return true;
+        case P4: ReadRectT<P4>(PageTableP4, data, bp, bw, w, h, out); return true;
+        case P4HL: ReadRectT<P4HL>(PageTableC32, data, bp, bw, w, h, out); return true;
+        case P4HH: ReadRectT<P4HH>(PageTableC32, data, bp, bw, w, h, out); return true;
+        case Z32: ReadRectT<Z32>(PageTableZ32, data, bp, bw, w, h, out); return true;
+        case Z24: ReadRectT<Z24>(PageTableZ32, data, bp, bw, w, h, out); return true;
+        case Z16: ReadRectT<Z16>(PageTableZ16, data, bp, bw, w, h, out); return true;
+        case Z16S: ReadRectT<Z16S>(PageTableZ16S, data, bp, bw, w, h, out); return true;
+        default: return false;
+        }
+    }
 }
 
 

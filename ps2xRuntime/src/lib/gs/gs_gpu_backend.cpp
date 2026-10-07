@@ -115,6 +115,73 @@ namespace
         return s_burn;
     }
 
+    // ---- Texture source hashes (session 33, resolveTexture) -------------------------------------
+    // PS2 games stream their textures through the GS's 4 MB again and again, so a texture's pages
+    // are rewritten - usually with the bytes they already held - and every rewrite cost a full
+    // decode and GL upload (the title screen: 3.1 M texels in one 29 ms execution). Each ring slot
+    // of a cached texture now remembers the hash of the GS memory its decode read; when the memory
+    // again holds those bytes, the slot is used as it is. PS2X_GPU_TEX_HASH=0 = always decode (the
+    // A/B); PS2X_GPU_TEX_HASH_VERIFY=1 = decode on every hit as well and compare the results.
+    bool texHashEnabled()
+    {
+        static const bool s_on = []()
+        {
+            const char *value = std::getenv("PS2X_GPU_TEX_HASH");
+            return !(value != nullptr && *value == '0');
+        }();
+        return s_on;
+    }
+
+    bool texHashVerify()
+    {
+        static const bool s_on = []()
+        {
+            const char *value = std::getenv("PS2X_GPU_TEX_HASH_VERIFY");
+            return value != nullptr && *value != 0 && *value != '0';
+        }();
+        return s_on;
+    }
+
+    // xxHash64's round and avalanche, four lanes over 32-byte steps.
+    constexpr uint64_t kHashP1 = 0x9E3779B185EBCA87ull, kHashP2 = 0xC2B2AE3D27D4EB4Full,
+                       kHashP3 = 0x165667B19E3779F9ull;
+
+    inline uint64_t hashRound(uint64_t acc, uint64_t input)
+    {
+        acc += input * kHashP2;
+        acc = (acc << 31) | (acc >> 33);
+        return acc * kHashP1;
+    }
+
+    struct SourceHash
+    {
+        uint64_t a = kHashP1 + kHashP2, b = kHashP2, c = 0u, d = 0ull - kHashP1;
+        void mix(uint64_t value) { a = hashRound(a, value); }
+        void bytes(const uint8_t *p, size_t n) // n: a multiple of 32
+        {
+            for (size_t i = 0; i < n; i += 32u)
+            {
+                uint64_t w[4];
+                std::memcpy(w, p + i, sizeof(w));
+                a = hashRound(a, w[0]);
+                b = hashRound(b, w[1]);
+                c = hashRound(c, w[2]);
+                d = hashRound(d, w[3]);
+            }
+        }
+        uint64_t finish() const
+        {
+            uint64_t h = ((a << 1) | (a >> 63)) + ((b << 7) | (b >> 57)) + ((c << 12) | (c >> 52)) +
+                         ((d << 18) | (d >> 46));
+            h ^= h >> 33;
+            h *= kHashP2;
+            h ^= h >> 29;
+            h *= kHashP3;
+            h ^= h >> 32;
+            return h | 1u; // 0 = "no hash"
+        }
+    };
+
     // PS2X_GPU_PUMP=old: the pre-session-20 pump - every call executes (GL state setup and a
     // viewport glGet) even with nothing recorded. The A/B for the empty-pump / viewport-cache fix.
     bool oldPump()
@@ -747,6 +814,10 @@ void main()
         uint64_t gpuPresents = 0, cpuPresents = 0, staleRefreshes = 0, rttDirect = 0, wbAvoided = 0;
         uint64_t seedsApplied = 0;
         uint64_t seededInPlace = 0; // session 29: uploads into a target's clean blocks, re-seeded there
+        // Session 33: re-decodes skipped (the source bytes matched a ring slot), and with
+        // PS2X_GPU_TEX_HASH_VERIFY the hits whose decode came out different (must stay 0).
+        uint64_t texHashHits = 0, texHashTexels = 0, texHashBad = 0;
+        double texDecodeMs = 0.0; // CPU time in the decodes themselves
         // Writebacks by cause (diag): 0 other, 1 stale refresh, 2 texture, 3 CLUT, 4 transfer
         // source, 5 transfer destination, 6 local write over drawn rows, 7 masked clear, 8 all.
         uint64_t wbBy[9] = {};
@@ -965,6 +1036,10 @@ struct GSGpuBackend::Impl
         GLuint ring[kTexRing] = {};
         uint64_t ringUse[kTexRing] = {};
         uint32_t ringCount = 0, cur = 0;
+        // Session 33: the hash of the GS memory each slot's decode read (0 = unknown), and with
+        // PS2X_GPU_TEX_HASH_VERIFY the hash of what it decoded to.
+        uint64_t ringSrc[kTexRing] = {};
+        uint64_t ringOut[kTexRing] = {};
     };
     std::unordered_map<TexKey, TexEntry, TexKeyHash> textures;
     // Presents so far, and when the cache was last swept (evictUnusedTextures).
@@ -2071,6 +2146,75 @@ struct GSGpuBackend::Impl
         return index;
     }
 
+    // Session 33: the hash of everything a decode of this texture reads - the GS blocks of its
+    // w x h rectangle and, palettised, of its CLUT rectangle (ClutReadRect), with the parameters
+    // that place them. Formats whose block arrangement gsblocks does not model hash their whole
+    // pages (the read set the generations already use). False = not hashable: decode as before.
+    std::vector<uint32_t> hashBlocks;
+    bool textureSourceHash(const GSDrawState &st, uint32_t w, uint32_t h, bool palettised, uint32_t page0,
+                           uint32_t page1, uint32_t clut0, uint32_t clut1, uint64_t &out)
+    {
+        const GSTex0Reg &tex = st.context.tex0;
+        if (vram == nullptr || vramSize < kPageCount * 8192u)
+            return false;
+        SourceHash hs;
+        hs.mix(w);
+        hs.mix(h);
+        hs.mix(tex.tbp0);
+        hs.mix(tex.tbw);
+        hs.mix(tex.psm);
+        // The H formats keep their texels in the upper bits of 32-bit pixels: CT32's blocks.
+        const uint8_t layout = (tex.psm == GS_PSM_T8H || tex.psm == GS_PSM_T4HL || tex.psm == GS_PSM_T4HH)
+                                   ? static_cast<uint8_t>(GS_PSM_CT32)
+                                   : static_cast<uint8_t>(tex.psm);
+        auto hashRect = [&](uint32_t base, uint32_t bw, uint8_t psm, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                            uint32_t p0, uint32_t p1)
+        {
+            if (rectBlocks(base, bw, psm, x0, y0, x1, y1, hashBlocks, 1u << 16))
+            {
+                hs.mix(1u);
+                for (const uint32_t block : hashBlocks)
+                    hs.bytes(vram + static_cast<size_t>(block) * 256u, 256u);
+            }
+            else
+            {
+                hs.mix(2u);
+                hs.mix(p0);
+                hs.mix(p1);
+                if (p1 > p0)
+                    hs.bytes(vram + static_cast<size_t>(p0) * 8192u, static_cast<size_t>(p1 - p0) * 8192u);
+            }
+        };
+        hashRect(tex.tbp0, tex.tbw, layout, 0u, 0u, w, h, page0, page1);
+        if (palettised)
+        {
+            uint32_t cbw = 1u, cx0 = 0u, cy0 = 0u, cx1 = 16u, cy1 = 16u;
+            if (!GSCpuBackend::ClutReadRect(st, cbw, cx0, cy0, cx1, cy1) || clutRectOld())
+                return false; // the decode's CLUT read is not known exactly
+            hs.mix(tex.cbp);
+            hs.mix(tex.cpsm);
+            hs.mix(tex.csm);
+            hs.mix(tex.csa);
+            hs.mix(cbw);
+            hs.mix(cx0 | (cy0 << 16));
+            hs.mix(cx1 | (cy1 << 16));
+            hashRect(tex.cbp, cbw, static_cast<uint8_t>(tex.cpsm), cx0, cy0, cx1, cy1, clut0, clut1);
+        }
+        out = hs.finish();
+        return true;
+    }
+
+    static uint64_t hashDecoded(const uint32_t *texels, size_t count)
+    {
+        SourceHash hs;
+        hs.mix(count);
+        const size_t whole = (count * 4u) & ~static_cast<size_t>(31u);
+        hs.bytes(reinterpret_cast<const uint8_t *>(texels), whole);
+        for (size_t i = whole / 4u; i < count; ++i)
+            hs.mix(texels[i]);
+        return hs.finish();
+    }
+
     GLuint resolveTexture(const GSDrawState &st, DrawState &ds)
     {
         const GSTex0Reg &tex = st.context.tex0;
@@ -2178,12 +2322,50 @@ struct GSGpuBackend::Impl
             return it->second.tex;
         }
 
+        // Session 33: the pages changed - but they may hold the very bytes a ring slot was
+        // decoded from (see texHashEnabled). Then that slot is the texture: no decode, no upload.
+        uint64_t srcHash = 0u;
+        if (texHashEnabled() && !textureSourceHash(st, w, h, palettised, page0, page1, clut0, clut1, srcHash))
+            srcHash = 0u;
+        if (srcHash != 0u && it != textures.end())
+        {
+            TexEntry &e = it->second;
+            for (uint32_t i = 0; i < e.ringCount; ++i)
+            {
+                if (e.ringSrc[i] != srcHash)
+                    continue;
+                if (texHashVerify())
+                {
+                    scratch.resize(static_cast<size_t>(w) * h);
+                    cpu.DecodeTexture(st, w, h, scratch.data());
+                    if (hashDecoded(scratch.data(), scratch.size()) != e.ringOut[i])
+                    {
+                        if (++stats.texHashBad <= 20u)
+                            std::fprintf(stderr, "[tex-hash] VERIFY MISMATCH: %ux%u psm=0x%X tbp=%u tbw=%u cbp=%u cpsm=0x%X csm=%u csa=%u slot %u\n",
+                                         w, h, tex.psm, tex.tbp0, tex.tbw, tex.cbp, tex.cpsm, tex.csm, tex.csa, i);
+                        e.ringSrc[i] = 0u;
+                        break; // decode as before
+                    }
+                }
+                e.cur = i;
+                e.tex = e.ring[i];
+                e.gen = gen;
+                e.lastUse = texFrame;
+                e.ringUse[i] = texFrame;
+                stats.texHashHits++;
+                stats.texHashTexels += static_cast<uint64_t>(w) * h;
+                return e.tex;
+            }
+        }
+
         // (Re)decode. Any pending draw that used the old contents was issued when the segment
         // ended at the transfer or writeback that changed them.
         const auto decode0 = std::chrono::steady_clock::now();
         scratch.resize(static_cast<size_t>(w) * h);
         cpu.DecodeTexture(st, w, h, scratch.data());
         const auto decode1 = std::chrono::steady_clock::now();
+        const uint64_t outHash = texHashVerify() ? hashDecoded(scratch.data(), scratch.size()) : 0u;
+        stats.texDecodeMs += std::chrono::duration<double, std::milli>(decode1 - decode0).count();
         stats.texDecodes++;
         stats.texTexels += static_cast<uint64_t>(w) * h;
         GLuint name = 0;
@@ -2214,6 +2396,8 @@ struct GSGpuBackend::Impl
             entry.ring[0] = name;
             entry.ringUse[0] = texFrame;
             entry.ringCount = 1u;
+            entry.ringSrc[0] = srcHash;
+            entry.ringOut[0] = outHash;
             textures.emplace(key, entry);
         }
         else
@@ -2265,6 +2449,8 @@ struct GSGpuBackend::Impl
             e.gen = gen;
             e.lastUse = texFrame;
             e.ringUse[slot] = texFrame;
+            e.ringSrc[slot] = srcHash;
+            e.ringOut[slot] = outHash;
         }
         const auto upload1 = std::chrono::steady_clock::now();
         lastDecodeMs = std::chrono::duration<double, std::milli>(decode1 - decode0).count();
@@ -3382,6 +3568,8 @@ void main()
         uint32_t kindCount[5] = {};
         const uint64_t decodesBefore = stats.texDecodes, texelsBefore = stats.texTexels, segsBefore = stats.segments;
         const uint64_t primsBefore = stats.prims;
+        const uint64_t hitsBefore = stats.texHashHits, hitTexelsBefore = stats.texHashTexels;
+        const double decodeMsBefore = stats.texDecodeMs;
         const size_t targetsBefore = targets.size();
         for (const uint32_t entry : list.order)
         {
@@ -3424,19 +3612,22 @@ void main()
         static const bool s_captureLong = capture::enabled();
         if (!s_breakdown && s_captureLong && ms > 8.0)
             std::fprintf(stderr, "[gs-exec] %.2f ms: %zu commands (%zu draws, %zu transfers, %zu uploads) | tex decodes %llu (%llu texels), "
-                                 "segments %llu, new targets %zu\n",
+                                 "hash hits %llu (%llu texels), segments %llu, new targets %zu\n",
                          ms, list.order.size(), list.draws.size(), list.transfers.size(), list.uploads.size(),
                          (unsigned long long)(stats.texDecodes - decodesBefore), (unsigned long long)(stats.texTexels - texelsBefore),
+                         (unsigned long long)(stats.texHashHits - hitsBefore), (unsigned long long)(stats.texHashTexels - hitTexelsBefore),
                          (unsigned long long)(stats.segments - segsBefore), targets.size() - targetsBefore);
         if (s_breakdown && ms > 8.0)
             std::fprintf(stderr,
                          "[gs-exec] %.2f ms: draw %.2f (%u, max %.2f) transfer %.2f (%u, max %.2f) upload %.2f (%u, max %.2f) "
-                         "clear %.2f (%u) | last segment + writeback %.2f | tex decodes %llu (%llu texels), segments %llu, new targets %zu\n",
+                         "clear %.2f (%u) | last segment + writeback %.2f | tex decodes %llu (%llu texels, %.2f ms), hash hits %llu (%llu texels), segments %llu, new targets %zu\n",
                          ms, kindMs[kDraw], kindCount[kDraw], kindMaxMs[kDraw], kindMs[kTransfer], kindCount[kTransfer],
                          kindMaxMs[kTransfer], kindMs[kUpload], kindCount[kUpload], kindMaxMs[kUpload], kindMs[kClear],
                          kindCount[kClear],
                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - endSegStart).count(),
                          (unsigned long long)(stats.texDecodes - decodesBefore), (unsigned long long)(stats.texTexels - texelsBefore),
+                         stats.texDecodeMs - decodeMsBefore,
+                         (unsigned long long)(stats.texHashHits - hitsBefore), (unsigned long long)(stats.texHashTexels - hitTexelsBefore),
                          (unsigned long long)(stats.segments - segsBefore), targets.size() - targetsBefore);
         stats.execMs += ms;
         stats.execCalls++;
@@ -3740,6 +3931,7 @@ void main()
         statsTotal.uploads += stats.uploads;
         statsTotal.syncWaits += stats.syncWaits;
         statsTotal.staleRefreshes += stats.staleRefreshes;
+        statsTotal.texHashHits += stats.texHashHits;
         statsTotal.execMs += stats.execMs;
     }
 
@@ -3753,7 +3945,8 @@ void main()
             statsTotal.seededInPlace + stats.seededInPlace, statsTotal.transfers + stats.transfers,
             statsTotal.uploads + stats.uploads,             statsTotal.syncWaits + stats.syncWaits,
             statsTotal.staleRefreshes + stats.staleRefreshes,
-            g_flipWaitUsTotal.load(std::memory_order_relaxed)};
+            g_flipWaitUsTotal.load(std::memory_order_relaxed),
+            statsTotal.texHashHits + stats.texHashHits};
         for (size_t i = 0; i < count && i < static_cast<size_t>(capture::GsCount); ++i)
             out[i] = values[i];
         execMs = statsTotal.execMs + stats.execMs;
@@ -3771,7 +3964,7 @@ void main()
                      "[gpu] prims=%llu items=%llu segs=%llu draws=%llu exec=%.1fms | tex decodes=%llu (%llu texels) "
                      "cached=%zu evicted=%llu ring=%llu/%llu | writebacks=%llu (%llu px) targetUploads=%llu | xfer=%llu up=%llu clear=%llu/%llu | "
                      "unsupported: blend=%llu fbmsk=%llu pabe=%llu date=%llu Ad=%llu colclampWrap=%llu regionWrap=%llu "
-                     "lines=%llu points=%llu noGl=%llu | waits: backpressure=%llu sync=%llu | presents gpu=%llu cpu=%llu | staleRefreshes=%llu rttDirect=%llu wbAvoided=%llu seededInPlace=%llu applied=%llu | wb by cause: stale=%llu tex=%llu clut=%llu xsrc=%llu xdst=%llu cpuw=%llu mclear=%llu all=%llu | execCalls=%llu empty=%llu emptyMs=%.1f maxMs=%.2f\n",
+                     "lines=%llu points=%llu noGl=%llu | waits: backpressure=%llu sync=%llu | presents gpu=%llu cpu=%llu | staleRefreshes=%llu rttDirect=%llu wbAvoided=%llu seededInPlace=%llu applied=%llu | wb by cause: stale=%llu tex=%llu clut=%llu xsrc=%llu xdst=%llu cpuw=%llu mclear=%llu all=%llu | execCalls=%llu empty=%llu emptyMs=%.1f maxMs=%.2f | tex hash hits=%llu (%llu texels) bad=%llu\n",
                      (unsigned long long)stats.prims, (unsigned long long)stats.items, (unsigned long long)stats.segments,
                      (unsigned long long)stats.drawCalls, stats.execMs,
                      (unsigned long long)stats.texDecodes, (unsigned long long)stats.texTexels, textures.size(),
@@ -3792,7 +3985,9 @@ void main()
                      (unsigned long long)stats.wbBy[2], (unsigned long long)stats.wbBy[3], (unsigned long long)stats.wbBy[4],
                      (unsigned long long)stats.wbBy[5], (unsigned long long)stats.wbBy[6], (unsigned long long)stats.wbBy[7],
                      (unsigned long long)stats.wbBy[8], (unsigned long long)stats.execCalls,
-                     (unsigned long long)stats.execEmpty, stats.execEmptyMs, stats.execMaxMs);
+                     (unsigned long long)stats.execEmpty, stats.execEmptyMs, stats.execMaxMs,
+                     (unsigned long long)stats.texHashHits, (unsigned long long)stats.texHashTexels,
+                     (unsigned long long)stats.texHashBad);
         perfreport::addReadbacks(stats.writebacks, stats.writebackPixels, stats.syncWaits);
         addToTotals();
         stats = GpuStats{};
