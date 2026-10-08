@@ -87,6 +87,10 @@ struct HostSettings
     // and GS packets on the game thread: less CPU in all and no threads fighting over 2-4 cores),
     // 2 = more (their own threads, which a PC with many cores runs in parallel).
     int cpuThreads = 0;
+    // Session 34: the game's frame rate. 0 = match the display (locked to its refresh when it is a
+    // multiple of ~60 Hz: every frame shown once; else 60 Hz), 1 = the PS2's 59.94 Hz (NTSC, exact) on
+    // the game's own clock - a fixed-refresh display then shows a frame twice now and then.
+    int frameRate = 0;
     // Online play: the DNS server every lookup goes to first - PS Rewired's, which answers the
     // game's original server names (a console player types it into the network configuration).
     // Empty = the host's own resolver only. PS2X_ONLINE_DNS overrides it.
@@ -201,6 +205,16 @@ void hostDisplaySetSwapImmediate(bool immediate);
 // Session 34: the refresh grid the frame lock follows (a vblank of that clock, steady ns, and its
 // refresh period) - DWM's for a composed window. False when not locked.
 bool hostDisplayLockGrid(int64_t &vblankNs, int64_t &refreshNs);
+// Session 34: the frame_rate setting (any thread). The game's own frame period in ns: 1001/60000 s
+// for the PS2's 59.94 Hz, and with "match the display" the 16.667 ms it always had (the display lock
+// places those VBlanks itself). hostFrameRateFixed: the PS2's rate - no lock.
+int64_t hostGuestFramePeriodNs();
+bool hostFrameRateFixed();
+// Session 34, the PS2's rate on a fixed-refresh display (main thread, once per presented frame):
+// when to swap a frame whose even hand-over time is idealNs - the display slot it goes to, moved on
+// by one (a frame shown twice) only when the two clocks have slid a refresh apart. idealNs itself
+// otherwise (variable refresh, no clock, the setting off).
+int64_t hostDisplayFixedRateSwapNs(int64_t idealNs);
 // Session 34: sleep until a steady-clock time (ns): a high-resolution waitable timer for all but the
 // last ~0.3 ms, then yields (caller's thread; any thread).
 void hostSleepUntilNs(int64_t targetNs);

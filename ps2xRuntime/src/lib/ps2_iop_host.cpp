@@ -1,4 +1,5 @@
 #include "ps2_iop_host.h"
+#include "runtime/ps2_guest_clock.h"
 #include "runtime/ps2_stream_audio.h"
 #include "runtime/ps2_audio_mixer.h"
 
@@ -390,12 +391,13 @@ namespace
     }
 }
 
-// Guest time for IOP-side models (4 #150): whole vsyncs at the scheduler's own 16,667 us period.
+// Guest time for IOP-side models (4 #150): whole vsyncs at the scheduler's own period (16,667 us, or
+// the PS2's 59.94 Hz frame - session 34: the VBlanks' own sum, ps2GuestTimeMicroseconds).
 // Deterministic per guest frame - which the wall clock is not, and #144's softFX ring draining by
 // the wall clock is what made attract mode stop repeating tick for tick.
 uint64_t PS2IopHostAdapter::guestTimeMicroseconds() const
 {
-    return m_runtime.eeScheduler().currentVSyncTick() * 16667ull;
+    return ps2GuestTimeMicroseconds();
 }
 
 void PS2IopHostAdapter::audioCommand(uint32_t sid,

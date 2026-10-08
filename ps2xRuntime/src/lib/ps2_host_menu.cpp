@@ -449,9 +449,38 @@ namespace
                            : "Sharp: nearest pixel; blocky, uneven when the scale is not a whole number.");
 
         heading("Frame pacing");
+        // Session 34: the game's frame rate - the display's, the PS2's own, or exactly 60.
+        static const char *kRates[] = {"Match the display (smoothest)", "PS2 (59.94 Hz)"};
+        int rate = std::clamp(hs.frameRate, 0, 1);
+        if (ImGui::Combo("Game frame rate", &rate, kRates, IM_ARRAYSIZE(kRates)))
+        {
+            hs.frameRate = rate;
+            changed = true;
+        }
+        if (rate == 1)
+            hint("The speed of a real PlayStation 2 (NTSC, 59.94 frames a second). On a G-SYNC / FreeSync or 59.94 Hz "
+                 "display every frame is shown evenly - record at 59.94 fps. On a 60 Hz display one frame shows twice "
+                 "about every 15 seconds.");
+        else if (hs.vsync && hostDisplayLocked())
+        {
+            // The rate the game runs at, locked to this display - what a recorder should run at so it
+            // never drifts against the game (one clock, both on Windows' performance counter).
+            const double fps = 1.0e9 / static_cast<double>(std::max<int64_t>(1, hostDisplayPeriodNs()));
+            char text[400];
+            std::snprintf(text, sizeof(text),
+                          "Every frame is shown exactly once: the game runs at this display's own rate, %.3f frames a second "
+                          "(a PS2 runs at 59.94). Recording? Set the recorder to the same %.3f fps and it captures every "
+                          "frame - in OBS: Settings > Video > FPS type 'Fractional FPS Value', %lld / 1000.",
+                          fps, fps, static_cast<long long>(std::llround(fps * 1000.0)));
+            hint(text);
+        }
+        else
+            hint("The game follows the display's own refresh when it can, so every frame is shown exactly once.");
         if (ImGui::Checkbox("VSync", &hs.vsync))
             changed = true;
-        if (hs.vsync)
+        if (hs.vsync && hostFrameRateFixed())
+            hint("The game keeps the frame rate chosen above; frames go out evenly spaced.");
+        else if (hs.vsync)
         {
             char text[200];
             if (hostDisplayLocked())

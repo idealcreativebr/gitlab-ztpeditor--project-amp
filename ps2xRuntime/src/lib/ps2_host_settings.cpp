@@ -157,6 +157,10 @@ void hostSettingsLoad()
         {
             s.cpuThreads = std::clamp(number, 0, 2);
         }
+        else if (key == "frame_rate")
+        {
+            s.frameRate = std::clamp(number, 0, 1);
+        }
         else if (key == "scale_filter")
         {
             s.scaleFilter = std::clamp(number, 0, 2);
@@ -355,6 +359,8 @@ void hostSettingsSave()
         << "launcher=" << (s.launcher ? 1 : 0) << "\n"
         << "# cpu_threads: 0 = automatic, 1 = fewer threads (PCs with 2-4 logical processors), 2 = more threads\n"
         << "cpu_threads=" << s.cpuThreads << "\n"
+        << "# frame_rate: 0 = match the display (smoothest on screen), 1 = the PS2's 59.94 Hz\n"
+        << "frame_rate=" << s.frameRate << "\n"
         << "# disc: the game disc - a disc image path, or drive:<letter> for a DVD drive (empty = ask)\n"
         << "disc=" << s.discSource << "\n";
 }
@@ -481,6 +487,20 @@ namespace
     std::atomic<int64_t> g_composedHoldNs{0};
     std::atomic<bool> g_swapImmediate{false}; // hostDisplaySetSwapImmediate
 
+    // Session 34: the frame_rate setting, mirrored for the EE thread (refreshed by the main thread in
+    // hostDisplayClockUpdate; first read from the settings).
+    std::atomic<int> g_frameRateSetting{-1};
+    int frameRateSetting()
+    {
+        int value = g_frameRateSetting.load(std::memory_order_relaxed);
+        if (value < 0)
+        {
+            value = std::clamp(hostSettings().frameRate, 0, 1);
+            g_frameRateSetting.store(value, std::memory_order_relaxed);
+        }
+        return value;
+    }
+
     bool composedTimingOn()
     {
         static const bool s_on = []()
@@ -489,6 +509,42 @@ namespace
             return !(value != nullptr && std::strcmp(value, "old") == 0);
         }();
         return s_on;
+    }
+
+    // One present's step of the hold (main thread): its VBlank -> drawn time into the window, the
+    // target (p95 + 1 ms, at most a period - 3 ms) re-read every 30 frames - wider at once, narrower
+    // 0.25 ms per 0.5 s - and the hold moved toward it by at most 0.5 ms.
+    void stepComposedHold(ComposedTiming &c, int64_t workNs, int64_t period)
+    {
+        constexpr size_t kWindow = 240; // ~4 s
+        const int64_t work = std::clamp<int64_t>(workNs, 0, period);
+        if (c.work.size() < kWindow)
+            c.work.push_back(work);
+        else
+            c.work[c.next++ % kWindow] = work;
+        const int64_t maxHold = period - 3000000;
+        if (!c.active)
+        {
+            c.active = true;
+            c.holdNs = 0;
+            c.wantHoldNs = 3000000;
+            c.offsetNs = static_cast<double>(g_lockOffsetNs.load(std::memory_order_relaxed));
+            c.sinceUpdate = 0;
+        }
+        if (++c.sinceUpdate >= 30 && c.work.size() >= 30)
+        {
+            c.sinceUpdate = 0;
+            std::vector<int64_t> sorted = c.work;
+            std::sort(sorted.begin(), sorted.end());
+            const int64_t p95 = sorted[static_cast<size_t>(static_cast<double>(sorted.size() - 1) * 0.95)];
+            const int64_t target = std::clamp<int64_t>(p95 + 1000000, 1000000, maxHold);
+            if (target > c.wantHoldNs)
+                c.wantHoldNs = target;                                    // wider at once
+            else
+                c.wantHoldNs = std::max(target, c.wantHoldNs - 250000); // narrower by 0.25 ms per 0.5 s
+        }
+        constexpr int64_t kStep = 500000;
+        c.holdNs += std::clamp<int64_t>(c.wantHoldNs - c.holdNs, -kStep, kStep);
     }
 
     double fixedLeadMs()
@@ -910,6 +966,19 @@ bool hostDisplayClockUnsteady()
 
 void hostDisplayClockUpdate(int64_t t, double refreshHz, bool vsyncOn, bool directFlip)
 {
+    // Session 34: the frame_rate setting (the menu may have changed it) - the PS2's 59.94 Hz keeps the
+    // game on its own clock, so nothing below locks it to the display.
+    g_frameRateSetting.store(std::clamp(hostSettings().frameRate, 0, 1), std::memory_order_relaxed);
+    const bool fixedRate = hostFrameRateFixed();
+    {
+        static int s_lastFixed = -1;
+        if (static_cast<int>(fixedRate) != s_lastFixed)
+        {
+            s_lastFixed = fixedRate ? 1 : 0;
+            std::fprintf(stderr, "[display] game frame rate: %s\n",
+                         !fixedRate ? "match the display" : "the PS2's 59.94 Hz (own clock, not locked to the display)");
+        }
+    }
     {
         static int s_lastDirect = -1;
         g_directFlip.store(directFlip, std::memory_order_relaxed);
@@ -958,10 +1027,11 @@ void hostDisplayClockUpdate(int64_t t, double refreshHz, bool vsyncOn, bool dire
                              1.0e9 / static_cast<double>(refresh), static_cast<long long>(std::llround(static_cast<double>(period) / static_cast<double>(refresh))),
                              1.0e9 / static_cast<double>(period), directFlip ? "the display's own" : "the compositor's");
             else if (!locked && wasLocked)
-                std::fprintf(stderr, "[display] frame lock off%s\n", !vsyncOn ? " (vsync off)" : variable ? " (variable refresh)" : unsteady ? " (unsteady clock)" : "");
+                std::fprintf(stderr, "[display] frame lock off%s\n", !vsyncOn ? " (vsync off)" : fixedRate ? " (frame rate setting)"
+                                                                     : variable ? " (variable refresh)" : unsteady ? " (unsteady clock)" : "");
         }
     }
-    if (!vsyncOn || !(refreshHz >= 30.0) || variable || unsteady)
+    if (!vsyncOn || !(refreshHz >= 30.0) || variable || unsteady || fixedRate)
     {
         if (g_fit.n != 0 || g_lockOn.load(std::memory_order_relaxed))
         {
@@ -1167,42 +1237,28 @@ void hostDisplayNotePresent(int64_t workNs, int64_t fenceWaitNs)
     // the next one (4.2 ms apart at 240 Hz) - now and then a refresh late: frames of 12.5 / 20.8 ms
     // (a 240 Hz laptop, borderless: 42 in 163 s). At 60 Hz a direct flip has ~13 ms to spare.
     const bool highRefreshFlip = !composed && refresh * 4 <= period * 3;
+    if (composedTimingOn() && fixedMs < 0.0 && !s_adaptiveOn && hostFrameRateFixed() && !hostDisplayLocked())
+    {
+        // Session 34: the game on its own fixed clock (the PS2's 59.94 Hz) - no VBlank to place, but each
+        // frame still goes over a fixed time after its VBlank: on a fixed-refresh display the frames
+        // then slide past its refreshes one repeat at a time, not in bursts wherever the swap's jitter
+        // straddles a refresh; a recorder at the same rate sees evenly spaced frames.
+        stepComposedHold(g_composed, workNs, hostGuestFramePeriodNs());
+        g_composedHoldNs.store(g_composed.holdNs, std::memory_order_relaxed);
+        g_lockOffsetNs.store(1000000, std::memory_order_relaxed);
+        g_lead.leadNs = 0;
+        g_lead.active = false;
+        return;
+    }
     if (composedTimingOn() && fixedMs < 0.0 && !s_adaptiveOn && (composed || highRefreshFlip) && hostDisplayLocked() &&
         period > 0)
     {
         // Session 34: composed presentation (see ComposedTiming).
         ComposedTiming &c = g_composed;
-        constexpr size_t kWindow = 240; // ~4 s
-        const int64_t work = std::clamp<int64_t>(workNs, 0, period);
-        if (c.work.size() < kWindow)
-            c.work.push_back(work);
-        else
-            c.work[c.next++ % kWindow] = work;
-        const int64_t maxHold = period - 3000000;
-        if (!c.active)
-        {
-            c.active = true;
-            c.holdNs = 0;
-            c.wantHoldNs = 3000000;
-            c.offsetNs = static_cast<double>(g_lockOffsetNs.load(std::memory_order_relaxed));
-            c.sinceUpdate = 0;
-        }
-        if (++c.sinceUpdate >= 30 && c.work.size() >= 30)
-        {
-            c.sinceUpdate = 0;
-            std::vector<int64_t> sorted = c.work;
-            std::sort(sorted.begin(), sorted.end());
-            const int64_t p95 = sorted[static_cast<size_t>(static_cast<double>(sorted.size() - 1) * 0.95)];
-            const int64_t target = std::clamp<int64_t>(p95 + 1000000, 1000000, maxHold);
-            if (target > c.wantHoldNs)
-                c.wantHoldNs = target;                                    // wider at once
-            else
-                c.wantHoldNs = std::max(target, c.wantHoldNs - 250000); // narrower by 0.25 ms per 0.5 s
-        }
         // The hold and the VBlank move together, at most 0.5 ms a frame: the swap stays where it is
         // aimed, and the lock's guard (moves of more than 1 ms) is never tripped.
         constexpr int64_t kStep = 500000;
-        c.holdNs += std::clamp<int64_t>(c.wantHoldNs - c.holdNs, -kStep, kStep);
+        stepComposedHold(c, workNs, period);
         const double refreshD = static_cast<double>(refresh);
         // The swap, after the clock's vblank. A copy made at once (a plain window, swap interval 0):
         // mid-slot from DWM's composition, which comes a few ms after the vblank it reports (~4.4 ms
@@ -1480,6 +1536,73 @@ bool hostDisplayLockGrid(int64_t &vblankNs, int64_t &refreshNs)
     return refreshNs > 0;
 }
 
+int64_t hostGuestFramePeriodNs()
+{
+    // 1001 / 60000 s: NTSC's 59.94 Hz; else the 16,667 us the scheduler has always used (the display
+    // lock places the VBlanks itself).
+    return frameRateSetting() == 1 ? 16683333 : 16667000;
+}
+
+namespace
+{
+    int64_t g_fixedSnapPrevNs = 0; // main thread: the last frame's swap slot (hostDisplayFixedRateSwapNs)
+}
+
+int64_t hostDisplayFixedRateSwapNs(int64_t idealNs)
+{
+    // The display's refresh grid: a vblank and the refresh period - its own for a flip, DWM's for a
+    // composed window. None (or variable refresh, where the display follows the frames): as ideal.
+    int64_t vblank = 0, refresh = 0;
+    const bool flip = g_directFlip.load(std::memory_order_relaxed);
+    const bool wanted = hostFrameRateFixed() && composedTimingOn() && !g_variableRefresh.load(std::memory_order_relaxed);
+    const bool have = wanted && (flip ? (hostRealVblank(vblank, refresh) || dwmVblank(vblank, refresh))
+                                      : (dwmVblank(vblank, refresh) || hostRealVblank(vblank, refresh)));
+    if (!have || refresh < 2000000 || refresh > 40000000)
+    {
+        g_fixedSnapPrevNs = 0;
+        return idealNs;
+    }
+    // Slots: where in a refresh a swap goes, as the locked timing aims (mid-slot for a copy made at
+    // once, early for one the driver holds for a vblank).
+    const double r = static_cast<double>(refresh);
+    const bool immediate = g_swapImmediate.load(std::memory_order_relaxed) && !flip;
+    const double origin = static_cast<double>(vblank) + (immediate ? r / 2.0 + std::min(2.0e6, r / 4.0) : std::min(1.5e6, r / 2.0));
+    const double ideal = static_cast<double>(idealNs);
+    const double period = static_cast<double>(hostGuestFramePeriodNs());
+    const int perFrame = std::max(1, static_cast<int>(std::lround(period / r)));
+    auto firstSlotFrom = [&](double t) { return origin + std::ceil((t - origin) / r) * r; };
+    double target = 0.0;
+    if (g_fixedSnapPrevNs == 0)
+        target = firstSlotFrom(ideal - 0.1 * r);
+    else
+    {
+        // The slot after the last frame's; the game's clock slides past the display's, and one way
+        // only - frames slower than the refreshes only ever move on a slot (a frame shown once more),
+        // faster ones only back (one frame not shown) - so jitter never makes it flip back and forth.
+        const double prev = static_cast<double>(g_fixedSnapPrevNs);
+        target = origin + std::round((prev + perFrame * r - origin) / r) * r;
+        if (std::fabs(ideal - target) > 2.5 * r)
+            target = firstSlotFrom(ideal - 0.1 * r); // a stall, a new display: start over
+        else if (period > perFrame * r)
+        {
+            while (target < ideal - 0.1 * r)
+                target += r;
+        }
+        else
+        {
+            while (target > ideal + 0.9 * r && target - r >= prev - 1.0) // the last frame's slot at most
+                target -= r;
+        }
+    }
+    g_fixedSnapPrevNs = static_cast<int64_t>(target);
+    return g_fixedSnapPrevNs;
+}
+
+bool hostFrameRateFixed()
+{
+    return frameRateSetting() != 0;
+}
+
 void hostDisplaySetSwapImmediate(bool immediate)
 {
     g_swapImmediate.store(immediate, std::memory_order_relaxed);
@@ -1487,7 +1610,7 @@ void hostDisplaySetSwapImmediate(bool immediate)
 
 int64_t hostDisplayComposedHoldNs()
 {
-    return hostDisplayLocked() ? g_composedHoldNs.load(std::memory_order_relaxed) : 0;
+    return hostDisplayLocked() || hostFrameRateFixed() ? g_composedHoldNs.load(std::memory_order_relaxed) : 0;
 }
 
 void hostSleepUntilNs(int64_t targetNs)

@@ -4445,7 +4445,10 @@ void PS2Runtime::run()
             const int64_t hold = hostDisplayComposedHoldNs();
             const int64_t vblankNs = latency::vblankTimeNs(g_hostLatchedTick);
             holding = hold > 0;
-            if (hold > 0 && vblankNs != 0 && drawnNs < vblankNs + hold && vblankNs + hold - drawnNs < 50000000)
+            // At the PS2's rate on a fixed-refresh display: the display slot this frame goes to
+            // (hostDisplayFixedRateSwapNs); otherwise the hold's even time.
+            const int64_t swapAt = hold > 0 && vblankNs != 0 ? hostDisplayFixedRateSwapNs(vblankNs + hold) : 0;
+            if (hold > 0 && vblankNs != 0 && drawnNs < swapAt && swapAt - drawnNs < 50000000)
             {
                 // The hold goes on executing the GS work the game records meanwhile (the next frame's),
                 // as the wait for the VBlank does. Sleeping through it left that work for after the
@@ -4457,7 +4460,7 @@ void PS2Runtime::run()
                     const char *value = std::getenv("PS2X_COMPOSED_HOLD_PUMP");
                     return !(value != nullptr && *value == '0');
                 }();
-                const int64_t pumpUntil = vblankNs + hold - 1500000;
+                const int64_t pumpUntil = swapAt - 1500000;
                 if (s_holdPump && latency::nowNs() < pumpUntil)
                 {
                     rlDrawRenderBatchActive(); // this frame's picture first (raylib batches until EndDrawing)
@@ -4469,7 +4472,7 @@ void PS2Runtime::run()
                             hostLoopWait(std::min<int64_t>(left, 1000000));
                     }
                 }
-                hostSleepUntilNs(vblankNs + hold);
+                hostSleepUntilNs(swapAt);
                 heldNs = latency::nowNs();
                 catchuptrace::g_cur.holdNs = heldNs - drawnNs;
             }

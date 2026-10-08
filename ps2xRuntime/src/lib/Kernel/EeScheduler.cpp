@@ -9,6 +9,7 @@
 #include "runtime/ps2_cheats.h"
 #include "ps2_fpu_host.h"
 #include "runtime/ps2_video_timeline.h"
+#include "runtime/ps2_guest_clock.h"
 
 #include <algorithm>
 #include <cassert>
@@ -42,7 +43,8 @@ namespace
     constexpr uint32_t WEF_OR = 0x01u;
     constexpr uint32_t WEF_CLEAR = 0x10u;
     constexpr uint32_t WEF_CLEAR_ALL = 0x20u;
-    constexpr auto kVBlankPeriod = std::chrono::microseconds(16667);
+    // Session 34: the VBlank period comes from the frame_rate setting (hostGuestFramePeriodNs: 16.667 ms,
+    // or the PS2's 1001/60000 s) - read at each VBlank, with the EE cycles it spans (294.912 MHz).
     constexpr auto kVBlankDuration = std::chrono::microseconds(500);
     constexpr uint64_t kAlarmTickMicroseconds = 64u;
     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
@@ -61,7 +63,13 @@ namespace
         return std::chrono::seconds(wholeSeconds) + std::chrono::nanoseconds(remainingNanoseconds);
     }
 
-    constexpr uint64_t kVBlankPeriodCycles = microsecondsToEeCycles(16667u);
+    uint64_t vblankPeriodCycles(int64_t periodNs)
+    {
+        return (static_cast<uint64_t>(periodNs) * EeScheduler::kEeClockHz + 500000000ull) / 1000000000ull;
+    }
+
+    // The guest time the VBlanks so far add up to (ps2GuestTimeMicroseconds), ns. EE thread writes.
+    std::atomic<uint64_t> g_guestTimeNs{0};
     constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
 
     // PS2X_UNCAPPED=1 (measurement only, session 16): VBlank's host-time half of the gate is
@@ -176,7 +184,7 @@ namespace
     }
 
     std::chrono::steady_clock::time_point vblankHostDeadline(std::chrono::steady_clock::time_point previous,
-                                                             std::chrono::microseconds period)
+                                                             std::chrono::nanoseconds period)
     {
         if (g_uncapped || turbo())
         {
@@ -280,6 +288,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_eventSequence = 0;
     m_invocationSequence = 0;
     m_vsyncTick = 0;
+    g_guestTimeNs.store(0, std::memory_order_relaxed);
     m_vsyncFlagAddress = 0;
     m_vsyncTickAddress = 0;
     m_gsVSyncCallback = 0;
@@ -303,8 +312,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_threads.emplace(main.id, std::move(main));
     m_readyQueues[0].push_back(kMainThreadId);
     g_eeStartWall = std::chrono::steady_clock::now();
-    scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
-                  vblankHostDeadline(g_eeStartWall, kVBlankPeriod),
+    scheduleEvent(m_eeCycle + vblankPeriodCycles(hostGuestFramePeriodNs()),
+                  vblankHostDeadline(g_eeStartWall, std::chrono::nanoseconds(hostGuestFramePeriodNs())),
                   EeEvent{EeEventType::VBlankStart, 0, 0});
     publishSnapshot();
 }
@@ -2571,10 +2580,11 @@ void EeScheduler::processDueDeadlines()
                         const double hostMs = std::chrono::duration<double, std::milli>(
                                                   std::chrono::steady_clock::now() - g_eeStartWall).count();
                         const double guestMs = static_cast<double>(m_eeCycle) * 1000.0 / static_cast<double>(kEeClockHz);
-                        std::fprintf(stderr, "[clock] guest %.3fs host %.3fs drift %+.1fms | vblank %llu (%+.1fms vs 16.667ms each)\n",
+                        std::fprintf(stderr, "[clock] guest %.3fs host %.3fs drift %+.1fms | vblank %llu (%+.1fms vs %.3fms each)\n",
                                      guestMs / 1000.0, hostMs / 1000.0, guestMs - hostMs,
                                      static_cast<unsigned long long>(m_vsyncTick),
-                                     static_cast<double>(m_vsyncTick) * 16.667 - hostMs);
+                                     static_cast<double>(g_guestTimeNs.load(std::memory_order_relaxed)) * 1e-6 - hostMs,
+                                     static_cast<double>(hostGuestFramePeriodNs()) * 1e-6);
                         perfreport::addClockDrift(guestMs - hostMs);
                     }
                 }
@@ -2600,17 +2610,18 @@ void EeScheduler::processDueDeadlines()
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
                 // With vsync on and a lockable display, the next VBlank lands on the display's own
                 // refresh grid (hostDisplayLockedDeadline, session 18) instead of 16.667 ms on.
-                auto nextStart = vblankHostDeadline(previousHost, kVBlankPeriod);
+                const int64_t periodNs = hostGuestFramePeriodNs();
+                auto nextStart = vblankHostDeadline(previousHost, std::chrono::nanoseconds(periodNs));
                 if (!g_uncapped && !turbo() && hostDisplayLocked())
                 {
                     const int64_t previousNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                    previousHost.time_since_epoch()).count();
-                    const int64_t nominalNs = std::chrono::duration_cast<std::chrono::nanoseconds>(kVBlankPeriod).count();
+                    const int64_t nominalNs = periodNs;
                     nextStart = std::chrono::steady_clock::time_point(std::chrono::duration_cast<
                         std::chrono::steady_clock::duration>(std::chrono::nanoseconds(
                         hostDisplayLockedDeadline(previousNs, nominalNs))));
                 }
-                scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles, nextStart,
+                scheduleEvent(scheduled.deadlineCycle + vblankPeriodCycles(periodNs), nextStart,
                               EeEvent{EeEventType::VBlankStart, 0, 0});
                 // The field this VBlank starts, for HBLANK-clocked EE timers (ps2_video_timeline.h).
                 if (!g_uncapped && !turbo())
@@ -2760,6 +2771,7 @@ void EeScheduler::processEvent(const EeEvent &event)
         break;
     case EeEventType::VBlankStart:
         ++m_vsyncTick;
+        g_guestTimeNs.fetch_add(static_cast<uint64_t>(hostGuestFramePeriodNs()), std::memory_order_relaxed);
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if (g_vsyncPeekEnabled)
             vsyncPeek(m_vsyncTick, m_rdram);
@@ -3100,4 +3112,9 @@ void EeScheduler::copyMainContextToRuntime()
     {
         m_runtime.m_cpuContext = main->context;
     }
+}
+
+uint64_t ps2GuestTimeMicroseconds()
+{
+    return g_guestTimeNs.load(std::memory_order_relaxed) / 1000u;
 }
