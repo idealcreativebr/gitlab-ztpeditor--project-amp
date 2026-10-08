@@ -941,6 +941,11 @@ namespace
     }
 }
 
+double ps2SynthLookaheadMs()
+{
+    return g_compensationMs.load(std::memory_order_relaxed);
+}
+
 double ps2SynthCompensationMs()
 {
     static const double s_fixed = []()

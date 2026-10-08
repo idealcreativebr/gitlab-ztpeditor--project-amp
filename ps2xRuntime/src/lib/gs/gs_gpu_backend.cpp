@@ -365,6 +365,9 @@ namespace
         return static_cast<uint32_t>(std::clamp<unsigned long>(parsed, 1ul, 8ul));
     }()};
 
+    // Session 35: the picture held back this many frames (GSGpuBackendSetPictureDelay).
+    std::atomic<int> g_requestedPictureDelay{0};
+
     // Largest recorded-but-unexecuted draw count before Submit waits for the main thread. About
     // four frames of Amplitude; a batch is ~400 bytes, so this bounds the queue near 80 MB.
     constexpr size_t kMaxRecordedDraws = 200000u;
@@ -3667,6 +3670,78 @@ void main()
     uint32_t presentedW = 0, presentedH = 0;
     static constexpr uint32_t kPresWidth = 640u, kPresHeight = 512u; // = the host frame texture
 
+    // Session 35: the picture held back for the A/V sync (the sound reaches the speakers later than
+    // the picture reaches the screen). Every frame presented on the GPU is copied into a ring of
+    // (delay + 1) slots, and PresentedTexture hands out the one `delay` frames back. A longer delay
+    // starts the ring over (the picture holds one frame that long, once); a new scale, a frame
+    // presented on the CPU or a delay of 0 drops it. Main thread.
+    struct DelaySlot
+    {
+        GLuint tex = 0, fbo = 0;
+        uint32_t w = 0, h = 0;
+        uint64_t serial = 0; // which GPU present it holds (PS2X_PICTURE_DELAY_LOG)
+    };
+    uint64_t delaySerial = 0;
+    std::vector<DelaySlot> delayRing;
+    uint32_t delayHead = 0;   // the slot written next
+    uint32_t delayFilled = 0; // frames in the ring
+    uint32_t delayScale = 0;
+    int delayFrames = 0;
+
+    void freeDelayRing()
+    {
+        for (DelaySlot &s : delayRing)
+        {
+            glDeleteFramebuffers(1, &s.fbo);
+            glDeleteTextures(1, &s.tex);
+        }
+        delayRing.clear();
+        delayHead = delayFilled = 0;
+    }
+
+    // In presentOnGpu, right after the frame was drawn into presTex (scissor off, GL work state).
+    void pushDelayed(uint32_t w, uint32_t h)
+    {
+        const int want = std::clamp(g_requestedPictureDelay.load(std::memory_order_relaxed), 0, kMaxPictureDelayFrames);
+        delayFrames = want;
+        if (want == 0 || delayScale != scale)
+            freeDelayRing();
+        if (want == 0)
+            return;
+        delayScale = scale;
+        if (delayRing.size() < static_cast<size_t>(want) + 1u)
+        {
+            freeDelayRing();
+            delayRing.resize(static_cast<size_t>(want) + 1u);
+        }
+        DelaySlot &s = delayRing[delayHead];
+        if (s.tex == 0u)
+        {
+            glGenTextures(1, &s.tex);
+            glBindTexture(GL_TEXTURE_2D, s.tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(kPresWidth * scale),
+                         static_cast<GLsizei>(kPresHeight * scale), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glGenFramebuffers(1, &s.fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.tex, 0);
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, presFbo);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s.fbo);
+        const GLint sw = static_cast<GLint>(w * scale), sh = static_cast<GLint>(h * scale);
+        glBlitFramebuffer(0, 0, sw, sh, 0, 0, sw, sh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, presFbo); // as presentOnGpu left it (a frame dump reads it next)
+        s.w = w;
+        s.h = h;
+        s.serial = ++delaySerial;
+        delayHead = (delayHead + 1u) % static_cast<uint32_t>(delayRing.size());
+        delayFilled = std::min<uint32_t>(delayFilled + 1u, static_cast<uint32_t>(delayRing.size()));
+    }
+
     bool ensurePresent()
     {
         if (presTried)
@@ -3869,6 +3944,7 @@ void main()
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, 0);
         glActiveTexture(GL_TEXTURE0);
+        pushDelayed(w, h);
         if (presentReadback())
         {
             // Frame dumps want pixels: read the presented image back once (cheap, one small read).
@@ -4257,6 +4333,7 @@ PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
         {
             m_impl->pump(false);
             m_impl->presentedValid = false;
+            m_impl->delayFilled = 0; // the picture delay starts over after a frame not drawn here
             PresentationFrame black;
             black.width = 640u;
             black.height = 448u;
@@ -4299,6 +4376,7 @@ PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
     // Execute what is recorded, bring the render targets back into local memory, and let the CPU
     // backend's display conversion (weave, preferred source) do the rest.
     m_impl->presentedValid = false;
+    m_impl->delayFilled = 0;
     m_impl->stats.cpuPresents++;
     m_impl->pump(true);
     return m_impl->cpu.Present(request);
@@ -4651,6 +4729,11 @@ void GSGpuBackendSetScale(uint32_t scale)
     g_requestedScale.store(std::clamp<uint32_t>(scale, 1u, 8u), std::memory_order_relaxed);
 }
 
+void GSGpuBackendSetPictureDelay(int frames)
+{
+    g_requestedPictureDelay.store(std::clamp(frames, 0, kMaxPictureDelayFrames), std::memory_order_relaxed);
+}
+
 void GSGpuBackendInvalidateHostViewport()
 {
     g_hostViewportSerial.fetch_add(1u, std::memory_order_acq_rel);
@@ -4677,6 +4760,28 @@ bool GSGpuBackend::PresentedTexture(uint32_t &glTexture, uint32_t &width, uint32
 {
     if (!m_impl->presentedValid)
         return false;
+    if (m_impl->delayFrames > 0 && m_impl->delayFilled > 0u)
+    {
+        // Session 35: the frame `delayFrames` back (the oldest there is while the ring fills).
+        const uint32_t n = static_cast<uint32_t>(m_impl->delayRing.size());
+        const uint32_t back = std::min<uint32_t>(static_cast<uint32_t>(m_impl->delayFrames), m_impl->delayFilled - 1u);
+        const Impl::DelaySlot &slot = m_impl->delayRing[(m_impl->delayHead + n - 1u - back) % n];
+        // PS2X_PICTURE_DELAY_LOG=1 (tests): every ~2 s, which present is shown against the newest.
+        static const bool s_log = []()
+        {
+            const char *value = std::getenv("PS2X_PICTURE_DELAY_LOG");
+            return value != nullptr && *value == '1';
+        }();
+        static uint32_t s_calls = 0;
+        if (s_log && (++s_calls % 120u) == 0u)
+            std::fprintf(stderr, "[gpu] picture delay %d: showing present %llu, newest %llu (ring %u, filled %u)\n",
+                         m_impl->delayFrames, static_cast<unsigned long long>(slot.serial),
+                         static_cast<unsigned long long>(m_impl->delaySerial), n, m_impl->delayFilled);
+        glTexture = slot.tex;
+        width = slot.w;
+        height = slot.h;
+        return true;
+    }
     glTexture = m_impl->presTex;
     width = m_impl->presentedW;
     height = m_impl->presentedH;

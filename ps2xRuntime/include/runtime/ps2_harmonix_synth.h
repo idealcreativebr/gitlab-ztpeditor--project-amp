@@ -39,6 +39,9 @@
 // path's extra latency, but never more than the least look-ahead the game currently gives its
 // notes. Any thread.
 double ps2SynthCompensationMs();
+// Session 35: that look-ahead alone (ms) - how early notes could be played, before the output path
+// and the A/V sync cap it. Any thread.
+double ps2SynthLookaheadMs();
 
 class HarmonixSynth
 {

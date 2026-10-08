@@ -3,6 +3,7 @@
 #include "runtime/ps2_audio_mixer.h"
 #include "runtime/ps2_harmonix_synth.h"
 #include "runtime/ps2_audio_wasapi.h"
+#include "runtime/gs/gs_gpu_backend.h"
 #include "ps2x/iop/host_net.h"
 
 #include <algorithm>
@@ -129,6 +130,17 @@ void hostSettingsLoad()
     std::ifstream in(settingsPath());
     if (!in)
         return;
+    int version = 1; // a file without settings_version
+    struct Migrate
+    {
+        int &version;
+        ~Migrate()
+        {
+            // Session 35: the PS2's frame rate became the default; RC6 saved its old default (0).
+            if (version < 2)
+                g_settings.frameRate = 1;
+        }
+    } migrate{version};
     std::string line;
     while (std::getline(in, line))
     {
@@ -140,7 +152,9 @@ void hostSettingsLoad()
         key.erase(std::remove_if(key.begin(), key.end(), [](char c) { return c == ' ' || c == '\t'; }), key.end());
         const int number = std::atoi(value.c_str());
         HostSettings &s = g_settings;
-        if (key == "internal_scale")
+        if (key == "settings_version")
+            version = number;
+        else if (key == "internal_scale")
             s.internalScale = std::clamp(number, 0, 8);
         else if (key == "aspect")
             s.aspect = static_cast<HostSettings::Aspect>(std::clamp(number, 0, 2));
@@ -190,6 +204,8 @@ void hostSettingsLoad()
             s.keyboardPlayer = std::clamp(number - 1, 0, 3);
         else if (key == "rumble_delay_ms")
             s.rumbleDelayMs = std::clamp(number, -1, 100);
+        else if (key == "select_menu")
+            s.selectOpensMenu = number != 0;
         else if (key.rfind("key_", 0) == 0)
         {
             for (int b = 0; b < HostSettings::kKeyBindButtons; ++b)
@@ -210,7 +226,7 @@ void hostSettingsLoad()
         else if (key == "av_sync")
             s.avSync = number != 0;
         else if (key == "av_offset_ms")
-            s.avOffsetMs = std::clamp(number, -40, 150);
+            s.avOffsetMs = std::clamp(number, HostSettings::kAvOffsetMinMs, HostSettings::kAvOffsetMaxMs);
         else if (key == "skip_intro")
             s.skipIntroMovie = number != 0;
         else if (key == "intro_seen")
@@ -255,6 +271,8 @@ namespace
     int64_t g_videoSamples[120] = {};
     uint32_t g_videoCount = 0;
     std::atomic<double> g_videoMs{-1.0};
+    double g_videoMedians[40] = {}; // the last 20 s of those medians (session 35)
+    uint32_t g_videoMedianCount = 0;
 }
 
 void hostDisplayNoteVideoLatency(int64_t flipToShownNs)
@@ -269,13 +287,88 @@ void hostDisplayNoteVideoLatency(int64_t flipToShownNs)
     int64_t sorted[120];
     std::copy(g_videoSamples, g_videoSamples + n, sorted);
     std::nth_element(sorted, sorted + n / 2u, sorted + n);
-    g_videoMs.store(static_cast<double>(sorted[n / 2u]) * 1e-6, std::memory_order_relaxed);
+    const double median = static_cast<double>(sorted[n / 2u]) * 1e-6;
+    // Session 35: at the PS2's 59.94 Hz on a 60 Hz display the frames slide past the display's
+    // refreshes - the picture's delay saws between ~27 and ~37 ms every ~15 s (each repeat). The
+    // sync follows the mean of the last 20 s of medians then, not every swing.
+    g_videoMedians[g_videoMedianCount % 40u] = median;
+    ++g_videoMedianCount;
+    double value = median;
+    if (hostFrameRateFixed() && g_videoMedianCount >= 4u)
+    {
+        const uint32_t m = std::min<uint32_t>(g_videoMedianCount, 40u);
+        double sum = 0.0;
+        for (uint32_t i = 0; i < m; ++i)
+            sum += g_videoMedians[i];
+        value = sum / m;
+    }
+    g_videoMs.store(value, std::memory_order_relaxed);
 }
 
 void hostDisplayResetVideoLatency()
 {
     g_videoCount = 0;
+    g_videoMedianCount = 0;
     g_videoMs.store(-1.0, std::memory_order_relaxed);
+}
+
+namespace
+{
+    std::atomic<int> g_pictureDelayFrames{0}; // hostAvSyncUpdate's choice
+
+    // One picture-delay frame, ms: the locked frame period, else the game's own.
+    double pictureFrameMs()
+    {
+        const int64_t locked = hostDisplayPeriodNs();
+        return static_cast<double>(locked > 0 ? locked : hostGuestFramePeriodNs()) * 1e-6;
+    }
+}
+
+void hostAvSyncUpdate()
+{
+    static int s_pending = 0;            // a different delay wanted ...
+    static int64_t s_pendingSinceNs = 0; // ... since then
+    const int current = g_pictureDelayFrames.load(std::memory_order_relaxed);
+    const double measured = g_videoMs.load(std::memory_order_relaxed);
+    const double audio = ps2AudioMixer().outputPathLatencyMs();
+    int want = current;
+    if (!g_settings.avSync)
+        want = 0;
+    else if (measured >= 0.0 && audio > 0.0) // not measured (yet): keep what there is
+    {
+        // How much later than the picture the sound arrives (both against a console's: its CRT ~1.4 ms
+        // after the flip, its DAC ~1 ms after a note is due), and how early the notes can be played.
+        const double trail = (audio - 1.0) - (measured + static_cast<double>(g_settings.avOffsetMs) - 1.4);
+        const double early = std::min(ps2SynthLookaheadMs(), std::clamp(audio - 1.0, 0.0, 10.0));
+        const double frame = pictureFrameMs();
+        // The fewest frames that leave the sound at most kTolerance behind what the early notes cover:
+        // a few ms nobody sees are not worth a whole frame more of delay on the picture.
+        constexpr double kTolerance = 6.0;
+        const double over = trail - early - kTolerance;
+        want = over > 0.0 ? static_cast<int>(std::ceil(over / frame)) : 0;
+        // Keep the current delay while it still covers the sound (1.5 ms slack) and one frame fewer
+        // would not clearly do (1.5 ms margin): measurement noise never moves the picture.
+        const bool currentCovers = over - current * frame <= 1.5;
+        const bool fewerCovers = current > 0 && over - (current - 1) * frame <= -1.5;
+        if (currentCovers && !fewerCovers)
+            want = current;
+        want = std::clamp(want, 0, kMaxPictureDelayFrames);
+    }
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (want == current)
+        s_pending = current;
+    else if (want != s_pending)
+    {
+        s_pending = want;
+        s_pendingSinceNs = now;
+    }
+    else if (!g_settings.avSync || now - s_pendingSinceNs >= 2000000000ll)
+    {
+        g_pictureDelayFrames.store(want, std::memory_order_relaxed);
+        GSGpuBackendSetPictureDelay(want);
+        std::fprintf(stderr, "[avsync] picture delay %d -> %d frames (%.1f ms)\n", current, want, want * pictureFrameMs());
+    }
 }
 
 HostAvSync hostAvSync()
@@ -286,7 +379,9 @@ HostAvSync hostAvSync()
     if (!g_settings.avSync || measured < 0.0 || av.audioMs <= 0.0)
         return av; // the old rule: notes as early as the look-ahead allows, nothing held back
     av.known = true;
-    av.videoMs = measured + static_cast<double>(g_settings.avOffsetMs);
+    av.pictureDelayFrames = g_pictureDelayFrames.load(std::memory_order_relaxed);
+    av.pictureDelayMs = av.pictureDelayFrames * pictureFrameMs();
+    av.videoMs = measured + static_cast<double>(g_settings.avOffsetMs) + av.pictureDelayMs;
     // Both as late as on a console: its CRT starts showing a frame ~1.4 ms after the flip, its DAC
     // plays a note ~1 ms after it is due.
     const double need = (av.videoMs - 1.4) - (av.audioMs - 1.0);
@@ -307,7 +402,8 @@ void hostSettingsSave()
     if (!out)
         return;
     const HostSettings &s = g_settings;
-    out << "# PS2Recomp host settings (F2 in the game window)\n"
+    out << "# PS2Recomp host settings (F1 in the game window)\n"
+        << "settings_version=" << HostSettings::kVersion << "\n"
         << "# internal_scale: 0 = match window, 1..8 = N x the PS2's resolution\n"
         << "internal_scale=" << s.internalScale << "\n"
         << "# aspect: 0 = 4:3, 1 = 16:9, 2 = fill the window; widescreen_camera=1 widens the 3D view to it\n"
@@ -339,14 +435,18 @@ void hostSettingsSave()
         << "multitap=" << s.multitap << "\n"
         << "# rumble_delay_ms: motor changes this much later (-1 = automatic: with the music as heard)\n"
         << "rumble_delay_ms=" << s.rumbleDelayMs << "\n"
+        << "# select_menu: 1 = holding a controller's SELECT opens the menu (a tap still reaches the game)\n"
+        << "select_menu=" << (s.selectOpensMenu ? 1 : 0) << "\n"
         << "# volume: 0..100, applied after the PS2's own mix (100 = the console's level)\n"
         << "volume=" << s.volume << "\n"
         << "# mute_unfocused: 1 = silent while the game window is in the background\n"
         << "mute_unfocused=" << (s.muteUnfocused ? 1 : 0) << "\n"
-        << "# audio_exclusive: 1 = the audio device in exclusive mode (lowest latency; other programs silent)\n"
+        << "# audio_exclusive: 1 = the audio device in exclusive mode (other programs silent; its latency depends\n"
+        << "# on the device - shorter on many audio interfaces, longer on many laptops)\n"
         << "audio_exclusive=" << (s.audioExclusive ? 1 : 0) << "\n"
-        << "# av_sync: 1 = the sound kept in step with the picture; av_offset_ms: the display's (or the audio\n"
-        << "# device's) own delay the PC cannot see - ms the picture is later than measured (-40..150)\n"
+        << "# av_sync: 1 = sound and picture kept together automatically (whichever is faster waits); av_offset_ms:\n"
+        << "# the display's (or the audio device's) own delay the PC cannot see - ms the picture is later than\n"
+        << "# measured, negative when the sound is (-150..150)\n"
         << "av_sync=" << (s.avSync ? 1 : 0) << "\n"
         << "av_offset_ms=" << s.avOffsetMs << "\n"
         << "# online_dns: DNS server for online play (PS Rewired: 67.222.156.250; empty = the PC's own)\n"
@@ -359,7 +459,7 @@ void hostSettingsSave()
         << "launcher=" << (s.launcher ? 1 : 0) << "\n"
         << "# cpu_threads: 0 = automatic, 1 = fewer threads (PCs with 2-4 logical processors), 2 = more threads\n"
         << "cpu_threads=" << s.cpuThreads << "\n"
-        << "# frame_rate: 0 = match the display (smoothest on screen), 1 = the PS2's 59.94 Hz\n"
+        << "# frame_rate: 1 = the PS2's 59.94 Hz (default), 0 = match the display's refresh\n"
         << "frame_rate=" << s.frameRate << "\n"
         << "# disc: the game disc - a disc image path, or drive:<letter> for a DVD drive (empty = ask)\n"
         << "disc=" << s.discSource << "\n";
@@ -1534,6 +1634,17 @@ bool hostDisplayLockGrid(int64_t &vblankNs, int64_t &refreshNs)
     const int64_t refresh = g_lockRefreshNs.load(std::memory_order_relaxed);
     refreshNs = refresh > 0 ? refresh : g_lockPeriodNs.load(std::memory_order_relaxed);
     return refreshNs > 0;
+}
+
+bool hostDisplayComposedGrid(int64_t &vblankNs, int64_t &refreshNs)
+{
+    if (hostDisplayLockGrid(vblankNs, refreshNs))
+        return true;
+#if defined(_WIN32)
+    return dwmVblank(vblankNs, refreshNs) && refreshNs > 0;
+#else
+    return false;
+#endif
 }
 
 int64_t hostGuestFramePeriodNs()

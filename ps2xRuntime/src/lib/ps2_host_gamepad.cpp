@@ -2,6 +2,7 @@
 // drivers session 28).
 
 #include "runtime/ps2_host_gamepad.h"
+#include "runtime/ps2_host_menu.h"
 #include "runtime/ps2_host_settings.h"
 #include "runtime/ps2_latency.h"
 
@@ -117,6 +118,11 @@ namespace
         uint32_t sentMotors = 0u;
         std::chrono::steady_clock::time_point sentAt{};
         uint64_t order = 0; // connection order
+        // Session 35: SELECT held for the menu (selectFilter).
+        bool selectDown = false;
+        bool selectTaken = false; // this press opened the menu, or began while a menu had the input
+        int64_t selectDownNs = 0;
+        int64_t selectTapUntilNs = 0;
     };
     std::vector<Pad> g_pads;
     uint64_t g_nextOrder = 1;
@@ -695,6 +701,40 @@ namespace
                (SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_GUIDE) ? (1ull << 48) : 0ull);
     }
 
+    // Session 35 (user: "have the Select button bring up the menu, that way the controller can do
+    // everything"). Amplitude uses SELECT itself - in a song it switches between the first and third
+    // person view - so HOLDING it opens the menu, and a tap still reaches the game: when it is
+    // released, as a 100 ms press. The game's view of one controller (menus read the real button).
+    std::atomic<bool> g_menuRequest{false};
+    constexpr int64_t kSelectHoldNs = 500000000ll, kSelectTapNs = 100000000ll;
+
+    uint64_t selectFilter(Pad &p, uint64_t v, int64_t now)
+    {
+        if (!hostSettings().selectOpensMenu)
+        {
+            p.selectDown = false;
+            return v;
+        }
+        const bool down = (v & PAD_SELECT) != 0u;
+        if (down && !p.selectDown)
+        {
+            p.selectDownNs = now;
+            p.selectTaken = ps2HostMenuBlocksGameInput();
+        }
+        else if (down && !p.selectTaken && now - p.selectDownNs >= kSelectHoldNs)
+        {
+            p.selectTaken = true;
+            g_menuRequest.store(true, std::memory_order_release);
+        }
+        else if (!down && p.selectDown && !p.selectTaken)
+            p.selectTapUntilNs = now + kSelectTapNs;
+        p.selectDown = down;
+        v &= ~static_cast<uint64_t>(PAD_SELECT);
+        if (now < p.selectTapUntilNs)
+            v |= PAD_SELECT;
+        return v;
+    }
+
     void applyMotors(Pad &pad)
     {
         uint32_t latched = 0u;
@@ -890,6 +930,7 @@ void pollOnce(bool ownThread)
     bool anyGuide = false;
     uint64_t anyStick = kIdle;
     int anyStickReach = -1;
+    const int64_t nowNs = steadyNs();
     for (Pad &p : g_pads)
     {
         // Menus listen to every seated controller and every known one waiting for a seat; a
@@ -897,9 +938,10 @@ void pollOnce(bool ownThread)
         if (p.player < 0 && (p.generic || p.benched))
             continue;
         const uint64_t v = readPad(p.ctrl);
+        const uint64_t game = selectFilter(p, v, nowNs);
         if (p.player >= 0)
         {
-            seats[p.player] = v;
+            seats[p.player] = game;
             applyMotors(p);
         }
         anyButtons |= static_cast<uint16_t>(v & 0xFFFFu);
@@ -988,6 +1030,15 @@ void ps2HostGamepadSetMotors(int player, uint8_t small, uint8_t large)
     queue.push_back(MotorEvent{due, value});
     while (queue.size() > 64u) // a pad thread that is not running (no SDL) must not grow it
         queue.pop_front();
+}
+
+bool ps2HostGamepadTakeMenuRequest()
+{
+#if defined(PS2X_HAVE_SDL2)
+    return g_menuRequest.exchange(false, std::memory_order_acq_rel);
+#else
+    return false;
+#endif
 }
 
 void ps2HostGamepadSetRumbleDelayMs(int ms)

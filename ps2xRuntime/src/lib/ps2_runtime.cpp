@@ -872,11 +872,13 @@ static void noteSwapFenceSignalled(int64_t signalNs)
     {
         int64_t shown = signalNs - g_swapFenceFlipNs;
         int64_t vblank = 0, period = 0;
-        if (g_swapFenceComposed && g_windowSwapImmediate && hostDisplayLockGrid(vblank, period))
+        if (g_swapFenceComposed && g_windowSwapImmediate && hostDisplayComposedGrid(vblank, period))
         {
             // Session 34: composed, the copy is done when the fence signals (at once with swap
             // interval 0); DWM takes it at its next refresh and shows it one refresh later - on
             // DWM's clock, the lock's (a multi-monitor desktop's panel can run on another).
+            // Session 35: unlocked (the PS2's frame rate), DWM's own clock - it fell through to
+            // "+ one refresh" below, half a refresh short on average.
             int64_t sinceVblank = (signalNs - vblank) % period;
             if (sinceVblank < 0)
                 sinceVblank += period;
@@ -4807,6 +4809,7 @@ void PS2Runtime::run()
             {
                 // Session 28: the sound with the picture; [avsync] when the plan moves (or every 2 s
                 // with PS2X_LATENCY_STATS).
+                hostAvSyncUpdate(); // session 35: the picture delay
                 const HostAvSync av = hostAvSync();
                 ps2wasapi::setExtraDelayMs(av.holdBackMs);
                 static double s_loggedHold = -1.0, s_loggedCap = -1.0;
@@ -4818,10 +4821,11 @@ void PS2Runtime::run()
                     s_lastLog = nowTp;
                     s_loggedHold = av.holdBackMs;
                     s_loggedCap = std::min(av.earlyCapMs, 10.0);
-                    std::fprintf(stderr, "[avsync] picture %.1f ms after the flip (offset %d), sound path %.1f ms -> notes up to %.1f ms early "
-                                         "(now %.1f), held back %.1f ms (now %.1f)%s\n",
-                                 av.videoMs, hs.avOffsetMs, av.audioMs, std::min(av.earlyCapMs, 10.0), ps2SynthCompensationMs(),
-                                 av.holdBackMs, ps2wasapi::extraDelayMs(), av.known ? "" : " - picture not measured yet");
+                    std::fprintf(stderr, "[avsync] picture %.1f ms after the flip (offset %d, held %d frames), sound path %.1f ms -> notes up "
+                                         "to %.1f ms early (now %.1f), held back %.1f ms (now %.1f)%s\n",
+                                 av.videoMs, hs.avOffsetMs, av.pictureDelayFrames, av.audioMs, std::min(av.earlyCapMs, 10.0),
+                                 ps2SynthCompensationMs(), av.holdBackMs, ps2wasapi::extraDelayMs(),
+                                 av.known ? "" : " - picture not measured yet");
                 }
             }
             if (want != ps2AudioMixer().outputVolume())

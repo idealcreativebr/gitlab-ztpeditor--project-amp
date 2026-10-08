@@ -32,7 +32,7 @@ every start again, turn off "Skip the intro" (Settings > Game).
 
 BRING YOUR SAVES
 ----------------
-"Import saves..." on the first screen (or F2 > Saves in the game) copies your Amplitude saves -
+"Import saves..." on the first screen (or F1 > Game > Saves in the game) copies your Amplitude saves -
 your FreQs and remixes - from:
 * PCSX2: its memory cards are found by themselves (Documents\PCSX2\memcards); folder memory cards
   work too.
@@ -50,15 +50,19 @@ CONTROLS
   vibration.
 * The PC keyboard is the PS2's USB keyboard: it types wherever the game accepts text (profile
   names, online chat).
-* No controller? In F2, tick "Keyboard also works as a controller":
+* No controller? In F1 > Controls, turn on "Keyboard plays too":
     Arrows or W A S D   directions         X or Space   Cross        C or Esc   Circle
     Z                   Square             V            Triangle
     Q / E               L1 / R1            Left / Right Shift   L2 / R2
     Enter               START              Tab          SELECT
   While the game's on-screen keyboard is open it types instead; F3 switches by hand.
-* F1 / F2   Settings (also the controller's Home / Guide button): window / fullscreen, internal
-            resolution, aspect ratio (Fill screen: any monitor shape, or 16:9), VSync, volume,
-            controller setup, cheats, the launcher, skip the intro, the game disc, saves.
+* F1 / F2   Settings - on a controller, hold SELECT (a tap still switches the camera view in a
+            song) or press Home / Guide: window / fullscreen, resolution, aspect ratio (Fill
+            screen: any monitor shape, or 16:9), volume, audio / video sync (automatic: the
+            picture and the sound hit together), controller setup, the launcher, skip the intro,
+            the game disc, saves, cheats - and under Advanced the frame rate (the PS2's 59.94 Hz
+            by default), VSync, exclusive audio, the sync fine-tune and the rest. The mouse
+            pointer hides in fullscreen until the mouse moves.
 * Alt+Enter Fullscreen on / off.
 * Esc       Quit (asks first).
 
@@ -73,7 +77,7 @@ Inside:
   save_backups\       saves an import replaced
   settings.ini        settings
   project-amp.log     a log of the last run - include it if you report a problem
-Back up mc0 to keep your progress. F2 > Saves > "Open the saves folder" opens it.
+Back up mc0 to keep your progress. F1 > Game > "Open the saves folder" opens it.
 
 
 IF IT RUNS SLOWLY
@@ -81,7 +85,7 @@ IF IT RUNS SLOWLY
 * Laptops with two GPUs: Project Amp asks for the NVIDIA / AMD GPU. If it still runs on the
   integrated one, set ProjectAmp.exe to "High performance" in Windows Settings > System > Display >
   Graphics (or in the NVIDIA Control Panel), and play plugged in.
-* Lower "Internal resolution" in F2 - "Match window" on a large screen can mean 4x or more.
+* Lower "Resolution" in F1 > Video - "Match window" on a large screen can mean 4x or more.
 * To report a problem: start Diagnostics.bat (installed: the "Project Amp (diagnostics)" shortcut),
   play the part that runs badly for a minute or two - try the settings you want to compare, each
   gets its own line - then close the game and send project-amp-perf.txt (short) and

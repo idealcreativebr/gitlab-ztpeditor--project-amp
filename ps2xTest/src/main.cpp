@@ -6,6 +6,7 @@ void register_code_generator_tests();
 void register_r5900_decoder_tests();
 void register_elf_analyzer_tests();
 void register_pad_input_tests();
+void register_host_settings_tests();
 void register_net_rt_tests();
 void register_ps2_runtime_io_tests();
 void register_ps2_runtime_kernel_tests();
@@ -31,6 +32,7 @@ int main()
     register_r5900_decoder_tests();
     register_elf_analyzer_tests();
     register_pad_input_tests();
+    register_host_settings_tests();
     register_net_rt_tests();
     register_ps2_runtime_io_tests();
     register_ps2_runtime_kernel_tests();

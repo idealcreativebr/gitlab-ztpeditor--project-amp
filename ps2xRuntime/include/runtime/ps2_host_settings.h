@@ -59,18 +59,23 @@ struct HostSettings
     static constexpr int kKeyBindButtons = 16;
     int keyBindings[kKeyBindButtons][2] = {};
     int rumbleDelayMs = -1;
+    // Session 35: holding a controller's SELECT opens the menu (a tap still reaches the game).
+    bool selectOpensMenu = true;
     // Audio (session 21). The SPU2's own mix is the console's - these only turn the result down, as
     // a TV's volume knob would: 0..100 (the gain is the square, so the slider feels even), and
     // silence while the window is in the background.
     int volume = 100;
     bool muteUnfocused = false;
-    // Session 28: WASAPI exclusive mode (ps2wasapi::setExclusive) - the lowest audio latency.
+    // Session 28: WASAPI exclusive mode (ps2wasapi::setExclusive) - the device's shortest period.
+    // Session 35 (user): shorter on some interfaces, much longer on many laptops' built-in audio.
     bool audioExclusive = false;
     // Session 28: the sound kept in step with the picture (hostAvSync), and what the PC cannot
     // measure itself - a TV's or monitor's own processing, a slow audio device - as ms the picture
-    // is later than measured (negative: the sound is).
+    // is later than measured (negative: the sound is). Session 35: the picture waits for a slower
+    // sound too, so negative offsets work.
     bool avSync = true;
     int avOffsetMs = 0;
+    static constexpr int kAvOffsetMinMs = -150, kAvOffsetMaxMs = 150;
     // The game disc (session 22, ps2_disc.h): an image path, or "drive:M" for a disc drive. Empty =
     // ask at startup (the first-boot screen). Only the release layout uses it.
     std::string discSource;
@@ -90,11 +95,15 @@ struct HostSettings
     // Session 34: the game's frame rate. 0 = match the display (locked to its refresh when it is a
     // multiple of ~60 Hz: every frame shown once; else 60 Hz), 1 = the PS2's 59.94 Hz (NTSC, exact) on
     // the game's own clock - a fixed-refresh display then shows a frame twice now and then.
-    int frameRate = 0;
+    // Session 35 (user: "more accurate on every computer I've tested on"): the PS2's rate is the default.
+    int frameRate = 1;
     // Online play: the DNS server every lookup goes to first - PS Rewired's, which answers the
     // game's original server names (a console player types it into the network configuration).
     // Empty = the host's own resolver only. PS2X_ONLINE_DNS overrides it.
     std::string onlineDns = "67.222.156.250";
+    // Session 35: the settings file's version (settings_version). Files older than kVersion take the
+    // new defaults where those changed: version 2 = frame_rate 1 (it was 0 when saved by 1.0.2 RC6).
+    static constexpr int kVersion = 2;
 };
 
 // Session 28: the PS2 buttons the keyboard can press, in HostSettings::keyBindings order, and their
@@ -118,15 +127,24 @@ int hostRumbleDelayMs();
 // sound faster than picture -> notes on schedule and the difference held back; slower -> notes
 // early by the difference (what the look-ahead allows). av_sync=0: notes as early as possible and
 // nothing held back - the old rule, the sound as close to the console's as it gets.
+// Session 35: the look-ahead gives notes ~5 ms; the laptops' sound trailed their picture by 20-30 ms
+// (240 Hz flips: picture 3-10 ms, sound path 37 ms). The picture now waits too: whole frames
+// (GSGpuBackendSetPictureDelay - the fewest that leave the sound at most 6 ms behind what the early
+// notes cover), then the sound is held back whatever the picture is now later.
 struct HostAvSync
 {
     bool known = false;      // a picture latency has been measured
-    double videoMs = 0.0;    // flip -> on screen, measured, plus av_offset_ms
+    double videoMs = 0.0;    // flip -> on screen, measured, plus av_offset_ms and the picture delay
     double audioMs = 0.0;    // the output path (schedule -> device)
     double earlyCapMs = 10.0; // the most the synth may play its notes early
     double holdBackMs = 0.0; // all sound held back this much
+    int pictureDelayFrames = 0; // the picture held back this many frames
+    double pictureDelayMs = 0.0;
 };
 HostAvSync hostAvSync();
+// Main thread, once a frame: chooses the picture delay (it moves only after holding 2 s, and keeps
+// a delay that still works unless one frame fewer clearly would).
+void hostAvSyncUpdate();
 // Main thread, once a frame: when it reached the screen, ns after its flip (from its frame fence).
 void hostDisplayNoteVideoLatency(int64_t flipToShownNs);
 void hostDisplayResetVideoLatency(); // the window changed: measured afresh (main thread)
@@ -205,6 +223,9 @@ void hostDisplaySetSwapImmediate(bool immediate);
 // Session 34: the refresh grid the frame lock follows (a vblank of that clock, steady ns, and its
 // refresh period) - DWM's for a composed window. False when not locked.
 bool hostDisplayLockGrid(int64_t &vblankNs, int64_t &refreshNs);
+// Session 35: the compositor's grid for a composed window - the lock's when locked, else DWM's own
+// clock (the PS2's frame rate runs unlocked). False where there is none.
+bool hostDisplayComposedGrid(int64_t &vblankNs, int64_t &refreshNs);
 // Session 34: the frame_rate setting (any thread). The game's own frame period in ns: 1001/60000 s
 // for the PS2's 59.94 Hz, and with "match the display" the 16.667 ms it always had (the display lock
 // places those VBlanks itself). hostFrameRateFixed: the PS2's rate - no lock.

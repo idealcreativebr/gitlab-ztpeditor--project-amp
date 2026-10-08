@@ -66,6 +66,10 @@ HostPadSnapshot ps2HostGamepadSnapshot();
 HostPadSnapshot ps2HostGamepadSnapshotForGame(int player);
 // A controller is assigned to this player (0..3).
 bool ps2HostGamepadPlayerConnected(int player);
+// Session 35: SELECT was held on a controller (setting select_menu): open the menu. True once per
+// hold. The game sees that controller's SELECT only as a short press after a tap (Amplitude switches
+// the camera view with it). Main thread.
+bool ps2HostGamepadTakeMenuRequest();
 // The game's motors for one player, as libpad's actuator bytes: the small one is on/off, the large
 // one a speed.
 void ps2HostGamepadSetMotors(int player, uint8_t small, uint8_t large);

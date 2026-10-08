@@ -85,6 +85,10 @@ bool GSGpuBackendPresentedTexture(uint32_t &glTexture, uint32_t &width, uint32_t
 // Internal resolution (session 18): 1..8 x the GS grid. Takes effect at the next execution, on the
 // main thread (everything is written back and the GL targets are re-created at the new size).
 void GSGpuBackendSetScale(uint32_t scale);
+// Session 35: the A/V sync's picture delay (main thread or any): GSGpuBackendPresentedTexture hands
+// out the frame this many frames back - the picture waits for a slower sound path. 0 = off.
+constexpr int kMaxPictureDelayFrames = 9;
+void GSGpuBackendSetPictureDelay(int frames);
 // Frame pacing with vsync (main thread): a fence after each swap, waited on just before the NEXT
 // swap. The driver then holds at most one frame ahead (NVIDIA GL does not block in SwapBuffers, so
 // frames queued up - more latency, which a rhythm game notices), while the main thread keeps

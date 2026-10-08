@@ -2,7 +2,9 @@
 
 // The in-game menu (session 23, the user's ask: "replace F1 with a new menu with tabs similar to
 // how Dusklight's menu is setup"): F1 (F2 too, or the controller's Home / Guide / PS button) opens
-// it - Video, Audio, Controls, Game, Cheats, About. Escape or the window's close button asks before
+// it - Video, Audio, Controls, Game, Cheats, About. Session 35: Advanced holds the rarer settings,
+// the other tabs are one row per setting, and holding SELECT opens the menu too (a tap still reaches
+// the game - ps2HostGamepadTakeMenuRequest). Escape or the window's close button asks before
 // quitting. The game keeps running underneath (an online match must not stall) but gets no input
 // while either is open; buttons still held when it closes count only after they are released.
 // The old runtime debugger moved to F12.
