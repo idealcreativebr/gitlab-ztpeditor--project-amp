@@ -80,6 +80,7 @@ namespace capture
         int64_t loopTop = 0, tickSeen = 0, flip = 0, stage0 = 0, uploaded = 0, drawn = 0, fenceDone = 0,
                 swapBegin = 0, swapEnd = 0, vblank = 0;
         int64_t pumpNs = 0, pumpMaxNs = 0; // GS execution while waiting for the VBlank / the flip
+        int64_t holdNs = 0;                // session 34: a composed window's frame held before its swap
         uint32_t pumps = 0;
         bool prevFenceDone = true; // the previous frame had left the queue when this one was drawn
         bool skipped = false;      // not shown: the catch-up threw it away

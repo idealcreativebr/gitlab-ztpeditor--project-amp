@@ -191,6 +191,16 @@ bool hostCompositorVblank(int64_t &vblankNs, int64_t &periodNs);
 void hostDisplayNotePresent(int64_t workNs, int64_t fenceWaitNs);
 // The current lead: guest VBlank -> the display refresh that shows its frame (0 when not locked).
 int64_t hostDisplayPresentLeadNs();
+// Session 34: in a composed window (windowed, or borderless DWM composes), how long after its
+// VBlank each frame is handed over (the main thread holds a frame that is ready earlier) - so the
+// swap lands half a refresh from DWM's cutoff whatever the frame cost. 0 = no hold.
+int64_t hostDisplayComposedHoldNs();
+// Session 34: the refresh grid the frame lock follows (a vblank of that clock, steady ns, and its
+// refresh period) - DWM's for a composed window. False when not locked.
+bool hostDisplayLockGrid(int64_t &vblankNs, int64_t &refreshNs);
+// Session 34: sleep until a steady-clock time (ns): a high-resolution waitable timer for all but the
+// last ~0.3 ms, then yields (caller's thread; any thread).
+void hostSleepUntilNs(int64_t targetNs);
 // Back to the widest lead and hold it (~30 s): the queue stuck again right after a recovery.
 void hostDisplayWidenLead();
 // Session 28: was the GPU done with the last presented frame 1.5 ms before the refresh meant to

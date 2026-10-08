@@ -991,7 +991,7 @@ namespace capture
             uint64_t index = 0, serial = 0, tick = 0;
             int64_t dtick = 0;
             double tMs = 0, intervalMs = -1, postMs = -1, waitMs = -1, pumpMs = 0, pumpMaxMs = 0, flipWaitMs = -1,
-                   uploadMs = -1, drawMs = -1, fenceMs = -1, swapMs = -1, flipMs = -1, vbLateMs = 0, gsExecMs = 0;
+                   uploadMs = -1, drawMs = -1, fenceMs = -1, swapMs = -1, flipMs = -1, vbLateMs = 0, gsExecMs = 0, holdMs = 0;
             uint32_t pumps = 0;
             uint64_t gs[GsCount] = {};
             bool prevFenceDone = true, skipped = false, marked = false;
@@ -1192,7 +1192,7 @@ namespace capture
         std::string rowCsv(const Row &r, float gpuMs)
         {
             return format("%llu,%.2f,%llu,%lld,%.2f,%.2f,%.2f,%.2f,%.2f,%u,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%llu,%llu,%llu,%llu,"
-                          "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.2f,%d,%d,%d,%.2f,%llu\n",
+                          "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.2f,%d,%d,%d,%.2f,%llu,%.2f\n",
                           static_cast<unsigned long long>(r.index), r.tMs, static_cast<unsigned long long>(r.tick),
                           static_cast<long long>(r.dtick), r.intervalMs, r.postMs, r.waitMs, r.pumpMs, r.pumpMaxMs, r.pumps,
                           r.flipWaitMs, r.uploadMs, r.drawMs, r.fenceMs, r.swapMs, r.flipMs, r.vbLateMs, gpuMs,
@@ -1203,7 +1203,7 @@ namespace capture
                           static_cast<unsigned long long>(r.gs[GsUploads]), static_cast<unsigned long long>(r.gs[GsSyncWaits]),
                           static_cast<unsigned long long>(r.gs[GsStaleRefreshes]), r.gsExecMs, r.prevFenceDone ? 1 : 0,
                           r.skipped ? 1 : 0, r.marked ? 1 : 0, static_cast<double>(r.gs[GsFlipWaitUs]) / 1000.0,
-                          static_cast<unsigned long long>(r.gs[GsTexHashHits]));
+                          static_cast<unsigned long long>(r.gs[GsTexHashHits]), r.holdMs);
         }
 
         // Which stage of the present loop a slow frame spent its time in, in words.
@@ -1932,12 +1932,14 @@ namespace capture
         }
         g_on.store(true);
         std::fprintf(stderr, "[capture] performance capture on: %s\n", folder.c_str());
+        // Session 34: the capture's time 0 on the steady clock (QPC) - other tools' timings line up with it.
+        std::fprintf(stderr, "[capture] time 0 = steady clock %lld ns\n", static_cast<long long>(g_startNs));
 
         g_framesFile = openOut(L"frames.csv");
         writeAll(g_framesFile,
                  "frame,t_ms,tick,dtick,interval_ms,post_ms,wait_ms,pump_ms,pump_max_ms,pumps,flipwait_ms,upload_ms,draw_ms,fence_ms,"
                  "swap_ms,flip_ms,vb_late_ms,gpu_ms,draws,prims,texdec,texels_k,writebacks,target_seeds,seeds_in_place,transfers,"
-                 "uploads,sync_waits,stale,gs_exec_ms,prev_fence_done,skipped,mark,gpu_wait_ms,tex_hash_hits\n");
+                 "uploads,sync_waits,stale,gs_exec_ms,prev_fence_done,skipped,mark,gpu_wait_ms,tex_hash_hits,hold_ms\n");
         g_samplesFile = openOut(L"samples.csv");
         writeAll(g_samplesFile,
                  "t_s,song,song_pos_s,screen,config,frames,fps_shown,fps_game,repeats,skipped_ticks,hitches,worst_ms,catchups,marks,"
@@ -2127,11 +2129,14 @@ namespace capture
         r.waitMs = ms(f.loopTop, f.tickSeen);
         r.pumpMs = static_cast<double>(f.pumpNs) * 1e-6;
         r.pumpMaxMs = static_cast<double>(f.pumpMaxNs) * 1e-6;
+        r.holdMs = static_cast<double>(f.holdNs) * 1e-6;
         r.pumps = f.pumps;
         r.flipWaitMs = ms(f.tickSeen, f.stage0);
         r.uploadMs = ms(f.stage0, f.uploaded);
         r.drawMs = ms(f.uploaded, f.drawn);
         r.fenceMs = ms(f.drawn, f.fenceDone);
+        if (r.fenceMs >= 0.0)
+            r.fenceMs = std::max(0.0, r.fenceMs - static_cast<double>(f.holdNs) * 1e-6); // session 34: the hold is hold_ms
         r.swapMs = ms(f.swapBegin, f.swapEnd);
         r.flipMs = ms(f.vblank, f.flip);
         r.vbLateMs = static_cast<double>(g_vbLateMaxUs.exchange(0)) / 1000.0;

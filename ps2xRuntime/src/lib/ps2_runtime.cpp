@@ -683,6 +683,7 @@ namespace catchuptrace
         bool prevFenceSignaled = true;
         int64_t pumpMax = 0, pumpMaxStart = 0, waitMax = 0, waitMaxStart = 0; // longest pump / loop wait while waiting
         int64_t pumpSum = 0; // session 32 (the capture): all of them
+        int64_t holdNs = 0;  // session 34: the composed hold before the swap
         uint32_t pumps = 0;
     };
     Frame g_ring[16];
@@ -772,6 +773,7 @@ static void captureFrame(bool skipped)
     f.vblank = c.vblank;
     f.pumpNs = c.pumpSum;
     f.pumpMaxNs = c.pumpMax;
+    f.holdNs = c.holdNs;
     f.pumps = c.pumps;
     f.prevFenceDone = c.prevFenceSignaled;
     f.skipped = skipped;
@@ -855,6 +857,9 @@ static uint32_t g_swapFenceBins[48] = {};
 // latency for the audio/video sync (hostDisplayNoteVideoLatency).
 static int64_t g_swapFenceFlipNs = 0;
 static bool g_swapFenceComposed = false;
+// Session 34: the window is composed and swaps with interval 0 (ApplyHostDisplaySettings): its copy
+// is made at once, not at a vblank.
+static bool g_windowSwapImmediate = false;
 
 static void noteSwapFenceSignalled(int64_t signalNs)
 {
@@ -867,8 +872,18 @@ static void noteSwapFenceSignalled(int64_t signalNs)
     {
         int64_t shown = signalNs - g_swapFenceFlipNs;
         int64_t vblank = 0, period = 0;
-        if (g_swapFenceComposed && hostCompositorVblank(vblank, period))
-            shown += period;
+        if (g_swapFenceComposed && g_windowSwapImmediate && hostDisplayLockGrid(vblank, period))
+        {
+            // Session 34: composed, the copy is done when the fence signals (at once with swap
+            // interval 0); DWM takes it at its next refresh and shows it one refresh later - on
+            // DWM's clock, the lock's (a multi-monitor desktop's panel can run on another).
+            int64_t sinceVblank = (signalNs - vblank) % period;
+            if (sinceVblank < 0)
+                sinceVblank += period;
+            shown += (period - sinceVblank) + period;
+        }
+        else if (g_swapFenceComposed && hostCompositorVblank(vblank, period))
+            shown += period; // the copy was made at a vblank: shown one refresh later
         else if (!g_swapFenceComposed && hostRealVblank(vblank, period) && period > 0)
         {
             // Flipped: shown from the display's vblank just before the fence was seen (a poll sees
@@ -884,9 +899,22 @@ static void noteSwapFenceSignalled(int64_t signalNs)
     g_swapFenceFromNs = 0;
 }
 
+// PS2X_SWAPFENCE_PROBE=0 (test, session 34): never ask the driver about the post-swap fence between
+// presents. With NVIDIA's threaded driver every such query waits for the driver's own thread - which,
+// with swap interval 1 in a window, sits in the copy held for the monitor's vblank.
+static bool swapFenceProbeOn()
+{
+    static const bool s_on = []()
+    {
+        const char *value = std::getenv("PS2X_SWAPFENCE_PROBE");
+        return !(value != nullptr && *value == '0');
+    }();
+    return s_on;
+}
+
 static void frameDoneProbe()
 {
-    if (g_swapFenceFromNs != 0 && GSGpuBackendFrameFenceSignaled())
+    if (swapFenceProbeOn() && g_swapFenceFromNs != 0 && GSGpuBackendFrameFenceSignaled())
         noteSwapFenceSignalled(latency::nowNs());
     if (g_frameDoneSeenFlipNs != 0 && GSGpuBackendFrameDoneState() == 1)
     {
@@ -1117,7 +1145,19 @@ static void ApplyHostDisplaySettings()
             return value != nullptr && *value != 0 && *value != '0';
         }();
         static int s_vsyncApplied = -1;
-        const int want = hs.vsync && !s_uncapped ? 1 : 0;
+        // Session 34: a plain window is always composed by DWM, so it cannot tear - swap interval 0
+        // there, the loop still paced on the display clock (and its frames placed by the composed
+        // timing, hostDisplayComposedHoldNs). With interval 1 the driver held each copy for the
+        // window's monitor's own vblank, which need not be DWM's clock (a multi-monitor PC: DWM at
+        // 60.006 Hz, the window's panel at 59.999): the copy and the composition slid past each other every
+        // ~2 minutes, and any GL query waited behind the held copy. PS2X_COMPOSED_NOVSYNC=0 = old.
+        static const bool s_composedNoVsync = []()
+        {
+            const char *value = std::getenv("PS2X_COMPOSED_NOVSYNC");
+            return !(value != nullptr && *value == '0');
+        }();
+        const bool composedWindow = hs.windowMode == HostSettings::WindowMode::Windowed && !IsWindowFullscreen();
+        const int want = hs.vsync && !s_uncapped && !(s_composedNoVsync && composedWindow) ? 1 : 0;
         if (want != s_vsyncApplied)
         {
             // raylib 5.5's SetWindowState toggles fullscreen whenever the flags passed differ from the
@@ -1129,6 +1169,7 @@ static void ApplyHostDisplaySettings()
             else
                 ClearWindowState(FLAG_VSYNC_HINT);
             s_vsyncApplied = want;
+            g_windowSwapImmediate = want == 0 && hs.vsync && !s_uncapped;
             hostDisplayClockReset();
         }
     }
@@ -4248,7 +4289,7 @@ void PS2Runtime::run()
             // more (exclusive 4K: twice running now and then - a good frame thrown away, the user's
             // Komputer Kontroller stutter), while a queue really a refresh behind keeps it pending
             // ~14 ms after the VBlank. Spinning here to tell them apart cost the main thread ~20%.
-            catchuptrace::g_cur.prevFenceSignaled = GSGpuBackendFrameFenceSignaled();
+            catchuptrace::g_cur.prevFenceSignaled = swapFenceProbeOn() ? GSGpuBackendFrameFenceSignaled() : true;
             if (hostSettings().vsync && !s_uncappedLoop && hostDisplayDirectFlipSettled(latency::nowNs()) &&
                 g_presentSkipNext)
             {
@@ -4394,12 +4435,27 @@ void PS2Runtime::run()
         GSGpuBackendSetFlipThrottle(!s_uncappedRun); // session 33: the game waits for a GPU behind it
         latency::stage(3);
         const int64_t drawnNs = latency::nowNs();
+        int64_t heldNs = drawnNs; // after the hold (session 34): the fence wait is measured from here
+        bool holding = false;
         if (pacedSwap)
+        {
+            // Session 34: a composed window's frame (or a 120/240 Hz flip's) is handed over a fixed
+            // time after its VBlank (hostDisplayComposedHoldNs), not whenever it happens to be ready.
+            const int64_t hold = hostDisplayComposedHoldNs();
+            const int64_t vblankNs = latency::vblankTimeNs(g_hostLatchedTick);
+            holding = hold > 0;
+            if (hold > 0 && vblankNs != 0 && drawnNs < vblankNs + hold && vblankNs + hold - drawnNs < 50000000)
+            {
+                hostSleepUntilNs(vblankNs + hold);
+                heldNs = latency::nowNs();
+                catchuptrace::g_cur.holdNs = heldNs - drawnNs;
+            }
             GSGpuBackendWaitFrameFence();
+        }
         const int64_t fenceDoneNs = latency::nowNs();
         catchuptrace::g_cur.drawn = drawnNs;
         catchuptrace::g_cur.fenceDone = fenceDoneNs;
-        if (g_swapFenceFromNs != 0 && fenceDoneNs - drawnNs > 500000)
+        if (g_swapFenceFromNs != 0 && fenceDoneNs - heldNs > 500000)
             noteSwapFenceSignalled(fenceDoneNs); // still pending here: waited for, so to the microsecond
         if (pacedSwap && hostDisplayDirectFlipSettled(fenceDoneNs))
         {
@@ -4410,7 +4466,9 @@ void PS2Runtime::run()
             // was right for the long lead (~15.7 ms) only, and never fired with a short one.
             const int64_t vblankNs = latency::vblankTimeNs(g_hostLatchedTick);
             const int64_t lateAfterNs = std::clamp<int64_t>(hostDisplayPresentLeadNs() - hostDisplayPeriodNs() / 2, 1000000, 6000000);
-            const bool behind = vblankNs != 0 && fenceDoneNs - drawnNs > 1000000 && fenceDoneNs - vblankNs > lateAfterNs;
+            // With the hold (session 34) the swap is already where it is aimed: still waiting there
+            // for the previous frame means it is a refresh behind.
+            const bool behind = vblankNs != 0 && fenceDoneNs - heldNs > 1000000 && (holding || fenceDoneNs - vblankNs > lateAfterNs);
             if (behind && g_presentBehindFrames == 0)
                 hostDisplayNoteMissedRefresh();
             g_presentBehindFrames = behind ? g_presentBehindFrames + 1 : 0;
@@ -4508,6 +4566,20 @@ void PS2Runtime::run()
                 }
             }
         }
+        {
+            // PS2X_TEST_TICK_PIXEL=1 (tests, session 34): the guest tick shown, as the colour of an
+            // 8x8 block at the window's top-left (red = tick % 256, green = tick / 256 % 256) - read
+            // back from the desktop (Amplitude/s34_tools/screen_ticks.py), it tells which game frames the
+            // DISPLAY showed: a frame dropped or shown twice by the compositor is invisible from here.
+            static const bool s_tickPixel = []()
+            {
+                const char *value = std::getenv("PS2X_TEST_TICK_PIXEL");
+                return value != nullptr && *value == '1';
+            }();
+            if (s_tickPixel)
+                DrawRectangle(0, 0, 8, 8, Color{static_cast<unsigned char>(g_hostLatchedTick & 0xFFu),
+                                                static_cast<unsigned char>((g_hostLatchedTick >> 8) & 0xFFu), 128, 255});
+        }
         if (pacedSwap && hostDisplayAdaptiveLead())
         {
             // Session 28: when the GPU is done with this frame (the adaptive lead follows it).
@@ -4530,7 +4602,7 @@ void PS2Runtime::run()
             // to the display refresh the next guest VBlank is placed (hostDisplayNotePresent).
             const int64_t flipNs = latency::vblankTimeNs(g_hostLatchedTick);
             if (pacedSwap && flipNs != 0)
-                hostDisplayNotePresent(drawnNs - flipNs, fenceDoneNs - drawnNs);
+                hostDisplayNotePresent(drawnNs - flipNs, fenceDoneNs - heldNs);
             // Session 28: is the GPU done with this frame 1.5 ms before the refresh meant to show it?
             // Checked from the wait loops above (frameDoneProbe), never waited for.
             const int64_t lead = pacedSwap && flipNs != 0 && hostDisplayAdaptiveLead() && hostDisplayDirectFlipSettled(swapEnd)

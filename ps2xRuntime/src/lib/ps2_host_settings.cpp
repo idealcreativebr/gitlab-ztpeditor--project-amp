@@ -454,6 +454,40 @@ namespace
     };
     LeadControl g_lead;
 
+    // Session 34: COMPOSED presentation - a window DWM composes (windowed, or borderless the driver
+    // does not flip). DWM takes each window's newest frame shortly after each refresh, so a frame
+    // handed over close to that moment is shown a refresh early or late at random: a game frame on
+    // screen twice and the next one never. Read back from the desktop (Desktop Duplication, the
+    // guest tick drawn into a corner - s34_tools), the old lock (VBlank 1 ms after DWM's vblank,
+    // swap ~2 ms later) put the swap ~0.7 ms before DWM's cutoff on a 3-monitor test PC: 7-8 of
+    // every 60 frames never shown. Now the swap is aimed half a refresh away from the cutoff: the
+    // main thread holds each finished frame until a fixed time after its VBlank (the hold: the
+    // 95th percentile of VBlank -> drawn over ~4 s + 1 ms, so a heavy frame does not move the
+    // swap), and the VBlank sits where VBlank + hold lands half a refresh (+ a quarter, at most
+    // 2 ms) after DWM's vblank. PS2X_COMPOSED_TIMING=old = the old arrangement.
+    struct ComposedTiming
+    {
+        std::vector<int64_t> work; // VBlank -> drawn, ns (ring)
+        size_t next = 0;
+        uint32_t sinceUpdate = 0;
+        int64_t holdNs = 0;        // current hold (0 = not active)
+        int64_t wantHoldNs = 0;    // where it is heading
+        double offsetNs = 0.0;     // the VBlank's offset after DWM's vblank, unwrapped
+        bool active = false;
+    };
+    ComposedTiming g_composed;
+    std::atomic<int64_t> g_composedHoldNs{0};
+
+    bool composedTimingOn()
+    {
+        static const bool s_on = []()
+        {
+            const char *value = std::getenv("PS2X_COMPOSED_TIMING");
+            return !(value != nullptr && std::strcmp(value, "old") == 0);
+        }();
+        return s_on;
+    }
+
     double fixedLeadMs()
     {
         static const double s_ms = []()
@@ -949,8 +983,43 @@ void hostDisplayClockUpdate(int64_t t, double refreshHz, bool vsyncOn, bool dire
             const char *value = std::getenv("PS2X_COMPOSED_CLOCK");
             return value != nullptr && std::strcmp(value, "real") == 0;
         }();
-        bool have = directFlip || s_composedReal ? (hostRealVblank(vblank, refreshNs) || dwmVblank(vblank, refreshNs))
-                                                 : (dwmVblank(vblank, refreshNs) || hostRealVblank(vblank, refreshNs));
+        bool fromReal = false;
+        bool have = false;
+        if (directFlip || s_composedReal)
+        {
+            fromReal = hostRealVblank(vblank, refreshNs);
+            have = fromReal || dwmVblank(vblank, refreshNs);
+        }
+        else
+        {
+            have = dwmVblank(vblank, refreshNs);
+            if (!have)
+                have = fromReal = hostRealVblank(vblank, refreshNs);
+        }
+        {
+            // Session 34: which clock the lock takes, whenever that changes (switches counted, logged
+            // at most once a second) - the two can differ by a few us a frame and 0-16 ms in phase.
+            static int s_lastSource = -1;
+            static uint32_t s_switches = 0;
+            static int64_t s_loggedAt = 0;
+            static bool s_unlogged = false;
+            const int source = have ? (fromReal ? 1 : 0) : -1;
+            if (source != s_lastSource)
+            {
+                ++s_switches;
+                s_lastSource = source;
+                s_unlogged = true;
+            }
+            if (s_unlogged && t - s_loggedAt > 1000000000ll)
+            {
+                std::fprintf(stderr, "[display] lock clock: %s, period %.4f ms (%u change(s))\n",
+                             source == 1 ? "the display's vblank" : source == 0 ? "DWM's" : "none",
+                             static_cast<double>(refreshNs) * 1e-6, s_switches);
+                s_loggedAt = t;
+                s_switches = 0;
+                s_unlogged = false;
+            }
+        }
         if (have)
             testSubdivide(vblank, refreshNs);
         if (have && refreshNs > 2000000 && refreshNs < 40000000)
@@ -1088,6 +1157,65 @@ void hostDisplayNotePresent(int64_t workNs, int64_t fenceWaitNs)
     // gained 1.4-1.7 ms flip -> scan-out (13.0-13.4 vs 14.7) for 1-3 skipped frames a song, where
     // the long lead skipped none.
     static const bool s_adaptiveOn = hostDisplayAdaptiveLead();
+    const int64_t refreshRaw = g_lockRefreshNs.load(std::memory_order_relaxed);
+    const int64_t refresh = refreshRaw > 0 && refreshRaw <= period ? refreshRaw : period;
+    const bool composed = !g_directFlip.load(std::memory_order_relaxed);
+    // A direct flip on a 120/240 Hz panel too: VBlank 1 ms after a refresh put the swap 1-2 ms before
+    // the next one (4.2 ms apart at 240 Hz) - now and then a refresh late: frames of 12.5 / 20.8 ms
+    // (a 240 Hz laptop, borderless: 42 in 163 s). At 60 Hz a direct flip has ~13 ms to spare.
+    const bool highRefreshFlip = !composed && refresh * 4 <= period * 3;
+    if (composedTimingOn() && fixedMs < 0.0 && !s_adaptiveOn && (composed || highRefreshFlip) && hostDisplayLocked() &&
+        period > 0)
+    {
+        // Session 34: composed presentation (see ComposedTiming).
+        ComposedTiming &c = g_composed;
+        constexpr size_t kWindow = 240; // ~4 s
+        const int64_t work = std::clamp<int64_t>(workNs, 0, period);
+        if (c.work.size() < kWindow)
+            c.work.push_back(work);
+        else
+            c.work[c.next++ % kWindow] = work;
+        const int64_t maxHold = period - 3000000;
+        if (!c.active)
+        {
+            c.active = true;
+            c.holdNs = 0;
+            c.wantHoldNs = 3000000;
+            c.offsetNs = static_cast<double>(g_lockOffsetNs.load(std::memory_order_relaxed));
+            c.sinceUpdate = 0;
+        }
+        if (++c.sinceUpdate >= 30 && c.work.size() >= 30)
+        {
+            c.sinceUpdate = 0;
+            std::vector<int64_t> sorted = c.work;
+            std::sort(sorted.begin(), sorted.end());
+            const int64_t p95 = sorted[static_cast<size_t>(static_cast<double>(sorted.size() - 1) * 0.95)];
+            const int64_t target = std::clamp<int64_t>(p95 + 1000000, 1000000, maxHold);
+            if (target > c.wantHoldNs)
+                c.wantHoldNs = target;                                    // wider at once
+            else
+                c.wantHoldNs = std::max(target, c.wantHoldNs - 250000); // narrower by 0.25 ms per 0.5 s
+        }
+        // The hold and the VBlank move together, at most 0.5 ms a frame: the swap stays where it is
+        // aimed, and the lock's guard (moves of more than 1 ms) is never tripped.
+        constexpr int64_t kStep = 500000;
+        c.holdNs += std::clamp<int64_t>(c.wantHoldNs - c.holdNs, -kStep, kStep);
+        const double refreshD = static_cast<double>(refresh);
+        // The swap, after the clock's vblank: mid-slot for a flip; for DWM a little later, since it
+        // composes a few ms after the vblank it reports (~4.4 ms measured on one PC).
+        const double aim = refreshD / 2.0 + (composed ? std::min(2.0e6, refreshD / 4.0) : 0.0);
+        double want = aim - static_cast<double>(c.holdNs);
+        want += std::round((c.offsetNs - want) / refreshD) * refreshD; // the same refresh slot, nearest
+        c.offsetNs += std::clamp(want - c.offsetNs, -static_cast<double>(kStep), static_cast<double>(kStep));
+        g_lockOffsetNs.store(static_cast<int64_t>(std::llround(c.offsetNs)), std::memory_order_relaxed);
+        g_composedHoldNs.store(c.holdNs, std::memory_order_relaxed);
+        g_lead.leadNs = 0;
+        g_lead.active = false;
+        return;
+    }
+    if (g_composed.active)
+        g_composed = ComposedTiming{};
+    g_composedHoldNs.store(0, std::memory_order_relaxed);
     const bool adaptive = (s_adaptiveOn && (g_directFlip.load(std::memory_order_relaxed) || s_composedToo)) || fixedMs > 0.0;
     if (fixedMs == 0.0 || !adaptive || !hostDisplayLocked() || period <= 0)
     {
@@ -1332,6 +1460,52 @@ void hostDisplayWidenLead()
     g_lead.leadNs = period - 500000;
     g_lead.holdFrames = 600;
     g_lockOffsetNs.store(period - g_lead.leadNs, std::memory_order_relaxed);
+}
+
+bool hostDisplayLockGrid(int64_t &vblankNs, int64_t &refreshNs)
+{
+    if (!hostDisplayLocked())
+        return false;
+    vblankNs = g_lockPhaseNs.load(std::memory_order_relaxed);
+    const int64_t refresh = g_lockRefreshNs.load(std::memory_order_relaxed);
+    refreshNs = refresh > 0 ? refresh : g_lockPeriodNs.load(std::memory_order_relaxed);
+    return refreshNs > 0;
+}
+
+int64_t hostDisplayComposedHoldNs()
+{
+    return hostDisplayLocked() ? g_composedHoldNs.load(std::memory_order_relaxed) : 0;
+}
+
+void hostSleepUntilNs(int64_t targetNs)
+{
+    auto now = []()
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+#if defined(_WIN32)
+    // One timer per thread (CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: Windows 10 1803+; else a plain one).
+    thread_local HANDLE t_timer = []()
+    {
+        HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */,
+                                              TIMER_ALL_ACCESS);
+        return timer != nullptr ? timer : CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    }();
+    const int64_t ahead = targetNs - now();
+    if (t_timer != nullptr && ahead > 400000)
+    {
+        LARGE_INTEGER due;
+        due.QuadPart = -((ahead - 300000) / 100); // relative, 100 ns units
+        if (SetWaitableTimerEx(t_timer, &due, 0, nullptr, nullptr, nullptr, 0))
+            WaitForSingleObject(t_timer, static_cast<DWORD>(ahead / 1000000 + 2));
+    }
+#else
+    const int64_t ahead = targetNs - now();
+    if (ahead > 1500000)
+        std::this_thread::sleep_for(std::chrono::nanoseconds(ahead - 1000000));
+#endif
+    while (now() < targetNs)
+        std::this_thread::yield();
 }
 
 int64_t hostDisplayPresentLeadNs()
