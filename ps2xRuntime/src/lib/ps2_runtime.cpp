@@ -1170,6 +1170,7 @@ static void ApplyHostDisplaySettings()
                 ClearWindowState(FLAG_VSYNC_HINT);
             s_vsyncApplied = want;
             g_windowSwapImmediate = want == 0 && hs.vsync && !s_uncapped;
+            hostDisplaySetSwapImmediate(g_windowSwapImmediate);
             hostDisplayClockReset();
         }
     }
@@ -4446,6 +4447,28 @@ void PS2Runtime::run()
             holding = hold > 0;
             if (hold > 0 && vblankNs != 0 && drawnNs < vblankNs + hold && vblankNs + hold - drawnNs < 50000000)
             {
+                // The hold goes on executing the GS work the game records meanwhile (the next frame's),
+                // as the wait for the VBlank does. Sleeping through it left that work for after the
+                // next VBlank - each frame's work, and so the hold, grew: on a 120 Hz laptop the hold
+                // sat at its cap and 5% of frames were still late (25 + 8 ms frames, ~3 a second).
+                // Not in its last 1.5 ms, so the swap is not held up. PS2X_COMPOSED_HOLD_PUMP=0 = off.
+                static const bool s_holdPump = []()
+                {
+                    const char *value = std::getenv("PS2X_COMPOSED_HOLD_PUMP");
+                    return !(value != nullptr && *value == '0');
+                }();
+                const int64_t pumpUntil = vblankNs + hold - 1500000;
+                if (s_holdPump && latency::nowNs() < pumpUntil)
+                {
+                    rlDrawRenderBatchActive(); // this frame's picture first (raylib batches until EndDrawing)
+                    for (int64_t now = latency::nowNs(); now < pumpUntil; now = latency::nowNs())
+                    {
+                        GSGpuBackendPumpMainThread();
+                        const int64_t left = pumpUntil - latency::nowNs();
+                        if (left > 0)
+                            hostLoopWait(std::min<int64_t>(left, 1000000));
+                    }
+                }
                 hostSleepUntilNs(vblankNs + hold);
                 heldNs = latency::nowNs();
                 catchuptrace::g_cur.holdNs = heldNs - drawnNs;

@@ -195,6 +195,9 @@ int64_t hostDisplayPresentLeadNs();
 // VBlank each frame is handed over (the main thread holds a frame that is ready earlier) - so the
 // swap lands half a refresh from DWM's cutoff whatever the frame cost. 0 = no hold.
 int64_t hostDisplayComposedHoldNs();
+// Session 34: the window swaps with interval 0 (its copy is made at once, not held for a vblank) -
+// the composed timing aims mid-slot then, early in the slot otherwise. Main thread.
+void hostDisplaySetSwapImmediate(bool immediate);
 // Session 34: the refresh grid the frame lock follows (a vblank of that clock, steady ns, and its
 // refresh period) - DWM's for a composed window. False when not locked.
 bool hostDisplayLockGrid(int64_t &vblankNs, int64_t &refreshNs);

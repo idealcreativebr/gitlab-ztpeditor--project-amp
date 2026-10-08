@@ -460,11 +460,13 @@ namespace
     // screen twice and the next one never. Read back from the desktop (Desktop Duplication, the
     // guest tick drawn into a corner - s34_tools), the old lock (VBlank 1 ms after DWM's vblank,
     // swap ~2 ms later) put the swap ~0.7 ms before DWM's cutoff on a 3-monitor test PC: 7-8 of
-    // every 60 frames never shown. Now the swap is aimed half a refresh away from the cutoff: the
-    // main thread holds each finished frame until a fixed time after its VBlank (the hold: the
-    // 95th percentile of VBlank -> drawn over ~4 s + 1 ms, so a heavy frame does not move the
-    // swap), and the VBlank sits where VBlank + hold lands half a refresh (+ a quarter, at most
-    // 2 ms) after DWM's vblank. PS2X_COMPOSED_TIMING=old = the old arrangement.
+    // every 60 frames never shown. Now the main thread holds each finished frame until a fixed time
+    // after its VBlank (the hold: the 95th percentile of VBlank -> drawn over ~4 s + 1 ms, so a
+    // heavy frame does not move the swap; it keeps executing GS work meanwhile), and the VBlank sits
+    // where VBlank + hold lands at the aim: half a refresh (+ a quarter, at most 2 ms) after DWM's
+    // vblank when the copy is made at once (swap interval 0), 1.5 ms after the vblank when the
+    // driver holds the swap for one (it needs it some time before that vblank). Also for direct
+    // flips at 120 Hz and up. PS2X_COMPOSED_TIMING=old = the old arrangement.
     struct ComposedTiming
     {
         std::vector<int64_t> work; // VBlank -> drawn, ns (ring)
@@ -477,6 +479,7 @@ namespace
     };
     ComposedTiming g_composed;
     std::atomic<int64_t> g_composedHoldNs{0};
+    std::atomic<bool> g_swapImmediate{false}; // hostDisplaySetSwapImmediate
 
     bool composedTimingOn()
     {
@@ -1201,9 +1204,14 @@ void hostDisplayNotePresent(int64_t workNs, int64_t fenceWaitNs)
         constexpr int64_t kStep = 500000;
         c.holdNs += std::clamp<int64_t>(c.wantHoldNs - c.holdNs, -kStep, kStep);
         const double refreshD = static_cast<double>(refresh);
-        // The swap, after the clock's vblank: mid-slot for a flip; for DWM a little later, since it
-        // composes a few ms after the vblank it reports (~4.4 ms measured on one PC).
-        const double aim = refreshD / 2.0 + (composed ? std::min(2.0e6, refreshD / 4.0) : 0.0);
+        // The swap, after the clock's vblank. A copy made at once (a plain window, swap interval 0):
+        // mid-slot from DWM's composition, which comes a few ms after the vblank it reports (~4.4 ms
+        // measured on one PC). A swap the driver holds for a vblank (a flip, or a composed window with
+        // interval 1): early in the slot - the driver needs it some time before the next vblank, and
+        // AMD's composed borderless at 120 Hz missed it (a whole refresh blocked in the swap: 25 + 8 ms
+        // frames, ~3 a second) with the swap 2 ms before the vblank.
+        const bool immediate = g_swapImmediate.load(std::memory_order_relaxed) && composed;
+        const double aim = immediate ? refreshD / 2.0 + std::min(2.0e6, refreshD / 4.0) : std::min(1.5e6, refreshD / 2.0);
         double want = aim - static_cast<double>(c.holdNs);
         want += std::round((c.offsetNs - want) / refreshD) * refreshD; // the same refresh slot, nearest
         c.offsetNs += std::clamp(want - c.offsetNs, -static_cast<double>(kStep), static_cast<double>(kStep));
@@ -1472,6 +1480,11 @@ bool hostDisplayLockGrid(int64_t &vblankNs, int64_t &refreshNs)
     return refreshNs > 0;
 }
 
+void hostDisplaySetSwapImmediate(bool immediate)
+{
+    g_swapImmediate.store(immediate, std::memory_order_relaxed);
+}
+
 int64_t hostDisplayComposedHoldNs()
 {
     return hostDisplayLocked() ? g_composedHoldNs.load(std::memory_order_relaxed) : 0;
@@ -1541,7 +1554,8 @@ int64_t hostDisplayLockedDeadline(int64_t previousNs, int64_t nominalNs)
     if (!hostDisplayLocked())
         return previousNs + nominalNs;
     const int64_t period = g_lockPeriodNs.load(std::memory_order_relaxed);
-    const int64_t phase = g_lockPhaseNs.load(std::memory_order_relaxed) + g_lockOffsetNs.load(std::memory_order_relaxed);
+    const int64_t offset = g_lockOffsetNs.load(std::memory_order_relaxed);
+    const int64_t phase = g_lockPhaseNs.load(std::memory_order_relaxed) + offset;
     if (period <= 0)
         return previousNs + nominalNs;
     // The display refresh nearest one guest period after the previous VBlank (session 24: the
@@ -1562,7 +1576,12 @@ int64_t hostDisplayLockedDeadline(int64_t previousNs, int64_t nominalNs)
     if (steadyGuardOn())
     {
         int64_t (&s_moves)[4] = g_guardMoves;
-        const int64_t move = deadline - candidate;
+        // Session 34: the composed timing's own moves of the VBlank (its offset, up to 0.5 ms a frame)
+        // are not the clock moving - on top of the clock's jitter they tripped this once in 4 minutes
+        // of 240 Hz exclusive fullscreen.
+        static int64_t s_lastOffset = offset; // EE thread
+        const int64_t move = deadline - candidate - (offset - s_lastOffset);
+        s_lastOffset = offset;
         if (move > 1000000 || move < -1000000)
         {
             for (int i = 3; i > 0; --i)

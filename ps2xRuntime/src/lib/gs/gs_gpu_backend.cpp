@@ -3605,6 +3605,24 @@ void main()
             writebackAll();
         if (gpuBurnPerPrim() != 0u)
             burnGpu(stats.prims - primsBefore);
+        {
+            // PS2X_TEST_EXEC_SPIN_NS=<ns per primitive> (test only, session 34): the main thread spins
+            // that long per primitive executed - a PC whose driver makes each draw expensive (a
+            // 120 Hz AMD laptop: ~250 ns per primitive, a fast desktop ~60), to reproduce its frame timing.
+            static const int64_t s_spinNs = []()
+            {
+                const char *value = std::getenv("PS2X_TEST_EXEC_SPIN_NS");
+                return value != nullptr ? std::strtoll(value, nullptr, 10) : 0ll;
+            }();
+            if (s_spinNs > 0)
+            {
+                const auto until = std::chrono::steady_clock::now() +
+                                   std::chrono::nanoseconds(s_spinNs * static_cast<int64_t>(stats.prims - primsBefore));
+                while (std::chrono::steady_clock::now() < until)
+                {
+                }
+            }
+        }
         endGlWork(viewport);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         // Session 32: capturing, a long execution is still logged - its total, without the
