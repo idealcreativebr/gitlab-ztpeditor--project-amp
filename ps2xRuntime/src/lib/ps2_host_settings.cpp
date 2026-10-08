@@ -115,6 +115,19 @@ void hostPlaceHotThread(const char *name)
 #endif
 }
 
+void hostLogThreadStack(const char *name)
+{
+#if defined(_WIN32)
+    ULONG_PTR low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    const unsigned long long kb = static_cast<unsigned long long>(high - low) / 1024ull;
+    std::fprintf(stderr, "[threads] %s stack: %llu KB%s\n", name ? name : "thread", kb,
+                 kb < 4096ull ? " - TOO SMALL: big guest functions (online) overflow it" : "");
+#else
+    (void)name;
+#endif
+}
+
 HostSettings &hostSettings()
 {
     return g_settings;

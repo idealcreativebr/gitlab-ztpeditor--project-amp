@@ -9,7 +9,8 @@
 //     13 connection closed (recv).
 // Each stub keeps the argument checks and outputs of the function it replaces (Amplitude:
 // init 0x2F8560 ... local address 0x2F8EA0) and never blocks except connect (the original waits
-// up to 10 s): SCE-RT polls.
+// up to 10 s): SCE-RT polls. Session 35: connect blocks only its guest thread (a host thread
+// connects), as on a PS2 - it used to freeze the whole game.
 //
 // Socket types - the descriptor's first word, as SCE-RT's connection code (0x2C1450) opens them:
 //     0 TCP client to host:port (the lobby / Medius servers)
@@ -25,7 +26,9 @@
 #include "runtime/ps2_host_settings.h"
 #include "runtime/ee_scheduler.h"
 
+#include <atomic>
 #include <chrono>
+#include <thread>
 
 #include <map>
 
@@ -47,6 +50,17 @@ namespace ps2_stubs
         std::string g_rtLocalAddress = "0.0.0.0";
         std::map<int32_t, RtSocketEntry> g_rtSockets;
         int32_t g_rtNextHandle = 1;
+
+        // Session 35: TCP connects in flight on host threads (rtPlatNetOpen), by wait token.
+        constexpr uint32_t kConnectWaitType = 0x4E544350u; // 'NTCP'
+        struct PendingConnect
+        {
+            bool done = false;
+            int32_t net = -1;
+        };
+        std::mutex g_connectMutex;
+        std::map<uint64_t, PendingConnect> g_connects;
+        std::atomic<uint64_t> g_nextConnectToken{1};
 
         bool rtLog()
         {
@@ -175,6 +189,21 @@ namespace ps2_stubs
             if (entry.net >= 0)
                 ps2x::net::closeSocket(entry.net);
         g_rtSockets.clear();
+        {
+            // A connect that finished after its caller was gone (the thread deleted meanwhile).
+            std::lock_guard<std::mutex> connectLock(g_connectMutex);
+            for (auto it = g_connects.begin(); it != g_connects.end();)
+            {
+                if (!it->second.done)
+                {
+                    ++it;
+                    continue;
+                }
+                if (it->second.net >= 0)
+                    ps2x::net::closeSocket(it->second.net);
+                it = g_connects.erase(it);
+            }
+        }
         g_rtInitialised = false;
         std::fprintf(stderr, "[rtnet] terminated\n");
         setReturnS32(ctx, kOk);
@@ -220,6 +249,89 @@ namespace ps2_stubs
                 std::fprintf(stderr, "[rtnet] connect %s:%u: cannot resolve\n", host.c_str(), port);
                 setReturnS32(ctx, kFailed);
                 return;
+            }
+            // PS2X_TEST_NET_FAIL_CONNECTS=<n> (tests, session 35): the first n TCP connects fail at
+            // once, as a refused connection does (a server that is down).
+            static int s_failConnects = []()
+            {
+                const char *value = std::getenv("PS2X_TEST_NET_FAIL_CONNECTS");
+                return value != nullptr ? std::atoi(value) : 0;
+            }();
+            if (s_failConnects > 0)
+            {
+                --s_failConnects;
+                std::fprintf(stderr, "[rtnet] connect tcp %s:%u -> FAILED (test)\n", host.c_str(), port);
+                setReturnS32(ctx, kFailed);
+                return;
+            }
+            // Session 35: the connect (up to 10 s when the server does not answer) froze the whole
+            // game - every guest thread runs on the one host thread. On a PS2 only the calling thread
+            // waits for the IOP. So it does here: the connect runs on a host thread and the caller
+            // blocks (waitExternal) while the others - the screen, the music - go on. Not from an
+            // interrupt or callback (nothing may block there), nor with PS2X_NET_ASYNC_CONNECT=0.
+            static const bool s_async = []()
+            {
+                const char *value = std::getenv("PS2X_NET_ASYNC_CONNECT");
+                return !(value != nullptr && *value == '0');
+            }();
+            const GuestThread *caller = runtime != nullptr ? runtime->eeScheduler().currentThread() : nullptr;
+            if (s_async && caller != nullptr && caller->invocations.empty())
+            {
+                const uint64_t token = g_nextConnectToken.fetch_add(1u, std::memory_order_relaxed);
+                {
+                    std::lock_guard<std::mutex> connectLock(g_connectMutex);
+                    g_connects[token] = PendingConnect{};
+                }
+                std::thread([runtime, token, address, port]()
+                            {
+                    static const int s_delayMs = []()
+                    {
+                        // PS2X_TEST_NET_CONNECT_DELAY_MS=<ms> (tests): a server slow to answer.
+                        const char *value = std::getenv("PS2X_TEST_NET_CONNECT_DELAY_MS");
+                        return value != nullptr ? std::max(0, std::atoi(value)) : 0;
+                    }();
+                    if (s_delayMs > 0)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(s_delayMs));
+                    const int32_t net = ps2x::net::tcpConnect(address, port, 10000);
+                    {
+                        std::lock_guard<std::mutex> connectLock(g_connectMutex);
+                        g_connects[token] = PendingConnect{true, net};
+                    }
+                    runtime->eeScheduler().postEvent(EeEvent{EeEventType::ExternalWake, kConnectWaitType, token}); })
+                    .detach();
+                // Runs when the caller resumes, with its context: register the socket and return.
+                auto finish = [rdram, handleOut, host, address, port, token](R5900Context &resume)
+                {
+                    int32_t net = -1;
+                    {
+                        std::lock_guard<std::mutex> connectLock(g_connectMutex);
+                        if (auto it = g_connects.find(token); it != g_connects.end())
+                        {
+                            net = it->second.net;
+                            g_connects.erase(it);
+                        }
+                    }
+                    std::fprintf(stderr, "[rtnet] connect tcp %s (%s):%u -> %s\n", host.c_str(),
+                                 ps2x::net::toDotted(address).c_str(), port, net >= 0 ? "ok" : "FAILED");
+                    std::lock_guard<std::mutex> rtLock(g_rtMutex);
+                    if (net < 0)
+                    {
+                        setReturnS32(&resume, kFailed);
+                        return;
+                    }
+                    if (!g_rtInitialised) // shut down meanwhile
+                    {
+                        ps2x::net::closeSocket(net);
+                        setReturnS32(&resume, kNotInit);
+                        return;
+                    }
+                    const int32_t handle = g_rtNextHandle++;
+                    g_rtSockets[handle] = RtSocketEntry{0, net};
+                    putU32(rdram, handleOut, static_cast<uint32_t>(handle));
+                    setReturnS32(&resume, kOk);
+                };
+                // Never returns: unwinds this frame (releasing g_rtMutex) back to the scheduler.
+                runtime->eeScheduler().waitExternal(EeWaitReason::External, kConnectWaitType, token, std::move(finish));
             }
             entry.net = ps2x::net::tcpConnect(address, port, 10000);
             std::fprintf(stderr, "[rtnet] connect tcp %s (%s):%u -> %s\n", host.c_str(),

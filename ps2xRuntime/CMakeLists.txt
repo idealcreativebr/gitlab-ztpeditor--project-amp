@@ -648,6 +648,13 @@ endif()
 # Work around WinAPI vs raylib symbol clash for CloseWindow on x64
 if(MSVC)
     target_link_options(ps2EntryRunner PRIVATE "/FORCE:MULTIPLE")
+    # Session 35: 16 MB of stack per thread (reserved address space, committed as it is used). Big
+    # guest functions compile to big host frames - Amplitude's 0x2FBEF8 (7,400 instructions, online
+    # code) takes 856 KB, reached from 0x262CB0 (240 KB) - and the default 1 MB overflowed going
+    # online. The game thread logs its stack size at start ("[threads] GameThread stack").
+    target_link_options(ps2EntryRunner PRIVATE "/STACK:16777216")
+elseif(MINGW)
+    target_link_options(ps2EntryRunner PRIVATE "-Wl,--stack,16777216")
 endif()
 
 # Vita: Work around for GCC 10's LTO plugin

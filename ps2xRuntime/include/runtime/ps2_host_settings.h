@@ -155,6 +155,9 @@ bool hostCpuThreadsFewer();
 // Session 33: keep the calling thread (the game thread and the VIF1/GIF workers) off logical
 // processors 0 and 1, where Windows handles most device interrupts. See the definition.
 void hostPlaceHotThread(const char *name);
+// Session 35: log the calling thread's stack size ("[threads] <name> stack: N KB"), with a warning
+// below 4 MB - the game thread needs more than 1 MB going online (CMakeLists.txt, /STACK).
+void hostLogThreadStack(const char *name);
 void hostSettingsLoad();
 void hostSettingsSave();
 // Hands the online DNS server to the network layer (after hostSettingsLoad).

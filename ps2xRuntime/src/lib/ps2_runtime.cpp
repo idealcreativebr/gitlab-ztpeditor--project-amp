@@ -4024,6 +4024,7 @@ void PS2Runtime::run()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
         hostPlaceHotThread("GameThread");
+        hostLogThreadStack("GameThread");
         try
         {
             // The R5900 FPU's float mode for all guest code (4 #168); re-applied every VBlank.

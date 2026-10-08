@@ -51,6 +51,20 @@ namespace ps2x::net
         std::string g_dnsServer = "67.222.156.250"; // PS Rewired
         std::atomic<bool> g_logged{false};
 
+        // Session 35: answers kept (a name, through a given DNS server) - every connect attempt
+        // looked the server up twice (the game's DNS call, then the connect's), each a network round
+        // trip with the whole game waiting (52 ms on a laptop; 4.5 s and more when the DNS server does
+        // not answer). Found: 30 min; not found: 10 s, so the game's own back-to-back retries (three
+        // in a row) do not each wait out the timeouts.
+        struct ResolveEntry
+        {
+            bool ok = false;
+            uint32_t address = 0;
+            std::chrono::steady_clock::time_point at{};
+        };
+        std::mutex g_resolveMutex;
+        std::map<std::string, ResolveEntry> g_resolveCache;
+
         bool logEnabled()
         {
             static const bool s_on = []()
@@ -168,7 +182,7 @@ namespace ps2x::net
                 fd_set readable;
                 FD_ZERO(&readable);
                 FD_SET(s, &readable);
-                timeval timeout{1, 500000};
+                timeval timeout{1, 0}; // PS Rewired answers in ~20-50 ms; three tries
                 bool ok = false;
                 if (select(static_cast<int>(s) + 1, &readable, nullptr, nullptr, &timeout) > 0)
                 {
@@ -247,6 +261,18 @@ namespace ps2x::net
         if (parseDotted(name, addressNetworkOrder))
             return true;
         const std::string server = dnsServer();
+        const std::string key = server + "|" + name;
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lock(g_resolveMutex);
+            auto it = g_resolveCache.find(key);
+            if (it != g_resolveCache.end() &&
+                now - it->second.at < (it->second.ok ? std::chrono::seconds(1800) : std::chrono::seconds(10)))
+            {
+                addressNetworkOrder = it->second.address;
+                return it->second.ok;
+            }
+        }
         bool ok = !server.empty() && queryServer(server, name, addressNetworkOrder);
         const char *via = "configured DNS";
         if (!ok)
@@ -254,9 +280,14 @@ namespace ps2x::net
             ok = queryHost(name, addressNetworkOrder);
             via = "host resolver";
         }
-        if (logEnabled() || !g_logged.exchange(true))
-            std::fprintf(stderr, "[net] resolve %s -> %s (%s %s)\n", name.c_str(),
-                         ok ? toDotted(addressNetworkOrder).c_str() : "FAILED", via, server.c_str());
+        {
+            std::lock_guard<std::mutex> lock(g_resolveMutex);
+            g_resolveCache[key] = ResolveEntry{ok, ok ? addressNetworkOrder : 0u, std::chrono::steady_clock::now()};
+        }
+        if (logEnabled() || !g_logged.exchange(true) || !ok)
+            std::fprintf(stderr, "[net] resolve %s -> %s (%s %s, %.0f ms)\n", name.c_str(),
+                         ok ? toDotted(addressNetworkOrder).c_str() : "FAILED", via, server.c_str(),
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - now).count());
         return ok;
     }
 
