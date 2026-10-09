@@ -1159,7 +1159,21 @@ static void ApplyHostDisplaySettings()
             return !(value != nullptr && *value == '0');
         }();
         const bool composedWindow = hs.windowMode == HostSettings::WindowMode::Windowed && !IsWindowFullscreen();
-        const int want = hs.vsync && !s_uncapped && !(s_composedNoVsync && composedWindow) ? 1 : 0;
+        // Session 35: a borderless window the flip test found COMPOSED (the compositor copies it - it
+        // cannot tear either). AMD's OpenGL swap with interval 1 blocked there until the next refresh:
+        // 7.3 ms of the main thread's 16.7 every frame on the 120 Hz Ryzen laptop, so a frame with
+        // more gems and tracks to draw missed its slot (normal play 3.7% hitches, freestyle 1.4%). Until
+        // the test has decided (2 s after every window change) it runs with interval 1, which the test
+        // needs. PS2X_BORDERLESS_NOVSYNC=0 = interval 1 always.
+        static const bool s_borderlessNoVsync = []()
+        {
+            const char *value = std::getenv("PS2X_BORDERLESS_NOVSYNC");
+            return !(value != nullptr && *value == '0');
+        }();
+        const bool composedBorderless = s_borderlessNoVsync && hs.windowMode == HostSettings::WindowMode::Borderless &&
+                                        !IsWindowState(FLAG_FULLSCREEN_MODE) && hostDisplayWindowFlipsDecided() &&
+                                        !hostDisplayWindowFlips();
+        const int want = hs.vsync && !s_uncapped && !(s_composedNoVsync && (composedWindow || composedBorderless)) ? 1 : 0;
         if (want != s_vsyncApplied)
         {
             // raylib 5.5's SetWindowState toggles fullscreen whenever the flags passed differ from the
@@ -1174,6 +1188,9 @@ static void ApplyHostDisplaySettings()
             g_windowSwapImmediate = want == 0 && hs.vsync && !s_uncapped;
             hostDisplaySetSwapImmediate(g_windowSwapImmediate);
             hostDisplayClockReset();
+            if (hs.windowMode == HostSettings::WindowMode::Borderless)
+                std::fprintf(stderr, "[display] borderless window: swap interval %d%s\n", want,
+                             composedBorderless ? " (composed - the compositor syncs it)" : "");
         }
     }
 

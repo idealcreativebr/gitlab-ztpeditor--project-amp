@@ -1484,6 +1484,9 @@ void hostDisplayNoteSwapFenceDone(int64_t doneNs)
         return;
     const bool was = g_windowFlips.load(std::memory_order_relaxed);
     const bool flips = was ? g_flipAligned >= 60 : g_flipAligned >= 96; // 80% to switch, 50% to stay
+    if (!g_windowFlipsDecided && !flips) // session 35: say so the first time too (captures)
+        std::fprintf(stderr, "[display] the window's frames are composed (%d of %d at the display's vblank)\n", g_flipAligned,
+                     g_flipSamples);
     g_windowFlipsDecided = true;
     if (flips != was)
     {

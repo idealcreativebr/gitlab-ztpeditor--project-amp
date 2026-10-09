@@ -795,6 +795,63 @@ void main()
         uint32_t count;
     };
 
+    // PS2X_GPU_BREAK_STATS=1 (diag, session 35): what ended each draw item - every 2 s, how many new
+    // items had each kind of difference from the one before (several kinds can count for one item).
+    bool breakStatsOn()
+    {
+        static const bool s_on = []()
+        {
+            const char *value = std::getenv("PS2X_GPU_BREAK_STATS");
+            return value != nullptr && *value == '1';
+        }();
+        return s_on;
+    }
+    enum BreakKind
+    {
+        kBreakMode, kBreakTarget, kBreakTexture, kBreakScissor, kBreakWrap, kBreakTfx, kBreakBlend, kBreakAlpha,
+        kBreakZ, kBreakColorMask, kBreakZMax, kBreakRtt, kBreakItems, kBreakKinds
+    };
+    uint64_t g_breaks[kBreakKinds] = {};
+    std::chrono::steady_clock::time_point g_breaksAt = std::chrono::steady_clock::now();
+
+    void noteBreak(const DrawItem &prev, const DrawState &s, GLenum mode)
+    {
+        const DrawState &a = prev.state;
+        ++g_breaks[kBreakItems];
+        g_breaks[kBreakMode] += prev.mode != mode;
+        g_breaks[kBreakTarget] += a.target != s.target || a.depth != s.depth;
+        g_breaks[kBreakTexture] += a.texture != s.texture || a.texW != s.texW || a.texH != s.texH || a.filter != s.filter;
+        g_breaks[kBreakScissor] += a.sx0 != s.sx0 || a.sx1 != s.sx1 || a.sy0 != s.sy0 || a.sy1 != s.sy1;
+        g_breaks[kBreakWrap] += a.wrapManual != s.wrapManual || a.wrapModeU != s.wrapModeU || a.wrapModeV != s.wrapModeV ||
+                                a.wrapMinU != s.wrapMinU || a.wrapMaxU != s.wrapMaxU || a.wrapMinV != s.wrapMinV ||
+                                a.wrapMaxV != s.wrapMaxV;
+        g_breaks[kBreakTfx] += a.tfx != s.tfx || a.tcc != s.tcc || a.fst != s.fst || a.fog != s.fog || a.fogR != s.fogR ||
+                               a.fogG != s.fogG || a.fogB != s.fogB;
+        g_breaks[kBreakBlend] += a.abe != s.abe || a.blendA != s.blendA || a.blendB != s.blendB || a.blendC != s.blendC ||
+                                 a.blendD != s.blendD || a.fix != s.fix;
+        g_breaks[kBreakAlpha] += a.ate != s.ate || a.atst != s.atst || a.aref != s.aref || a.afail != s.afail;
+        g_breaks[kBreakZ] += a.zte != s.zte || a.ztst != s.ztst || a.zmask != s.zmask || a.fba != s.fba;
+        g_breaks[kBreakColorMask] += a.colorMask != s.colorMask;
+        g_breaks[kBreakZMax] += a.zMax != s.zMax;
+        g_breaks[kBreakRtt] += a.rtt != s.rtt || a.ta0 != s.ta0 || a.ta1 != s.ta1 || a.aem != s.aem || a.sampW != s.sampW ||
+                               a.sampH != s.sampH || a.rttTarget != s.rttTarget;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - g_breaksAt < std::chrono::seconds(2))
+            return;
+        g_breaksAt = now;
+        std::fprintf(stderr, "[gpu-breaks] %llu new items: mode %llu target %llu texture %llu scissor %llu wrap %llu tfx %llu blend %llu "
+                             "alpha %llu z %llu colormask %llu zmax %llu rtt %llu\n",
+                     (unsigned long long)g_breaks[kBreakItems], (unsigned long long)g_breaks[kBreakMode],
+                     (unsigned long long)g_breaks[kBreakTarget], (unsigned long long)g_breaks[kBreakTexture],
+                     (unsigned long long)g_breaks[kBreakScissor], (unsigned long long)g_breaks[kBreakWrap],
+                     (unsigned long long)g_breaks[kBreakTfx], (unsigned long long)g_breaks[kBreakBlend],
+                     (unsigned long long)g_breaks[kBreakAlpha], (unsigned long long)g_breaks[kBreakZ],
+                     (unsigned long long)g_breaks[kBreakColorMask], (unsigned long long)g_breaks[kBreakZMax],
+                     (unsigned long long)g_breaks[kBreakRtt]);
+        for (uint64_t &n : g_breaks)
+            n = 0;
+    }
+
     struct TexKey
     {
         uint64_t a;
@@ -2875,6 +2932,8 @@ struct GSGpuBackend::Impl
         }
         else
         {
+            if (breakStatsOn() && !items.empty())
+                noteBreak(items.back(), ds, mode);
             DrawItem item;
             item.state = ds;
             item.mode = mode;
