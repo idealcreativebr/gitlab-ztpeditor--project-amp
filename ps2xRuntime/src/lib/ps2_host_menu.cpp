@@ -46,11 +46,10 @@ namespace
         kControls,
         kGame,
         kCheats,
-        kAdvanced,
         kAbout,
         kTabCount
     };
-    const char *kTabNames[kTabCount] = {"Video", "Audio", "Controls", "Game", "Cheats", "Advanced", "About"};
+    const char *kTabNames[kTabCount] = {"Video", "Audio", "Controls", "Game", "Cheats", "About"};
 
     bool g_open = false;
     bool g_quitOpen = false;
@@ -406,6 +405,11 @@ namespace
         GImGui->NavHighlightItemUnderNav = true;
     }
 
+    void claimFocusIfFirst()
+    {
+        claimFocus();
+    }
+
     void describe(const std::string &text)
     {
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
@@ -520,7 +524,7 @@ namespace
             return "Off: the picture and the sound each as soon as they can.";
         const HostAvSync av = hostAvSync();
         if (!av.known)
-            return hs.vsync ? "Measuring..." : "Needs VSync on (Advanced) to measure the picture.";
+            return hs.vsync ? "Measuring..." : "Needs VSync on (Video > Advanced) to measure the picture.";
         char text[200];
         const double held = ps2wasapi::extraDelayMs();
         if (av.pictureDelayFrames > 0)
@@ -532,6 +536,11 @@ namespace
             std::snprintf(text, sizeof(text), "In step: notes play %.1f ms early to meet the picture.", ps2SynthCompensationMs());
         return text;
     }
+
+    bool drawVideoAdvanced(HostSettings &hs);
+    bool drawAudioAdvanced(HostSettings &hs);
+    bool drawControlsAdvanced(HostSettings &hs);
+    bool drawGameAdvanced(HostSettings &hs);
 
     // ---- Video ---------------------------------------------------------------------------------
     bool drawVideo(HostSettings &hs)
@@ -594,6 +603,7 @@ namespace
             ImGui::TextWrapped("%s", warning.c_str());
             ImGui::PopStyleColor();
         }
+        changed |= drawVideoAdvanced(hs);
         return changed;
     }
 
@@ -624,7 +634,7 @@ namespace
             if (rowChoice("Audio / video sync", sync, kSync, IM_ARRAYSIZE(kSync),
                           "Automatic: the PC measures how long the picture takes to reach the screen and the sound to reach the "
                           "speakers, and the faster one waits for the other - a note's sound and its picture land together. Off: "
-                          "each as soon as it can. A TV's or Bluetooth headphones' own delay: Advanced > Sync fine-tune."))
+                          "each as soon as it can. A TV's or Bluetooth headphones' own delay: Sync fine-tune, under Advanced."))
             {
                 hs.avSync = sync == 0;
                 changed = true;
@@ -632,6 +642,7 @@ namespace
             rowText("", syncSummary(hs));
             ImGui::EndTable();
         }
+        changed |= drawAudioAdvanced(hs);
         return changed;
     }
 
@@ -798,8 +809,8 @@ namespace
                     claimFocus();
                     if (picked || stepByArrows(seat, 0, 4))
                         ps2HostGamepadAssign(d.instanceId, seat - 1);
-                    describe("The player this controller plays as. Picking one another controller has swaps the two. Three or "
-                             "four players need the multitap (Advanced > Controls), as on the console.");
+                    describe("The player this controller plays as. Picking a player another controller has swaps the two. Three or "
+                             "four players need the multitap (under Advanced), as on the console.");
                     ImGui::SameLine();
                 }
                 else if (d.generic && !d.inUse)
@@ -840,7 +851,7 @@ namespace
             if (rowToggle("Vibration", hs.vibration, "The game's rumble on the controller."))
                 changed = true;
             if (rowToggle("Keyboard plays too", hs.keyboardAsController,
-                          "On: the keyboard is a controller as well (its keys: Advanced > Controls) and types only while the game's "
+                          "On: the keyboard is a controller as well (its keys: under Advanced) and types only while the game's "
                           "on-screen keyboard is open (F3 switches by hand). Off: it is the PS2's USB keyboard and types wherever "
                           "the game takes text."))
                 changed = true;
@@ -849,6 +860,7 @@ namespace
         ImGui::Spacing();
         hint(hs.selectOpensMenu ? "Hold SELECT (or press Home / Guide, or F1) for this menu."
                                 : "Home / Guide or F1: this menu.");
+        changed |= drawControlsAdvanced(hs);
         return changed;
     }
 
@@ -918,6 +930,7 @@ namespace
         else
             rowText("Game disc", "Developer layout: the extracted disc folder.");
         ImGui::EndTable();
+        changed |= drawGameAdvanced(hs);
         return changed;
     }
 
@@ -990,25 +1003,36 @@ namespace
         return changed;
     }
 
-    // ---- Advanced (session 35) -----------------------------------------------------------------
-    bool drawAdvanced(HostSettings &hs)
+    // ---- Advanced sections (session 35) --------------------------------------------------------
+    // The user: the rarer settings belong in their own tab - an "Advanced" section at the bottom of
+    // Video, Audio, Controls and Game, folded until opened (the everyday rows stay uncluttered).
+    bool advancedSection(const char *id)
+    {
+        ImGui::Spacing();
+        ImGui::PushID(id);
+        const bool open = ImGui::CollapsingHeader("Advanced");
+        claimFocusIfFirst();
+        describe("More settings for this tab - Cross (or a click) opens or closes them.");
+        ImGui::PopID();
+        return open;
+    }
+
+    bool drawVideoAdvanced(HostSettings &hs)
     {
         bool changed = false;
         char text[400];
-
-        heading("Video");
-        if (beginRows("##adv-video"))
+        if (advancedSection("##video") && beginRows("##adv-video"))
         {
-            // Session 34/35: the game's frame rate - the PS2's own (the default), or the display's.
-            static const char *kRates[] = {"PS2 - 59.94 Hz (recommended)", "Match the display"};
-            int rate = hs.frameRate == 1 ? 0 : 1;
+            // Session 34/35: the game's frame rate - the display's (the default), or the PS2's own.
+            static const char *kRates[] = {"Match the display (recommended)", "PS2 - 59.94 Hz"};
+            int rate = std::clamp(hs.frameRate, 0, 1);
             if (rowChoice("Frame rate", rate, kRates, IM_ARRAYSIZE(kRates),
-                          "PS2: the speed of a real PlayStation 2 (NTSC, 59.94 frames a second) - the music and the charts run "
-                          "exactly as on the console. On a G-SYNC / FreeSync or 59.94 Hz display every frame is shown evenly; on a "
-                          "60 Hz one a frame shows twice about every 15 seconds. Match the display: the game runs at the "
-                          "display's own refresh when it is a multiple of ~60 Hz, every frame shown exactly once."))
+                          "Match the display: the game runs at the display's own refresh when it is a multiple of ~60 Hz - every "
+                          "frame shown exactly once, about 0.1% faster than a PS2 on a 60 Hz screen. PS2: the speed of a real "
+                          "PlayStation 2 (NTSC, 59.94 frames a second); on a G-SYNC / FreeSync or 59.94 Hz display every frame "
+                          "is shown evenly, on a 60 Hz one a frame shows twice about every 15 seconds."))
             {
-                hs.frameRate = rate == 0 ? 1 : 0;
+                hs.frameRate = rate;
                 changed = true;
             }
             if (rowToggle("VSync", hs.vsync,
@@ -1066,9 +1090,14 @@ namespace
                 rowText("Graphics card", gpu.substr(0, gpu.find(" | ")));
             ImGui::EndTable();
         }
+        return changed;
+    }
 
-        heading("Audio");
-        if (beginRows("##adv-audio"))
+    bool drawAudioAdvanced(HostSettings &hs)
+    {
+        bool changed = false;
+        char text[400];
+        if (advancedSection("##audio") && beginRows("##adv-audio"))
         {
             // Session 35 (user): "lowest latency" is not always true - on a laptop's built-in audio it was much longer.
             if (rowToggle("Exclusive audio", hs.audioExclusive,
@@ -1095,7 +1124,6 @@ namespace
                               av.videoMs - av.pictureDelayMs - static_cast<double>(hs.avOffsetMs), av.audioMs);
                 rowText("", text);
             }
-            rowText("", syncSummary(hs));
 
             const PS2AudioMixer &mixer = ps2AudioMixer();
             const ps2wasapi::Status out = ps2wasapi::status();
@@ -1111,8 +1139,15 @@ namespace
                 rowText("Output", "Through raylib's audio device.");
             ImGui::EndTable();
         }
+        return changed;
+    }
 
-        heading("Controls");
+    bool drawControlsAdvanced(HostSettings &hs)
+    {
+        bool changed = false;
+        char text[400];
+        if (!advancedSection("##controls"))
+            return false;
         if (beginRows("##adv-controls"))
         {
             static const char *kDrivers[] = {"Automatic (recommended)", "XInput", "DirectInput"};
@@ -1178,10 +1213,14 @@ namespace
         if (hs.keyboardAsController)
             changed |= drawKeyBindings(hs);
         else
-            hint("Keyboard keys: turn on Controls > Keyboard plays too.");
+            hint("Keyboard keys: turn on \"Keyboard plays too\" above.");
+        return changed;
+    }
 
-        heading("Online");
-        if (beginRows("##adv-online"))
+    bool drawGameAdvanced(HostSettings &hs)
+    {
+        bool changed = false;
+        if (advancedSection("##game") && beginRows("##adv-online"))
         {
             static char s_dns[64] = {};
             static bool s_loaded = false;
@@ -1509,7 +1548,10 @@ void ps2HostMenuDraw()
     ImGui::PushStyleColor(ImGuiCol_CheckMark, kAccent);
     ImGui::PushStyleColor(ImGuiCol_SliderGrab, kAccent);
     ImGui::PushStyleColor(ImGuiCol_NavCursor, kWarm);
-    constexpr int kColors = 13;
+    ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.10f, 0.15f, 0.25f, 1.0f)); // the Advanced sections
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.16f, 0.27f, 0.44f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.20f, 0.33f, 0.55f, 1.0f));
+    constexpr int kColors = 16;
     constexpr int kVars = 6;
     if (g_fonts.regular != nullptr)
         ImGui::PushFont(g_fonts.regular, 18.0f * text);
@@ -1562,7 +1604,6 @@ void ps2HostMenuDraw()
                     case kControls: changed |= drawControls(hs); break;
                     case kGame: changed |= drawGame(hs); break;
                     case kCheats: drawCheats(); break;
-                    case kAdvanced: changed |= drawAdvanced(hs); break;
                     default: drawAbout(); break;
                     }
                     ImGui::PopItemWidth();

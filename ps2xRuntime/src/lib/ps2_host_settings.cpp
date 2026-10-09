@@ -149,9 +149,10 @@ void hostSettingsLoad()
         int &version;
         ~Migrate()
         {
-            // Session 35: the PS2's frame rate became the default; RC6 saved its old default (0).
-            if (version < 2)
-                g_settings.frameRate = 1;
+            // Session 35: RC7-RC9 (version 2) made the PS2's frame rate the default; "match the display"
+            // is the default again - such a file takes it once.
+            if (version == 2)
+                g_settings.frameRate = 0;
         }
     } migrate{version};
     std::string line;
@@ -472,7 +473,7 @@ void hostSettingsSave()
         << "launcher=" << (s.launcher ? 1 : 0) << "\n"
         << "# cpu_threads: 0 = automatic, 1 = fewer threads (PCs with 2-4 logical processors), 2 = more threads\n"
         << "cpu_threads=" << s.cpuThreads << "\n"
-        << "# frame_rate: 1 = the PS2's 59.94 Hz (default), 0 = match the display's refresh\n"
+        << "# frame_rate: 0 = match the display's refresh (default), 1 = the PS2's 59.94 Hz\n"
         << "frame_rate=" << s.frameRate << "\n"
         << "# disc: the game disc - a disc image path, or drive:<letter> for a DVD drive (empty = ask)\n"
         << "disc=" << s.discSource << "\n";

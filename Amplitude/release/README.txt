@@ -60,9 +60,9 @@ CONTROLS
             song) or press Home / Guide: window / fullscreen, resolution, aspect ratio (Fill
             screen: any monitor shape, or 16:9), volume, audio / video sync (automatic: the
             picture and the sound hit together), controller setup, the launcher, skip the intro,
-            the game disc, saves, cheats - and under Advanced the frame rate (the PS2's 59.94 Hz
-            by default), VSync, exclusive audio, the sync fine-tune and the rest. The mouse
-            pointer hides in fullscreen until the mouse moves.
+            the game disc, saves, cheats. Each tab's Advanced section has the rest: the frame
+            rate (your display's, or the PS2's 59.94 Hz), VSync, exclusive audio, the sync
+            fine-tune and more. The mouse pointer hides in fullscreen until the mouse moves.
 * Alt+Enter Fullscreen on / off.
 * Esc       Quit (asks first).
 

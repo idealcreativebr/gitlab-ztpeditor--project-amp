@@ -95,15 +95,17 @@ struct HostSettings
     // Session 34: the game's frame rate. 0 = match the display (locked to its refresh when it is a
     // multiple of ~60 Hz: every frame shown once; else 60 Hz), 1 = the PS2's 59.94 Hz (NTSC, exact) on
     // the game's own clock - a fixed-refresh display then shows a frame twice now and then.
-    // Session 35 (user: "more accurate on every computer I've tested on"): the PS2's rate is the default.
-    int frameRate = 1;
+    // Session 35: the PS2's rate was the default in 1.0.2 RC7-RC9; the user then chose "match the
+    // display" as the default again.
+    int frameRate = 0;
     // Online play: the DNS server every lookup goes to first - PS Rewired's, which answers the
     // game's original server names (a console player types it into the network configuration).
     // Empty = the host's own resolver only. PS2X_ONLINE_DNS overrides it.
     std::string onlineDns = "67.222.156.250";
-    // Session 35: the settings file's version (settings_version). Files older than kVersion take the
-    // new defaults where those changed: version 2 = frame_rate 1 (it was 0 when saved by 1.0.2 RC6).
-    static constexpr int kVersion = 2;
+    // Session 35: the settings file's version (settings_version), for defaults that changed. Version 2
+    // (1.0.2 RC7-RC9) had frame_rate 1 as its default - such a file takes 0 once; version 3 keeps it.
+    // Files without a version (RC6 and older) keep what they saved (RC6's default was 0 too).
+    static constexpr int kVersion = 3;
 };
 
 // Session 28: the PS2 buttons the keyboard can press, in HostSettings::keyBindings order, and their
